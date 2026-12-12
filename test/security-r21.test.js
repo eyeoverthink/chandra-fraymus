@@ -260,7 +260,7 @@ test('confirmation: confirm, then the control reads "no gaps found in the confir
   assert.throws(() => F.confirmInventory(root, { note: 'ok' }, { by: 'dr-ops' }), /reason/);
   // r21b (ruling 2): a confirmation names the scan and code hash the person viewed
   const seen = F.scanInventory(root);
-  const c = F.confirmInventory(root, { note: 'I compared every route with the deployed gateway config', scanId: seen.scanId, codeHash: seen.codeHash }, { by: 'dr-ops', via: 'test' });
+  const c = F.confirmInventory(root, { note: 'I compared every route with the deployed gateway config', scanId: seen.scanId, codeHash: seen.codeHash, inventoryHash: seen.inventoryHash, optionsHash: seen.optionsHash }, { by: 'dr-ops', via: 'test' });
   assert.equal(c.codeHash, r1.coverage.codeHash);
   assert.equal(c.entryCount, r1.coverage.auth.entryCount);
   let h = Object.fromEntries(F.hipaaAppFor(root).safeguards.map(s => [s.id, s]));
@@ -298,7 +298,7 @@ test('a gap, an unknown or an unmodelled entry overrides a confirmation', () => 
   for (const [name, line, want] of variants) {
     const root = seed({ ...CLEAN, 'db2.js': DB, 'extra.js': L("const express = require('express');", "const db = require('./db2');", 'const app = express();', line, 'app.listen(3001);') });
     const r = scanRepo(root, OPTS); F.recordScan(root, r);
-    { const seen = F.scanInventory(root); F.confirmInventory(root, { note: 'every route was reviewed by the platform team', scanId: seen.scanId, codeHash: seen.codeHash }, { by: 'dr-ops' }); }
+    { const seen = F.scanInventory(root); F.confirmInventory(root, { note: 'every route was reviewed by the platform team', scanId: seen.scanId, codeHash: seen.codeHash, inventoryHash: seen.inventoryHash, optionsHash: seen.optionsHash }, { by: 'dr-ops' }); }
     const h = Object.fromEntries(F.hipaaAppFor(root).safeguards.map(s => [s.id, s]));
     assert.equal(h['164.312(a)(1)'].status, want, `${name}: ${h['164.312(a)(1)'].summary}`);
   }
@@ -306,11 +306,11 @@ test('a gap, an unknown or an unmodelled entry overrides a confirmation', () => 
 
 test('the "N entry points" count comes from entryCount, not the 1,000-entry slice', () => {
   const entries = Array.from({ length: 1000 }, (_, i) => ({ file: 'a.js', line: i + 1, kind: 'route', state: 'gated', method: 'GET', path: `/r${i}` }));
-  const coverage = { byLanguage: { javascript: { lang: 'javascript', analysed: 10, skipped: 0, supported: true, code: true } }, codeAnalysed: 10, codeTotal: 10, ratio: 1, codeHash: 'a'.repeat(64),
+  const coverage = { byLanguage: { javascript: { lang: 'javascript', analysed: 10, skipped: 0, supported: true, code: true } }, codeAnalysed: 10, codeTotal: 10, ratio: 1, codeHash: 'a'.repeat(64), inventoryHash: 'b'.repeat(64), optionsHash: 'c'.repeat(64),
     auth: { entries, entryCount: 3224, unknownCount: 0, unmodelledCount: 0, frameworks: [] }, surface: { signals: [] } };
   const h = hipaaForScan({ root: '/x', findings: [], scanned: true, coverage });
   assert.match(h.safeguards[0].summary, /3224 entry points/);
-  const c = hipaaForScan({ root: '/x', findings: [], scanned: true, coverage, confirmation: { codeHash: 'a'.repeat(64), by: 'dr-ops', at: 1, entryCount: 3224, reset: null } });
+  const c = hipaaForScan({ root: '/x', findings: [], scanned: true, coverage, confirmation: { codeHash: 'a'.repeat(64), inventoryHash: 'b'.repeat(64), optionsHash: 'c'.repeat(64), by: 'dr-ops', at: 1, entryCount: 3224, reset: null } });
   assert.match(c.safeguards[0].summary, /confirmed inventory \(3224 entry points\)/);
 });
 
@@ -323,7 +323,7 @@ test('HTTP: confirming an inventory is an admin write with a signed admin_audit 
   assert.equal(inv0.codeHash, r.coverage.codeHash);
   assert.equal(inv0.confirmation, null);
   const prev = listReceipts({ kind: 'admin_audit', limit: 1 })[0]?.id ?? null;
-  const res = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { root, note, scanId: inv0.scanId, codeHash: inv0.codeHash } });
+  const res = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { root, note, scanId: inv0.scanId, codeHash: inv0.codeHash, inventoryHash: inv0.inventoryHash, optionsHash: inv0.optionsHash } });
   assert.equal(res.status, 201, await res.clone().text());
   const rc = await newestAudit(prev);
   assert.ok(rc, 'an admin_audit receipt was written');

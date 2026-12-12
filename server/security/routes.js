@@ -72,10 +72,10 @@ export function installSecurityRoutes(app) {
   // newer scan is a 409 "the inventory changed since you viewed it". The shared local identity is refused (403) unless
   // the install sets CHANDRA_SINGLE_OPERATOR=1, and then the receipt says so.
   app.post('/api/security/findings/inventory/confirm', route((req, res) => {
-    if (!req.body?.root) return res.status(400).json({ error: 'send { root, note, scanId, codeHash }' });
+    if (!req.body?.root) return res.status(400).json({ error: 'send { root, note, scanId, codeHash, inventoryHash, optionsHash }' });
     const actor = adminActor(req);
-    const c = confirmInventory(String(req.body.root), { note: req.body?.note, scanId: req.body?.scanId ?? null, codeHash: req.body?.codeHash ?? null }, { by: actor.principal, via: actor.via });
-    res.locals.auditDetail = { action: 'inventory.confirm', root: c.root, scan: c.scanId, codeHash: c.codeHash, entryCount: c.entryCount, confirmation: c.id, ...(c.singleOperator ? { singleOperator: true, status: 'confirmed on a single-operator install' } : {}) };
+    const c = confirmInventory(String(req.body.root), { note: req.body?.note, scanId: req.body?.scanId ?? null, codeHash: req.body?.codeHash ?? null, inventoryHash: req.body?.inventoryHash ?? null, optionsHash: req.body?.optionsHash ?? null }, { by: actor.principal, via: actor.via });
+    res.locals.auditDetail = { action: 'inventory.confirm', root: c.root, scan: c.scanId, codeHash: c.codeHash, inventoryHash: c.inventoryHash, optionsHash: c.optionsHash, entryCount: c.entryCount, confirmation: c.id, ...(c.singleOperator ? { singleOperator: true, status: 'confirmed on a single-operator install' } : {}) };
     res.status(201).json(c);
   }));
   app.get('/api/security/findings/:fp', findingsRead, route((req, res) => {

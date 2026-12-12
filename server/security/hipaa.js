@@ -343,6 +343,14 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
     // overrides the confirmation. Ruling 2: zero entry points is never good news.
     // round 21b (ruling 1): a file shipped code requires that could not be analysed may hold code bearing on any
     // control the scanner assesses, so none of them reads clean while it is there
+    // round 22 (ruling 2): a scan run with an exclude list, or one that ran out of budget or hit the file limit, looked at
+    // less than the whole application: access control and authentication read partially assessed, naming why, and
+    // can never reach the confirmed state from it
+    const ps = Array.isArray(cov?.partialScan) ? cov.partialScan : [];
+    if (ps.length && wasScanned && (s.id === '164.312(a)(1)' || s.id === '164.312(d)') && (status === 'no-findings' || status === 'partially-assessed')) {
+      const note = `This scan did not look at the whole application (${ps.map(x => x.why).join('; ')}), so its inventory cannot be confirmed: rescan without exclusions.`;
+      if (status === 'no-findings') { status = 'partially-assessed'; summary = note; } else if (!summary.includes(note)) summary = `${summary} ${note}`;
+    }
     const ru = cov?.requiredUnanalysed || [];
     if (ru.length && wasScanned && assessed && (status === 'no-findings' || status === 'partially-assessed')) {
       const note = `${ru.length} file(s) that shipped code requires could not be analysed (${ru.slice(0, 3).map(u => `${u.file}: ${u.why}, required by ${u.by}`).join('; ')}${ru.length > 3 ? '; ...' : ''}), so code bearing on this control may be unread.`;
@@ -355,10 +363,11 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       const states = cov?.auth?.stateCounts || (inventory || []).reduce((m, e) => { m[e.state] = (m[e.state] || 0) + 1; return m; }, {});
       const signals = cov?.surface?.signals || [];
       const ep = (k) => `${k} entry point${k === 1 ? '' : 's'}`;
-      const hashOk = !!(confirmation && !confirmation.reset && cov?.codeHash && confirmation.codeHash === cov.codeHash);
-      if (confirmation) confirmationOut = { by: confirmation.by, via: confirmation.via ?? null, at: confirmation.at, note: confirmation.note ?? null, codeHash: confirmation.codeHash, entryCount: confirmation.entryCount, scanId: confirmation.scanId ?? null, reset: confirmation.reset || null, valid: hashOk, singleOperator: !!confirmation.singleOperator };
+      // round 22 (ruling 2): valid only for the same code, the same inventory and the same scan options
+      const hashOk = !!(confirmation && !confirmation.reset && cov?.codeHash && confirmation.codeHash === cov.codeHash && cov.inventoryHash && confirmation.inventoryHash === cov.inventoryHash && cov.optionsHash && confirmation.optionsHash === cov.optionsHash && !ps.length);
+      if (confirmation) confirmationOut = { by: confirmation.by, via: confirmation.via ?? null, at: confirmation.at, note: confirmation.note ?? null, codeHash: confirmation.codeHash, inventoryHash: confirmation.inventoryHash ?? null, optionsHash: confirmation.optionsHash ?? null, entryCount: confirmation.entryCount, scanId: confirmation.scanId ?? null, reset: confirmation.reset || null, valid: hashOk, singleOperator: !!confirmation.singleOperator };
       const when = (t) => { try { return new Date(t).toISOString(); } catch { return String(t); } };
-      const staleNote = confirmation && !hashOk ? ` An earlier confirmation by ${confirmation.by} (${when(confirmation.at)}) was reset: ${confirmation.reset?.why || 'it was given for different code (another code hash)'}, so the inventory must be confirmed again.` : '';
+      const staleNote = confirmation && !hashOk ? ` An earlier confirmation by ${confirmation.by} (${when(confirmation.at)}) was reset: ${confirmation.reset?.why || 'it was given for different code, another inventory or other scan options'}, so the inventory must be confirmed again.` : '';
       if (wasScanned && cov && inventory && entryCount === 0) {
         const sig = signals.slice(0, 4).map(x => `${x.file}: ${x.why}`).join('; ');
         if (status === 'no-findings' || status === 'partially-assessed') {
@@ -389,7 +398,7 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       const part = (g) => `${g.key === 'exclude list' ? `exclude list ${g.examples.join(', ')}` : `${g.counted || g.count} ${g.key}${g.examples.length ? ` (${g.examples.slice(0, 2).join(', ')}${(g.counted || g.count) > 2 ? ', ...' : ''})` : ''}`}`;
       summary = `${summary} Not analysed by policy (each listed with its reason): ${notAnalysed.slice(0, 6).map(part).join('; ')}${notAnalysed.length > 6 ? '; ...' : ''}.`;
     }
-    const scanCtx = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') ? { scanId, codeHash: cov?.codeHash ?? null } : {};
+    const scanCtx = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') ? { scanId, codeHash: cov?.codeHash ?? null, inventoryHash: cov?.inventoryHash ?? null, optionsHash: cov?.optionsHash ?? null, publicData: cov?.publicData ?? null, partialScan: ps } : {};
     return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, ...scanCtx, ...(confirmationOut ? { confirmation: confirmationOut } : {}), notAnalysed, coverage: covered, likelySafeShown: structural.length, advisoriesShown: advisories.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
   return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: cov, safeguards };

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react';
-import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody } from './securityFindings.js';
+import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody, publicDataLine, partialScanLine } from './securityFindings.js';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -134,11 +134,14 @@ function Detail({ fp, onChanged }) {
 
 // Round 21 (ruling 1): the inventory of entry points by state, and an admin's confirmation that it is complete. The
 // confirmation is tied to the scan's code hash: a scan of changed code resets it. It is an admin write with a receipt.
+// Round 22: it is tied to the inventory and options hashes too; a partial scan (an exclude list) cannot be confirmed,
+// and the public-data allow-list the scan used is shown.
 function InventoryBlock({ s, root, onConfirmed }) {
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState(null);
   const groups = inventoryGroups(s.inventory);
+  const partial = partialScanLine(s.partialScan);
   const confirm = async () => {
     setBusy(true); setMsg(null);
     try { await api('/api/security/findings/inventory/confirm', { method: 'POST', body: JSON.stringify(confirmBody(root, note, s)) }); setNote(''); setMsg({ ok: true, text: 'Confirmed. A signed receipt records who confirmed it and the code it was for.' }); onConfirmed?.(); }
@@ -149,15 +152,17 @@ function InventoryBlock({ s, root, onConfirmed }) {
     <div style={{ marginTop: 6 }} data-testid="entry-inventory">
       <div style={{ fontSize: 12, color: '#c4c4d8', marginBottom: 4 }}>Entry points the scan found: {groups.map(g => <span key={g.id} style={{ color: g.color, marginRight: 8 }}>{g.label} {g.entries.length}</span>)}{groups.length === 0 && <b style={{ color: '#fbbf24' }}>none. That is not good news: if this application serves requests, the scanner did not recognise how.</b>}</div>
       <div style={{ fontSize: 12, color: s.confirmation?.valid ? '#86efac' : '#fbbf24', marginBottom: 4 }} data-testid="inventory-confirmation">{confirmationLine(s.confirmation)}</div>
+      {partial && <div style={{ fontSize: 12, color: '#fbbf24', marginBottom: 4 }} data-testid="inventory-partial">{partial}</div>}
+      <div style={{ fontSize: 12, color: '#c4c4d8', marginBottom: 4 }} data-testid="inventory-public-data">{publicDataLine(s.publicData)}</div>
       {groups.map(g => (
         <details key={g.id} open={g.id === 'gap' || g.id === 'unknown' || g.id === 'unmodelled'}>
           <summary style={{ fontSize: 12, color: g.color, cursor: 'pointer' }}>{g.label} ({g.entries.length}): {g.help}</summary>
           <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{g.entries.slice(0, 300).map((e, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{e.file}:{e.line}</code> {e.kind}{e.method ? ` ${e.method}` : ''}{e.path ? ` ${e.path}` : ''}: {e.why}</li>)}</ul>
         </details>
       ))}
-      {s.id === '164.312(a)(1)' && groups.length > 0 && !s.confirmation?.valid && (
+      {s.id === '164.312(a)(1)' && groups.length > 0 && !s.confirmation?.valid && !partial && (
         <div style={{ marginTop: 6 }}>
-          <label htmlFor="inventory-note" style={{ ...muted, display: 'block', marginBottom: 4 }}>Confirm this inventory is complete (a named admin; at least {MIN_REASON} characters on what you checked). You are confirming scan <code>{s.scanId || '?'}</code>, code <code>{String(s.codeHash || '').slice(0, 12)}</code>: if a newer scan lands first, the confirmation is refused and you check the new list.</label>
+          <label htmlFor="inventory-note" style={{ ...muted, display: 'block', marginBottom: 4 }}>Confirm this inventory is complete (a named admin; at least {MIN_REASON} characters on what you checked). You are confirming scan <code>{s.scanId || '?'}</code>, code <code>{String(s.codeHash || '').slice(0, 12)}</code>, inventory <code>{String(s.inventoryHash || '').slice(0, 12)}</code>, options <code>{String(s.optionsHash || '').slice(0, 12)}</code>: if a newer scan lands first, the confirmation is refused and you check the new list.</label>
           <textarea id="inventory-note" value={note} onChange={e => setNote(e.target.value)} rows={2} placeholder="e.g. compared every route with the gateway config and the deployed functions"
             style={{ width: '100%', boxSizing: 'border-box', background: '#13111f', color: '#e0e0f0', border: '1px solid #2a2740', borderRadius: 6, padding: 6, fontSize: 12 }} />
           <button onClick={confirm} disabled={busy || !reasonOk(note)} style={{ ...btn(!busy && reasonOk(note), '#16a34a'), opacity: !busy && reasonOk(note) ? 1 : 0.5, marginTop: 4 }}>{busy ? 'Confirming…' : 'Confirm the inventory is complete'}</button>

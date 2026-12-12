@@ -42,6 +42,8 @@ db.exec(`CREATE TABLE IF NOT EXISTS scan_inventory_confirmations (id TEXT PRIMAR
 db.exec('CREATE INDEX IF NOT EXISTS scan_inventory_confirmations_root ON scan_inventory_confirmations (root, at)');
 // round 21b (ruling 2): a confirmation given by the shared local identity on a single-operator install says so
 try { db.exec('ALTER TABLE scan_inventory_confirmations ADD COLUMN single_operator INTEGER'); } catch { /* already there */ }
+// round 22 (ruling 2): a confirmation binds to the inventory and the scan options too, not only the code
+for (const col of ['inventory_hash TEXT', 'options_hash TEXT']) { try { db.exec(`ALTER TABLE scan_inventory_confirmations ADD COLUMN ${col}`); } catch { /* already there */ } }
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -276,11 +278,17 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
     }
     // round 21 (ruling 1): a scan of different code resets the inventory confirmation (a scan without a code hash, from
     // an older scanner, cannot show the code is the same, so it resets it too)
+    // round 22 (ruling 2): so does a scan with another inventory or other scan options (an exclude list, budgets)
     const hash = result.coverage?.codeHash || null;
-    for (const c of db.prepare('SELECT id, code_hash FROM scan_inventory_confirmations WHERE root = ? AND reset_at IS NULL').all(rootN)) {
-      if (hash && c.code_hash === hash) continue;
-      db.prepare('UPDATE scan_inventory_confirmations SET reset_at = ?, reset_scan = ?, reset_why = ? WHERE id = ?').run(at, id,
-        hash ? `scan ${id} saw different code (hash ${hash.slice(0, 12)} instead of ${c.code_hash.slice(0, 12)})` : `scan ${id} recorded no code hash, so it cannot show the code is unchanged`, c.id);
+    const invHash = result.coverage?.inventoryHash || null, optHash = result.coverage?.optionsHash || null;
+    for (const c of db.prepare('SELECT id, code_hash, inventory_hash, options_hash FROM scan_inventory_confirmations WHERE root = ? AND reset_at IS NULL').all(rootN)) {
+      let why = null;
+      if (!hash) why = `scan ${id} recorded no code hash, so it cannot show the code is unchanged`;
+      else if (c.code_hash !== hash) why = `scan ${id} saw different code (hash ${hash.slice(0, 12)} instead of ${c.code_hash.slice(0, 12)})`;
+      else if (!invHash || c.inventory_hash !== invHash) why = `scan ${id} found a different inventory of entry points (inventory hash ${String(invHash || 'none').slice(0, 12)} instead of ${String(c.inventory_hash || 'none').slice(0, 12)})`;
+      else if (!optHash || c.options_hash !== optHash) why = `scan ${id} ran with different scan options (${describeOptions(result.coverage?.options)}), so it is not the scan that was confirmed`;
+      if (!why) continue;
+      db.prepare('UPDATE scan_inventory_confirmations SET reset_at = ?, reset_scan = ?, reset_why = ? WHERE id = ?').run(at, id, why, c.id);
     }
   });
   tx();
@@ -369,8 +377,14 @@ export function findingsSummary({ root = null } = {}) {
 
 // ── round 21 (ruling 1): a person confirms the inventory of entry points ─────────────────────────────────────────────
 const lastRunRow = (root) => db.prepare('SELECT id, coverage, started_at FROM scan_runs WHERE root = ? ORDER BY started_at DESC, rowid DESC LIMIT 1').get(normRoot(root));
-const confView = (c) => (c ? { id: c.id, root: c.root, scanId: c.scan_id, codeHash: c.code_hash, entryCount: c.entry_count, note: c.note, by: c.by, via: c.via, at: c.at, singleOperator: !!c.single_operator,
+const confView = (c) => (c ? { id: c.id, root: c.root, scanId: c.scan_id, codeHash: c.code_hash, inventoryHash: c.inventory_hash ?? null, optionsHash: c.options_hash ?? null, entryCount: c.entry_count, note: c.note, by: c.by, via: c.via, at: c.at, singleOperator: !!c.single_operator,
   reset: c.reset_at ? { at: c.reset_at, scanId: c.reset_scan, why: c.reset_why } : null } : null);
+
+/** Round 22: the scan options in a sentence, for a reset reason. */
+export function describeOptions(o) {
+  if (!o || typeof o !== 'object') return 'options not recorded';
+  return [o.exclude?.length ? `exclude ${o.exclude.join(', ')}` : 'no exclude list', o.includeTests ? 'tests included' : 'tests not included', `time budget ${o.timeBudgetMs} ms`, `file limit ${o.maxFiles}`].join(', ');
+}
 
 /** The newest inventory confirmation of a scanned folder (with `reset` set when a later scan saw different code), or null. */
 export function inventoryConfirmation(root) {
@@ -381,7 +395,8 @@ export function inventoryConfirmation(root) {
 export function scanInventory(root) {
   const run = lastRunRow(root);
   const cov = run?.coverage ? JSON.parse(run.coverage) : null;
-  return { root: normRoot(root), scanId: run?.id ?? null, scannedAt: run?.started_at ?? null, codeHash: cov?.codeHash ?? null, entryCount: cov?.auth?.entryCount ?? null, stateCounts: cov?.auth?.stateCounts ?? null,
+  return { root: normRoot(root), scanId: run?.id ?? null, scannedAt: run?.started_at ?? null, codeHash: cov?.codeHash ?? null, inventoryHash: cov?.inventoryHash ?? null, optionsHash: cov?.optionsHash ?? null,
+    options: cov?.options ?? null, partialScan: cov?.partialScan ?? [], publicData: cov?.publicData ?? null, entryCount: cov?.auth?.entryCount ?? null, stateCounts: cov?.auth?.stateCounts ?? null,
     inventory: cov?.auth?.entries ?? null, signals: cov?.surface?.signals ?? [], confirmation: inventoryConfirmation(root) };
 }
 
@@ -395,7 +410,7 @@ export const INVENTORY_CHANGED = 'the inventory changed since you viewed it';
  * code hashes were recorded, cannot be confirmed. Over HTTP this is an admin write, so it leaves a signed admin_audit
  * receipt that carries the code hash and names who confirmed.
  */
-export function confirmInventory(root, { note = null, scanId = null, codeHash = null } = {}, { by, via = null, at = now() } = {}) {
+export function confirmInventory(root, { note = null, scanId = null, codeHash = null, inventoryHash = null, optionsHash = null } = {}, { by, via = null, at = now() } = {}) {
   const rp = reasonProblem(note);
   if (rp) throw err(`confirming the inventory ${rp}`);
   if (String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
@@ -411,13 +426,18 @@ export function confirmInventory(root, { note = null, scanId = null, codeHash = 
   const entryCount = Number(cov.auth.entryCount ?? (cov.auth.entries || []).length) || 0;
   if (!entryCount) throw err('the last scan found 0 entry points: there is no inventory to confirm. If the application serves requests, the scanner did not recognise how.', 409);
   // round 21b (ruling 2): the confirmation is bound to the scan the person saw: its id and code hash must be the latest
-  if (String(scanId ?? '') !== run.id || String(codeHash ?? '') !== cov.codeHash) {
-    throw err(`${INVENTORY_CHANGED}: ${scanId ? `you viewed scan ${String(scanId).slice(0, 40)}${codeHash ? ` (code hash ${String(codeHash).slice(0, 12)})` : ''}` : 'the request named no scan id and code hash'}, but the latest scan of this folder is ${run.id} (code hash ${cov.codeHash.slice(0, 12)}). Reload the inventory, check it, and confirm again.`, 409);
+  // round 22 (ruling 2): a scan that looked at less than the whole application cannot be confirmed
+  const partial = Array.isArray(cov.partialScan) ? cov.partialScan : [];
+  if (partial.length) throw err(`this scan cannot be confirmed: it did not look at the whole application (${partial.map(x => x.why).join('; ')}). Rescan without exclusions and confirm that scan.`, 409);
+  if (!cov.inventoryHash || !cov.optionsHash) throw err('the last scan recorded no inventory or options hash (an older scan): rescan before confirming', 409);
+  // round 22 (ruling 2): ...and to the inventory and scan options it showed
+  if (String(scanId ?? '') !== run.id || String(codeHash ?? '') !== cov.codeHash || String(inventoryHash ?? '') !== cov.inventoryHash || String(optionsHash ?? '') !== cov.optionsHash) {
+    throw err(`${INVENTORY_CHANGED}: ${scanId ? `you viewed scan ${String(scanId).slice(0, 40)}${codeHash ? ` (code hash ${String(codeHash).slice(0, 12)})` : ''}` : 'the request named no scan id and code hash'}${scanId && (String(inventoryHash ?? '') !== cov.inventoryHash || String(optionsHash ?? '') !== cov.optionsHash) ? ' with another (or no) inventory or options hash' : ''}, but the latest scan of this folder is ${run.id} (code hash ${cov.codeHash.slice(0, 12)}). Reload the inventory, check it, and confirm again.`, 409);
   }
   const id = 'inv-' + randomUUID().slice(0, 12);
   const who = String(by).normalize('NFKC').trim().slice(0, 120);
-  db.prepare('INSERT INTO scan_inventory_confirmations (id, root, scan_id, code_hash, entry_count, note, by, via, at, single_operator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(id, normRoot(root), run.id, cov.codeHash, entryCount, String(note).trim(), who, via == null ? null : String(via).slice(0, 60), at, single ? 1 : 0);
+  db.prepare('INSERT INTO scan_inventory_confirmations (id, root, scan_id, code_hash, inventory_hash, options_hash, entry_count, note, by, via, at, single_operator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(id, normRoot(root), run.id, cov.codeHash, cov.inventoryHash, cov.optionsHash, entryCount, String(note).trim(), who, via == null ? null : String(via).slice(0, 60), at, single ? 1 : 0);
   return { ...inventoryConfirmation(root), sharedIdentity: single, ...(single ? { status: 'confirmed on a single-operator install' } : {}) };
 }
 

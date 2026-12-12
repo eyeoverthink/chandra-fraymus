@@ -400,6 +400,10 @@ export function scanRepo(root, opts = {}) {
   // repo-level auth model: which functions are gates (by what they do), which routers are mounted where, behind what
   const authModel = buildAuthModel(texts, { deadline: started + Math.max(50, budget * 0.6), packages });
   if (authModel.incomplete.length) notes.push(`auth model: time budget share reached before indexing ${authModel.incomplete.length} file(s) (${authModel.incomplete.slice(0, 5).join(', ')}${authModel.incomplete.length > 5 ? ', …' : ''}); middleware defined there is judged by its name only`);
+  // round 22 (ruling 3): the scan root's checked-in public-data allow-list (no defaults)
+  const publicData = readPublicData(abs);
+  if (publicData.error) notes.push(`.chandra-security.json: ${publicData.error}; no table is treated as public data`);
+  const publicSet = new Set(publicData.tables);
   const findings = [];
   let analysed = 0; let failures = 0; let timedOut = false;
   const scannedFiles = []; // files actually analysed: a stored finding outside them is not "gone", just not looked at
@@ -421,7 +425,7 @@ export function scanRepo(root, opts = {}) {
     if (text === undefined) continue;
     const lens = [authEntries.length, authUnknown.length, authUnmodelled.length, sinkUnresolved.length];
     try {
-      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries, handlerExports });
+      const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries, handlerExports, publicData: publicSet });
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       // round 21b (memory): every string kept past this file is detached from the file's text (see own() in lexer.js)
@@ -525,7 +529,14 @@ export function scanRepo(root, opts = {}) {
   // find a different inventory). Round 21b: it covers EVERY file in the scan root that is not git-ignored or in a
   // dependency / tool tree, skipped and excluded ones included, so an edit to any of them resets a confirmation.
   // Ruling 2: server signals, so an empty inventory of code that clearly serves requests is never read as clean.
-  coverage.codeHash = repoCodeHash(abs, listed.all, shas);
+  // round 22 (ruling 2): a git-ignored file is in the code hash when shipped code requires it or it adds entries
+  const entryFiles = new Set(authEntries.map(e => e.file));
+  coverage.codeHash = repoCodeHash(abs, listed.all, shas, (rel) => requiredBy.has(rel) || entryFiles.has(rel));
+  coverage.inventoryHash = inventoryHashOf(authEntries);
+  coverage.options = scanOptionsOf(opts);
+  coverage.optionsHash = optionsHashOf(coverage.options, publicData.tables);
+  coverage.publicData = { file: PUBLIC_DATA_FILE, tables: publicData.tables, found: publicData.found, ...(publicData.error ? { error: publicData.error } : {}) };
+  coverage.partialScan = partialScanReasons(opts, { timedOut, fileLimit: skipStats.byReason?.['file limit reached'] || 0, budget });
   coverage.hashedFiles = listed.all.length;
   // round 21b (ruling 1): what was not analysed by policy, and why (the HIPAA rows show it), and what shipped code
   // requires but could not be analysed
@@ -549,11 +560,11 @@ const HASH_FULL_MAX = 32 * 1024 * 1024;
  * minus the git-ignored ones. Content hashes already computed while reading are reused; a file over 32 MB is hashed by
  * its size, modification time and first and last MB. A symbolic link is hashed by its target.
  */
-export function repoCodeHash(abs, all, shas = new Map()) {
+export function repoCodeHash(abs, all, shas = new Map(), keepIgnored = () => false) {
   const ignored = gitIgnoredPaths(abs, all.map(f => f.rel));
   const h = createHash('sha256').update(`chandra-security-scan ${SCANNER_VERSION}\n`);
   for (const f of [...all].sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0))) {
-    if (ignored.has(f.rel)) continue;
+    if (ignored.has(f.rel) && !keepIgnored(f.rel)) continue;
     let d = shas.get(f.rel);
     if (!d) {
       try {
@@ -568,6 +579,45 @@ export function repoCodeHash(abs, all, shas = new Map()) {
     h.update(`${f.rel}\u0000${d}\n`);
   }
   return h.digest('hex');
+}
+
+// ── round 22 (ruling 2): everything that produced an inventory is part of what a confirmation binds to ─────────────
+export const PUBLIC_DATA_FILE = '.chandra-security.json';
+/** The scan root's public-data allow-list: { found, tables: [lower-case names], error? }. Never a default entry. */
+export function readPublicData(abs) {
+  const p = join(abs, PUBLIC_DATA_FILE);
+  if (!existsSync(p)) return { found: false, tables: [] };
+  try {
+    const j = JSON.parse(readFileSync(p, 'utf8'));
+    const list = j && Array.isArray(j.publicData) ? j.publicData : null;
+    if (!list) return { found: true, tables: [], error: 'has no "publicData" list' };
+    const tables = [...new Set(list.filter(x => typeof x === 'string' && /^[\w.$-]{1,80}$/.test(x.trim())).map(x => x.trim().split('.').pop().toLowerCase()))].sort();
+    return { found: true, tables, ...(tables.length < list.length ? { error: 'some publicData entries are not table names and were ignored' } : {}) };
+  } catch (e) { return { found: true, tables: [], error: `could not be read as JSON (${String(e.message).slice(0, 80)})` }; }
+}
+/** SHA-256 over the whole inventory (every entry's file, line, kind, state, method and path), in a canonical order. */
+export function inventoryHashOf(entries) {
+  const rows = (entries || []).map(e => [e.file, e.line, e.kind, e.state, e.method || '', e.path || ''].map(x => String(x ?? '')).join('\u0000')).sort();
+  const h = createHash('sha256').update(`chandra-inventory ${SCANNER_VERSION}\n`);
+  for (const r of rows) h.update(r + '\n');
+  return h.digest('hex');
+}
+/** The scan options that decide what was looked at: excludes, tests, budgets, limits, extra engines. */
+export function scanOptionsOf(opts = {}) {
+  return { exclude: [...new Set((opts.exclude || []).map(String))].sort(), includeTests: !!opts.includeTests, timeBudgetMs: opts.timeBudgetMs ?? 120_000, maxFiles: opts.maxFiles ?? 20000,
+    semgrep: !!opts.semgrep, deps: opts.deps !== false, history: opts.history !== false };
+}
+export function optionsHashOf(options, publicTables = []) {
+  return createHash('sha256').update(JSON.stringify({ v: SCANNER_VERSION, options, publicData: [...publicTables].sort() })).digest('hex');
+}
+/** Why this scan looked at less than the whole application (an exclude list, a budget or file limit reached). */
+export function partialScanReasons(opts = {}, { timedOut = false, fileLimit = 0, budget = 120_000 } = {}) {
+  const out = [];
+  const ex = (opts.exclude || []).map(String);
+  if (ex.length) out.push({ key: 'exclude list', why: `the scan was given the exclude list ${ex.map(x => JSON.stringify(x)).join(', ')}` });
+  if (timedOut) out.push({ key: 'time budget', why: `the time budget of ${budget} ms ran out before every file was analysed` });
+  if (fileLimit) out.push({ key: 'file limit', why: `the file limit was reached: ${fileLimit} file(s) were not analysed` });
+  return out;
 }
 
 /** Round 21b: policy skips grouped by reason (code files and folders), for the HIPAA rows: what and why. */

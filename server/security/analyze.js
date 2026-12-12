@@ -1752,11 +1752,10 @@ export function analyzeConfig(relPath, text) {
 // the scanner cannot fully see (a package middleware judged by name, a public-looking path, a handler that checks the
 // caller itself, an unseen mount when a global gate exists) is listed in the likely-safe tier with the reason.
 
-const PUBLIC_PATH = /(?:login|signin|sign-in|signup|sign-up|register|logout|reset|forgot|verify|callback|webhook|hook|oauth|token|health|ping|status|contact|subscribe|captcha|csrf|public|\.well-known|mcp|pair|ui\/session)/i;
 const ROUTE_RE = /(?<![\w$])(\w+)\.(post|put|patch|delete)\s*\(\s*(['"`])([^'"`]*)\3/g;
 // round 20 (r20-sec finding 2): reads of protected health records are access-control gaps too (164.312(a)(1))
 // round 20 (fifth pass, REVIEW4 ruling 3): endpoints that are public by design when they touch no patient data
-const PUBLIC_BY_DESIGN = /(?:^|\/)(?:auth\/)?(?:login|log-in|signin|sign-in|logout|log-out|signout|sign-out|register|signup|sign-up|forgot(?:-password)?|reset(?:-password)?|password-reset|verify-email|refresh|token|oauth(?:\/[\w-]+)*|callback|health|healthz|ping|ready|readyz|live|livez)(?:$|\/)/i;
+// round 22 (ruling 1): the path-word lists (PUBLIC_PATH, PUBLIC_BY_DESIGN) are gone: what a handler does decides
 const ROUTE_ANY_RE = /(?<![\w$])(\w+)\.(post|put|patch|delete|get)\s*\(\s*(['"`])([^'"`]*)\3/g;
 const PHI_ROUTE = /(?:^|[/_-])(?:patients?|records?|ehr|emr|phi|medical|diagnos[ei]s|prescriptions?|medications?|lab-?results?|insurance|claims?|encounters?|clinical|immunizations?|allerg(?:y|ies)|vitals|mrn|ssn|health-?records?|appointments?|visits?)(?=$|[/_.-])/i;
 // round 20 (second pass): a handler that reads patient tables or models serves protected records whatever its path
@@ -1780,6 +1779,87 @@ const PHI_DATA = new RegExp([
   String.raw`\b(?:SELECT|RETURNING)\b[^;]{0,300}?\b${PERSON_FIELD}\b`,
 ].join('|'));
 const USE_RE = /(?<![\w$])(\w+)\.(use|all)\s*\(/g;
+
+// ── round 22 (rulings 1 and 3): deny-by-default judgements from what a handler DOES, never from path words ──────────
+// A handler issues a session or token: it signs a JWT, sets a session or a cookie, logs a user in.
+const ISSUE_RE = /\bjwt\s*\.\s*sign\s*\(|(?<![\w$.])sign\s*\(|\bnew\s+SignJWT\b|\breq\s*\.\s*session(?:\s*\.\s*[\w$]+)*\s*=(?!=)|\.\s*session\s*\.\s*regenerate\s*\(|\breq\s*\.\s*(?:login|logIn)\s*\(|\bcreateSession\w*\s*\(|(?<![\w$.])setCookie\s*\(|\bsetSignedCookie\s*\(|\bres\s*\.\s*cookie\s*\(|\bcookies\s*\.\s*set\s*\(/g;
+// A handler verifies a credential: a password-hash compare, a constant-time compare, a token / OTP / WebAuthn verify, an
+// OAuth authorization-code exchange. These are library calls; a project's own helper counts through its resolved body.
+const VERIFY_CRED_RE = /(?:\b(?:bcrypt|bcryptjs|argon2|scrypt\w*|pbkdf2\w*)|\brequire\s*\(\s*['"](?:bcrypt|bcryptjs|argon2|@node-rs\/(?:bcrypt|argon2))['"]\s*\))\s*\.\s*(?:compare|compareSync|verify)\s*\(|\btimingSafeEqual\s*\(|\bjwt\s*\.\s*verify\s*\(|\bjwtVerify\s*\(|\.\s*verifyIdToken\s*\(|\b(?:authenticator|totp|hotp)\s*\.\s*(?:verify|check)\s*\(|\bspeakeasy\s*\.\s*totp\s*\.\s*verify\w*\s*\(|\bverify(?:Authentication|Registration)Response\s*\(|\.\s*getToken\s*\(|\bvalidateAuthorizationCode\s*\(|\bauthorizationCodeGrant\s*\(|\bexchangeCode\w*\s*\(|['"`]authorization_code['"`]|\bpassport\s*\.\s*authenticate\s*\(/g;
+// ...and it refuses the caller when the check fails
+const REJECT_RE = /\bstatus\s*\(\s*4\d\d|\bsendStatus\s*\(\s*4\d\d|\bwriteHead\s*\(\s*4\d\d|\bcode\s*\(\s*4\d\d|,\s*4\d\d\s*\)|\bthrow\b|\bctx\s*\.\s*throw\s*\(|\bctx\s*\.\s*status\s*=\s*4\d\d|\bnext\s*\(\s*(?:new\s+)?\w*(?:Error|err)\b/;
+// A data-store write (SQL or a query builder / ORM call)
+const WRITE_RE = /\b(?:insert\s+into|update\s+["`[]?\w+["`\]]?\s+set|delete\s+from|upsert\s+into|replace\s+into)\b|\.\s*(?:insert\w*|update\w*|upsert|delete\w*|destroy|create\w*|save|remove|findOneAndUpdate|findByIdAndUpdate|bulkWrite)\s*\(/i;
+// Reading credentials is never public, whatever the table is called
+const CRED_COL = /\b(?:password\w*|passwd\w*|pass_hash|pwd\w*|api_?key\w*|secret\w*|totp_\w*|mfa_\w*|otp_secret\w*|reset_token\w*|refresh_token\w*|session_token\w*|access_token\w*|private_key\w*)\b/i;
+const NOT_MODEL = new Set(['Object', 'Array', 'Promise', 'Math', 'JSON', 'Date', 'Number', 'String', 'Boolean', 'Reflect', 'Intl', 'Buffer', 'Map', 'Set', 'WeakMap', 'URL', 'Symbol', 'RegExp', 'Error', 'BigInt', 'Atomics', 'Proxy', 'React', 'Vue']);
+const SQL_VERB = /^\s*(?:select|with|insert|update|delete|merge|replace|upsert)\b|\b(?:select|insert|delete)\b[\s\S]{0,400}?\b(?:from|into)\b|\bupdate\s+["`[]?\w+["`\]]?\s+set\b/i;
+const SQL_TABLE = /\b(?:from|join|into|update)\s+(?:only\s+)?["`[]?((?:\w+\s*\.\s*)?\w+)["`\]]?/gi;
+const BUILDER_TABLE = [
+  /(?<![\w$])(?:knex|db|database|trx|tx|qb|sql|conn|connection|client|pool|supabase|this\s*\.\s*(?:knex|db))\s*(?:\.\s*(?:table|from|into|collection|model|selectFrom|insertInto|deleteFrom|updateTable))?\s*\(\s*['"`]((?:\w+\.)?\w+)['"`]/g,
+  /(?<!\b(?:Buffer|Array|Object|Promise|Uint8Array|Set|Map|Int8Array|Float32Array))\.\s*(?:from|table|into|collection|selectFrom|insertInto|deleteFrom|updateTable|model)\s*\(\s*['"`]((?:\w+\.)?\w+)['"`]/g,
+  /\b(?:prisma|db|ctx\s*\.\s*prisma|ctx\s*\.\s*db|this\s*\.\s*prisma)\s*\.\s*([a-z]\w*)\s*\.\s*(?:find\w*|create\w*|update\w*|delete\w*|upsert|count|aggregate|groupBy)\s*\(/g,
+  /\bgetRepository\s*\(\s*([A-Z]\w*)/g,
+];
+const MODEL_CALL = /(?<![\w$.])([A-Z][A-Za-z0-9_]*)\s*\.\s*(?:find|findOne|findAll|findById|findByPk|findMany|findFirst|findUnique|aggregate|countDocuments|count|where|select|query|scan|get)\s*\(/g;
+const UNNAMED_QUERY = /\.\s*(?:query|execute|raw|unsafe|prepare|exec|queryRaw|\$queryRaw|\$queryRawUnsafe|runSql)\s*\(\s*(?!['"`])([^\s,)]{1,60})/g;
+const REPO_CALL = /(?<![\w$.])([A-Za-z_$][\w$]*(?:[Rr]epo(?:sitory)?|[Mm]odel|[Cc]ollection|[Dd]ao|[Ss]tore))\s*\.\s*(?:find\w*|get\w*|list\w*|select\w*|query\w*|aggregate|count\w*|all|scan)\s*\(/g;
+const STR_LIT_RE = /'(?:\\.|[^'\\\n])*'|"(?:\\.|[^"\\\n])*"|`(?:\\.|[^`\\])*`/g;
+const tableName = (t) => String(t).replace(/\s+/g, '').split('.').pop().replace(/["`[\]]/g, '').toLowerCase();
+
+/**
+ * Round 22 (ruling 3): what data a handler's text (its body plus the helpers it calls) reads.
+ * { touches, tables: [names], unnamed: [why], credCols: [columns] }. A literal query with no table (SELECT 1) reads none.
+ */
+export function dataReads(text, constOf = () => null) {
+  const t = String(text || '');
+  const tables = new Set(); const unnamed = []; const credCols = new Set();
+  const sqlOf = (s) => {
+    if (!SQL_VERB.test(s)) return;
+    for (const m of s.matchAll(SQL_TABLE)) { const n = tableName(m[1]); if (n && !/^(?:select|set|values|where|lateral|unnest|generate_series|dual|json_\w+|jsonb_\w+)$/.test(n)) tables.add(n); }
+    for (const m of s.matchAll(/\b(?:select|returning)\b([\s\S]{0,600}?)(?:\bfrom\b|$)/gi)) for (const c of m[1].matchAll(new RegExp(CRED_COL.source, 'gi'))) credCols.add(c[0].toLowerCase());
+  };
+  for (const m of t.matchAll(STR_LIT_RE)) sqlOf(m[0].slice(1, -1));
+  for (const re of BUILDER_TABLE) for (const m of t.matchAll(re)) tables.add(tableName(m[1]));
+  for (const m of t.matchAll(/\.\s*select\s*\(\s*['"`]([^'"`]{0,200})['"`]/g)) for (const c of m[1].matchAll(new RegExp(CRED_COL.source, 'gi'))) credCols.add(c[0].toLowerCase());
+  for (const m of t.matchAll(MODEL_CALL)) if (!NOT_MODEL.has(m[1])) tables.add(tableName(m[1]));
+  for (const m of t.matchAll(UNNAMED_QUERY)) {
+    const arg = m[1].replace(/[;{}].*$/, '');
+    const lit = /^[A-Za-z_$][\w$]*$/.test(arg) ? constOf(arg) : null;
+    if (lit != null) { sqlOf(lit); continue; }
+    unnamed.push(`a query whose text (${arg.slice(0, 30)}) is not a literal the scanner can read`);
+  }
+  for (const m of t.matchAll(REPO_CALL)) unnamed.push(`${m[0].replace(/\s+/g, '').slice(0, 40)}...) reads a store whose table the scanner cannot name`);
+  return { touches: tables.size > 0 || unnamed.length > 0, tables: [...tables].sort(), unnamed, credCols: [...credCols].sort() };
+}
+
+/** Round 22 (ruling 3): a table is public data only when the scan root's checked-in allow-list names it. */
+export function onPublicList(table, list) {
+  if (!list || !list.size) return false;
+  const t = String(table).toLowerCase();
+  return list.has(t) || list.has(t + 's') || (t.endsWith('s') && list.has(t.slice(0, -1)));
+}
+
+/**
+ * Round 22 (ruling 3): code loaded by a name chosen at run time is an unresolved mount: require(<expression>),
+ * import(<non-literal>), require.context(...) and import.meta.glob(...). What it registers is not assessed.
+ */
+export function dynamicLoads(code, flat, mask) {
+  const out = [];
+  const literal = (s) => /^\s*(?:'[^'\\\n]*'|"[^"\\\n]*"|`[^`$\\]*`)\s*$/.test(s);
+  for (const m of flat.matchAll(/(?<![\w$.])(require|import)\s*\(/g)) {
+    if (mask[m.index]) continue;
+    const open = m.index + m[0].length - 1; const close = matching(flat, open); if (close < 0) continue;
+    const arg = code.slice(open + 1, close);
+    if (!arg.trim() || literal(arg.split(',')[0])) continue;
+    out.push({ pos: m.index, why: `${m[1]}(${arg.trim().replace(/\s+/g, ' ').slice(0, 50)}) loads code chosen at run time: the routes or handlers it registers are not assessed (an unresolved mount)` });
+  }
+  for (const m of flat.matchAll(/\b(require\s*\.\s*context|import\s*\.\s*meta\s*\.\s*glob(?:Eager)?)\s*\(/g)) {
+    if (mask[m.index]) continue;
+    out.push({ pos: m.index, why: `${m[1].replace(/\s+/g, '')}(...) loads every file a pattern matches: the routes or handlers they register are not assessed (an unresolved mount)` });
+  }
+  return out;
+}
 
 function pathToRegex(p) {
   const esc = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/:[\w$]+/g, '[^/]+').replace(/\\\*/g, '.*').replace(/\*/g, '.*');
@@ -1835,9 +1915,11 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   };
   const NOT_HELPER = /^(?:if|for|while|switch|catch|function|return|await|typeof|require|next|Number|String|Boolean|parseInt|parseFloat|(?:res|req|ctx|c|console|JSON|Object|Array|Math|Promise|Date|URL|path|fs)\.[\w$]+)$/;
   const phiCache = new Map();
-  const touchesPhiBody = (body0) => {
+  // a body plus the helpers it calls (two levels, at most 30 of them): the text every behaviour judgement reads
+  const expCache = new Map();
+  const expanded = (body0) => {
     const body = String(body0 || '');
-    if (phiCache.has(body)) return phiCache.get(body);
+    if (expCache.has(body)) return expCache.get(body);
     let text = body, budget = 30; const seen = new Set();
     const follow = (b, depth) => {
       if (depth >= 2) return;
@@ -1850,11 +1932,51 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
         if (d && !d.pkg && d.body != null && d.body.length < 60_000) { text += '\n' + d.body; follow(d.body, depth + 1); }
       }
     };
-    if (!PHI_DATA.test(body)) follow(body, 0);
-    const v = PHI_DATA.test(text);
+    follow(body, 0);
+    expCache.set(body, text);
+    return text;
+  };
+  const touchesPhiBody = (body0) => {
+    const body = String(body0 || '');
+    if (phiCache.has(body)) return phiCache.get(body);
+    const v = PHI_DATA.test(body) || PHI_DATA.test(expanded(body));
     phiCache.set(body, v);
     return v;
   };
+  // round 22 (ruling 1): does the handler verify a credential BEFORE it issues a session or token? Positions are taken
+  // in the handler's own body; a call to a helper counts at the call, by what the helper's resolved body does.
+  const flowCache = new Map();
+  const authFlow = (body0) => {
+    const body = String(body0 || '');
+    if (flowCache.has(body)) return flowCache.get(body);
+    const first = (re, s) => { re.lastIndex = 0; const m = re.exec(s); re.lastIndex = 0; return m ? { pos: m.index, what: m[0].replace(/\s+/g, '').replace(/\($/, '()') } : null; };
+    let issue = first(ISSUE_RE, body), verify = first(VERIFY_CRED_RE, body);
+    for (const cm of body.matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)) {
+      if (NOT_HELPER.test(cm[1])) continue;
+      if ((issue && issue.pos < cm.index) && (verify && verify.pos < cm.index)) break;
+      const d = defOf(cm[1]);
+      if (!d || d.pkg || d.body == null || d.body.length >= 60_000) continue;
+      const t = expanded(d.body);
+      if (!issue || cm.index < issue.pos) { const x = first(ISSUE_RE, t); if (x) issue = { pos: cm.index, what: `${cm[1]}() (${x.what})` }; }
+      if (!verify || cm.index < verify.pos) { const x = first(VERIFY_CRED_RE, t); if (x) verify = { pos: cm.index, what: `${cm[1]}() (${x.what})` }; }
+    }
+    const text = expanded(body);
+    const rejects = REJECT_RE.test(body) || REJECT_RE.test(text);
+    // a check that issues nothing and writes nothing (it only answers yes or no) needs no refusal path; one that issues
+    // a session or writes data must refuse the caller when the check fails, and must check BEFORE it issues
+    const writes = WRITE_RE.test(text);
+    const v = { issue, verify, verifiedFirst: !!(verify && (issue ? rejects && verify.pos < issue.pos : (rejects || !writes))) };
+    flowCache.set(body, v);
+    return v;
+  };
+  // a constant string the file defines (`const LIST_SQL = 'SELECT ...'`), for a query passed by name
+  const constOf = (name) => { const m = code.match(new RegExp(`\\b(?:const|let|var)\\s+${name.replace(/\$/g, '\\$')}\\s*=\\s*('(?:\\\\.|[^'\\\\\\n])*'|"(?:\\\\.|[^"\\\\\\n])*"|\`[^\`]*\`)`)); return m ? m[1].slice(1, -1) : null; };
+  const publicData = opts.publicData instanceof Set ? opts.publicData : new Set((opts.publicData || []).map(x => String(x).toLowerCase()));
+  // round 22 (ruling 3): code loaded by a name chosen at run time is an unresolved mount: an unknown entry each
+  for (const d of dynamicLoads(code, flat, mask)) {
+    entryPoint(d.pos, 'mount', 'unknown', d.why);
+    if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line: li.lineOf(d.pos), method: 'ALL', path: '(whatever it loads)', why: d.why });
+  }
   const gapAt = (pos, kind, why, message, extra = {}) => {
     entryPoint(pos, kind, 'gap', why, extra);
     if (opts.authStats) opts.authStats.endpoints++;
@@ -2141,15 +2263,29 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const judged = mws.map(t => ({ t, ...gate(t) }));
     const chainGate = judged.find(j => j.gate);
     const touchesPhi = PHI_ROUTE.test(full) || PHI_DATA.test(handlerText) || touchesPhiBody(hr.body);
-    // a read is a gap only when it serves protected records: a patient-data path or query, or one record (`/:id`)
-    // next to routes or routers that need a login. Other reads are public by design (REVIEW4 ruling 3).
+    // a read is a gap when it serves protected records: a patient-data path or query, or one record (`/:id`) next to
+    // routes or routers that need a login. Round 22 (rulings 1 and 3): any other ungated read is public only when it
+    // touches no data store, or reads only tables on the scan root's public-data list; another table is "unknown"; a
+    // credential column, or a session issued with no credential check first, is a gap.
     if (isRead && !(touchesPhi || (/:[A-Za-z_$]/.test(routePath) && (objGatesSome.has(obj) || (graph && graph.siblingGated(relPath, obj)))))) {
       if (chainGate || st.state === 'gated') { entry('gated', chainGate ? chainGate.why : st.why); continue; }
       if (st.state === 'unknown') { entry('unknown', st.why); continue; }
       // ruling 3: public by design only when the handler was read; an unresolvable handler is unknown
       if (!hr.resolved) { entry('unknown', hr.why); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why: hr.why }); continue; }
-      entry('public', r.catchAll ? 'a catch-all handler that touches no patient data (its resolved body reads no patient path, table, model or field)' : 'a read that touches no patient data (its resolved handler reads no patient path, table, model or field, and it is no record id next to gated routes)');
-      continue;
+      const readGate = gateBehaviour(hr.body);
+      if (readGate) { entry('gated', `the handler checks the caller itself: ${readGate}`); continue; }
+      const af = authFlow(hr.body);
+      const dr = dataReads(expanded(hr.body), constOf);
+      if (af.issue && af.verifiedFirst) { entry('public', `a real sign-in or OAuth callback: its handler verifies a credential (${af.verify.what}) before it issues a session or token (${af.issue.what}), and refuses the caller otherwise`); continue; }
+      if (!af.issue && !dr.credCols.length) {
+        const what = r.catchAll ? 'a catch-all handler' : 'a read';
+        if (!dr.touches) { entry('public', `${what} that touches no data store (its resolved handler reads no table, model or collection) and issues no session or token`); continue; }
+        if (dr.unnamed.length) { entry('unknown', `${what} that reads a data store the scanner cannot name (${dr.unnamed[0]}): whether that data may be public cannot be told`); continue; }
+        const undeclared = dr.tables.filter(t => !onPublicList(t, publicData));
+        if (undeclared.length) { entry('unknown', `${what} with no gate that reads ${undeclared.slice(0, 4).join(', ')}${undeclared.length > 4 ? ', ...' : ''}, which ${undeclared.length === 1 ? 'is' : 'are'} not on the public-data list: if ${undeclared.length === 1 ? 'it is' : 'they are'} public, declare ${undeclared.length === 1 ? 'it' : 'them'} in .chandra-security.json {"publicData": [...]}; otherwise put a gate on it`); continue; }
+        entry('public', `${what} that reads only ${dr.tables.join(', ')}, declared public data in .chandra-security.json`); continue;
+      }
+      // a credential column, or a session issued without a credential check: judged below like a write
     }
     if (opts.authStats) opts.authStats.endpoints++;
     const base = { ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200) };
@@ -2170,17 +2306,22 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     if (isRead && st.state === 'orphan' && graph) { unknown('its router is not mounted anywhere in the scanned files, so whether a gate sits above it cannot be told'); continue; }
     if (st.state === 'orphan' && graph && graph.unresolved.length) { const u = graph.unresolved[0]; unknown(`its mount was not found, and ${graph.unresolved.length} mount site(s) could not be resolved (${u.why} at ${u.file}:${u.line})`); continue; }
     const mountNote = st.state === 'ungated' ? ` It is ${st.mount || st.why}.` : '';
-    // 4. public by design (REVIEW4 ruling 3): sign-in, sign-up, health and OAuth endpoints that touch no patient data are
-    // listed in the inventory as public, with the reason; they are not findings and do not lower the status
-    if (PUBLIC_BY_DESIGN.test(routePath) && !touchesPhi && !hr.resolved) { unknown(`"${routePath}" looks like a sign-in / health endpoint, but ${hr.why}`); continue; }
-    if (PUBLIC_BY_DESIGN.test(routePath) && !touchesPhi) { entry('public', `"${routePath}" is a sign-in / sign-up / health / OAuth endpoint and its resolved handler touches no patient data: public by design`); continue; }
+    // 4. round 22 (ruling 1): public by design is decided by behaviour, never by path words. A real sign-in, sign-up or
+    // OAuth callback verifies a credential (password-hash compare, token / OTP verify, code exchange) BEFORE it issues
+    // a session or token, and refuses the caller otherwise. Every other ungated write is a gap.
     // 5. the precision checks: listed, never dropped
     // round 21b (ruling 3): the RESOLVED handler body decides, wherever it is defined (a function literal is its own body)
     const selfGate = FN_LIT.test(handlerText.trim()) ? gateBehaviour(handlerText) : hr.resolved ? gateBehaviour(hr.body) : null;
     const selfWho = hr.file && hr.file !== relPath ? `the route handler ${code.slice(r.handler.start, r.handler.end).trim().slice(0, 40)} (${hr.file})` : 'the handler';
-    if (selfGate) { entry('gated', `${selfWho} checks the caller itself: ${selfGate}`); ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
-    if (PUBLIC_PATH.test(routePath) && !touchesPhi) { if (hr.resolved) entry('public', `the path "${routePath}" looks public by its name`); else { entry('unknown', `the path "${routePath}" looks public by its name, but ${hr.why}`); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why: hr.why }); } ls(`the path "${routePath}" looks public by its name (login, webhook, health, token, status ...): confirm it is meant to be anonymous`, decoyNote + mountNote); continue; }
-    if (!isRead && captchaGated.has(`${method} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) { entry('public', 'a public form behind a captcha'); ls(`${method.toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path`); continue; }
+    const af = hr.resolved ? authFlow(hr.body) : null;
+    // a handler that checks a credential it was sent and then issues a session or token is a sign-in (public by design);
+    // one that checks the caller and issues nothing is gated by that check
+    if (selfGate && !(af?.issue && af.verifiedFirst)) { entry('gated', `${selfWho} checks the caller itself: ${selfGate}`); ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
+    if (af?.verifiedFirst) { entry('public', `a real sign-in, sign-up or OAuth callback: its handler verifies a credential (${af.verify.what})${af.issue ? ` before it issues a session or token (${af.issue.what})` : ''}, and refuses the caller otherwise`); continue; }
+    if (af?.issue) { entry('gap', `it issues a session or token (${af.issue.what}) with no credential check before it${af.verify ? ` (${af.verify.what} comes after, or nothing refuses the caller when it fails)` : ''}: anyone can obtain one for any account`); findings.push({ ...base, message: `${method.toUpperCase()} ${full} issues a session or token (${af.issue.what}) and verifies no credential before it: anyone can sign in as any account.${decoyNote}${mountNote}` }); continue; }
+    // round 22 (ruling 1): a captcha stops bots, not strangers: the form stays a gap in the inventory; the finding is
+    // ranked likely safe for review order only
+    if (!isRead && captchaGated.has(`${method} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) { entry('gap', 'a public form behind a captcha: a captcha checks for a person, not who the person is, so this write has no gate'); ls(`${method.toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path`); continue; }
     // a captcha stops bots, not strangers: a write to ONE resource (`/:id/email`) is not a public form (heldout2 V5)
     if (st.state === 'orphan' && graph && graph.appGate && !graph.appGate.byName) { entry('unknown', 'mount not found; the app registers a gate for every later route'); ls(`this router's mount was not found in the scanned files; ${graph.appGate.file} registers a gate on the app for every later route: ${graph.appGate.why}`); continue; }
     entry('gap', 'no gate on its path from the app, and it reads or changes protected data');
