@@ -94,8 +94,8 @@ export function installFleetRoutes(app) {
     // With no principal (unauthenticated loopback, the local operator) the body still names the user, as before.
     const p = req.principal;
     const result = p
-      ? await decideApproval(p.userId, req.params.id, approve, { via: p.via, tokenId: p.tokenId || null })
-      : await decideApproval(req.body?.userId || 'local', req.params.id, approve);
+      ? await decideApproval(p.userId, req.params.id, approve, { via: p.via, tokenId: p.tokenId || null }, { confirmAmount: req.body?.confirmAmount ?? null })
+      : await decideApproval(req.body?.userId || 'local', req.params.id, approve, null, { confirmAmount: req.body?.confirmAmount ?? null });
     res.json(result);
   }));
 

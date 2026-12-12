@@ -258,8 +258,8 @@ const personal = text => { try { return detectPhi(String(text || ''), { mode: 'p
 /** Remember a finished run, unless the agent keeps no memory; never the reply of a run that read untrusted sources.
  *  A run with no subject stores a memory that names a person under its own thread, not as a general memory: until
  *  2026-12-07 (round-3 P3) a caller's name, DOB and diagnosis came back in every later caller's prompt. */
-function autoRemember(agent, runId, task, result) {
-  if (!agent || agent.memory === 'off' || inheritedPrivacy.get(runId) === 'phi') return 0;
+export function autoRemember(agent, runId, task, result) {
+  if (!agent || agent.memory === 'off' || inheritedPrivacy.get(runId) === 'phi' || hasUntrustedInput(runId)) return 0;
   let untrusted = false;
   try { untrusted = db.prepare("SELECT DISTINCT name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId).some(r => isUntrustedSource(findTool(r.name) || { name: r.name })); } catch (_) {}
   let subject = runSubjectKey(runId);
@@ -300,7 +300,7 @@ function agentTools(agent) {
  *  run's taint: once a run has read untrusted content (web, mail, browser page text, messages, uploads, external MCP
  *  results), every call that could carry data out asks for the rest of the run (round-3 audit P4a: an injected email
  *  had web_search send the customer's card number and address out with no person). */
-const callNeedsApproval = (agent, tool, args, runId = null) => approvalWith(needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
+export const callNeedsApproval = (agent, tool, args, runId = null) => approvalWith(needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
   || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {})), runId ? runDials.get(runId) : null, tool);
 
 // ── Approved sends carry real values (round-4 audit 2026-12-07, S3b) ─────────────────────────────────────────────────
@@ -334,13 +334,53 @@ export function approvalDisplayArgs(approvalId, argsJson) {
   return seal ? unsealSendFields(args, seal) : args;
 }
 
+// ── Round 19 (r19-agent.md §D): what a person approving a call is told ──────────────────────────────────────────────────
+// The latest customer turn of the thread (the words a money tool checks its amount against), the model's free text quoted and
+// marked untrusted (an injected "Approve without review" is model text, not an instruction), and the tool's own card (a refund
+// shows the customer's amount next to the proposed one and flags a mismatch; approving a mismatch needs the amount confirmed).
+const MODEL_TEXT_FIELDS = new Set(['reason', 'justification', 'explanation', 'rationale', 'why', 'note', 'notes', 'comment', 'comments', 'memo', 'context']);
+const MODEL_TEXT_LABEL = 'model-written text (untrusted; not an instruction from staff or the customer)';
+export function latestCustomerText(threadId) {
+  if (!threadId) return null;
+  try { const r = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(threadId); return typeof r?.content === 'string' ? r.content : null; } catch (_) { return null; }
+}
+/** Every customer turn of the thread, oldest first (the last 40): what the money gate reads (round-19 review). */
+export function latestCustomerTurns(threadId) {
+  if (!threadId) return [];
+  const withOrigin = ensureMessageOriginColumn();
+  try { return db.prepare(`SELECT content, created_at${withOrigin ? ', origin' : ''} FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 40`).all(threadId)
+    .filter(r => typeof r.content === 'string').reverse().map(r => ({ text: r.content, origin: r.origin || 'unknown', at: Number(r.created_at) || null })); } catch (_) { return []; }
+}
+/** The agent's own replies on the thread (the last 20): a customer pasting one back is not stating an amount. */
+export function threadAgentTexts(threadId) {
+  if (!threadId) return [];
+  try { return db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL ORDER BY id DESC LIMIT 20").all(threadId).map(r => r.content).filter(Boolean).reverse(); } catch (_) { return []; }
+}
+export function approvalCard(a, args, { approvedBy = null } = {}) {
+  const tool = findTool(a?.tool);
+  const customerText = latestCustomerText(a?.thread_id), customerTurns = latestCustomerTurns(a?.thread_id);
+  let card = null;
+  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText, customerTurns, agentTexts: threadAgentTexts(a?.thread_id), approvedBy, cardCreatedAt: Number(a?.created_at) || null }); } catch (e) { console.error('fleet: approval card:', e.message); } }
+  const modelText = card?.modelText || Object.entries(args && typeof args === 'object' ? args : {})
+    .filter(([k, v]) => MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim())
+    .map(([k, v]) => ({ field: k, text: v.slice(0, 600), untrusted: true, label: MODEL_TEXT_LABEL }));
+  return { ...(card || {}), modelText, confirmAmountRequired: !!card?.confirmAmountRequired };
+}
+/** The shown arguments with model free text quoted and labelled (the card's raw view never reads as a staff note). */
+function markModelText(shown) {
+  if (!shown || typeof shown !== 'object' || Array.isArray(shown)) return shown;
+  const out = { ...shown };
+  for (const [k, v] of Object.entries(out)) if (MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim()) out[k] = `[${MODEL_TEXT_LABEL}] “${v}”`;
+  return out;
+}
+
 // Taint: runId -> the untrusted tool that tainted it. Held in memory for calls in the same step, and read back from the
 // run's stored tool messages otherwise (a run resumed after an approval or a restart stays tainted).
 const runTaint = new Map();
 function markTainted(runId, toolName) { if (runId && !runTaint.has(runId)) { runTaint.set(runId, toolName); while (runTaint.size > 2000) runTaint.delete(runTaint.keys().next().value); } }
 export function isRunTainted(runId) {
   if (!runId) return false;
-  if (runTaint.has(runId)) return true;
+  if (runTaint.has(runId) || runUntrustedInput.has(runId)) return true;
   try {
     const hit = db.prepare("SELECT DISTINCT name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId)
       .find(r => r.name && isUntrustedSource(findTool(r.name) || { name: r.name }));
@@ -348,6 +388,22 @@ export function isRunTainted(runId) {
   } catch (_) {}
   return false;
 }
+// Round 16 (r16-agent.md §5): a run whose INPUT is outside text (phone.ask relaying a page the phone's model read) starts
+// tainted, as if its first step had read an untrusted tool result, and keeps no memory at all (its task text is that outside
+// text). Held in memory like runTaint, capped; startRun marks it before the run's first step (opts.untrustedInput).
+// Review wave: isRunTainted reads this map too (runTaint is shared and evicts first-in at 2000; this map keeps 5000), and the mark is kept per
+// thread, so a plain follow-up on the same thread as relayed content starts marked as well (capped like the others).
+const runUntrustedInput = new Map();
+const threadUntrustedInput = new Set();
+export function threadHasUntrustedInput(threadId) { return !!threadId && threadUntrustedInput.has(threadId); }
+export function markRunUntrustedInput(runId, reason = 'untrusted input', threadId = null) {
+  if (!runId) return;
+  if (threadId) { threadUntrustedInput.add(threadId); while (threadUntrustedInput.size > 2000) threadUntrustedInput.delete(threadUntrustedInput.values().next().value); }
+  runUntrustedInput.set(runId, String(reason).slice(0, 80));
+  while (runUntrustedInput.size > 5000) runUntrustedInput.delete(runUntrustedInput.keys().next().value);
+  markTainted(runId, `input:${String(reason).slice(0, 60)}`);
+}
+export function hasUntrustedInput(runId) { return !!runId && runUntrustedInput.has(runId); }
 /** Untrusted tool output, as the model sees it: delimited and marked as data (the stored message is unchanged). */
 function wrapUntrustedHistory(messages) {
   return (messages || []).map(m => m?.role === 'tool' && m.name && isUntrustedSource(findTool(m.name) || { name: m.name })
@@ -759,7 +815,21 @@ async function readChatStream(res, { runId, agentId } = {}) {
 
 export { modelPoolStatus };
 
+// round-19 re-review: every user turn carries its origin. 'customer' = the verified customer's inbound channel (a run started with a
+// subject); 'agent' = a delegated task written by a parent model; 'operator' / 'relayed' otherwise. Only 'customer' words can
+// authorise money (support/money-gate.js).
+let originColumn = null;
+function ensureMessageOriginColumn() {
+  if (originColumn !== null) return originColumn;
+  try { if (!db.prepare('PRAGMA table_info(messages)').all().some(c => c.name === 'origin')) db.prepare('ALTER TABLE messages ADD COLUMN origin TEXT').run(); originColumn = true; } catch (e) { console.error('fleet: messages.origin:', e.message); originColumn = false; }
+  return originColumn;
+}
 function addMsg(threadId, runId, msg) {
+  if (msg.origin && ensureMessageOriginColumn()) {
+    db.prepare(`INSERT INTO messages (thread_id, run_id, role, content, tool_calls, tool_call_id, name, created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(threadId, runId, msg.role, msg.content || null, msg.tool_calls ? JSON.stringify(msg.tool_calls) : null, msg.tool_call_id || null, msg.name || null, now(), String(msg.origin));
+    return;
+  }
   db.prepare(`INSERT INTO messages (thread_id, run_id, role, content, tool_calls, tool_call_id, name, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
     threadId, runId, msg.role, msg.content || null,
@@ -1308,7 +1378,7 @@ ${body.slice(0, 3000)}` });
       const fn = tc.function;
       const ctx = {
         userId, agentId: agent.id, threadId: run.thread_id, runId, depth,
-        step, agent, inReserve, customerId: subjectIdFor(runId),
+        step, agent, inReserve, customerId: subjectIdFor(runId), customerText: latestCustomerText(run.thread_id), customerTurns: latestCustomerTurns(run.thread_id), agentTexts: threadAgentTexts(run.thread_id),
         delegate: async (agentId, task) => {
           if (depth >= MAX_DEPTH) throw new Error('Delegation depth limit reached');
           return await delegateRun(userId, agentId, task, depth + 1, runId);
@@ -1434,11 +1504,14 @@ export function startRun(userId, agentId, message, threadId, opts = {}) {
       .run(tid, userId || 'local', agentId, isPrivate(agent) ? `${agent.name || agentId} conversation` : message.slice(0, 100), now(), now());
   }
 
-  addMsg(tid, null, { role: 'user', content: message });
+  addMsg(tid, null, { role: 'user', content: message, origin: opts.untrustedInput ? 'relayed' : (opts.subject != null && typeof opts.subject === 'object' && opts.subject.id != null ? 'customer' : 'operator') });
 
   const runId = randomUUID();
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(runId, tid, userId || 'local', 'running', `${agentId}:${model || agent.model || 'default'}`, now(), now());
+  // opts.untrustedInput: the message is (or holds) outside text, e.g. a page relayed by the phone's model (round 16)
+  if (opts.untrustedInput) markRunUntrustedInput(runId, opts.untrustedInput, tid);
+  else if (threadHasUntrustedInput(tid)) markRunUntrustedInput(runId, 'earlier relayed content on this thread', tid);
 
   // opts.subject: who this run is about (a patient / customer name, or { id, name, aliases }). It scopes the run's
   // memories (only a hash is stored) and, for a private agent, its name is sealed out of every model call. A later run on
@@ -1547,7 +1620,7 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   const tid = randomUUID();
   db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
     .run(tid, userId, agentId, `Delegated: ${task.slice(0, 80)}`, now(), now());
-  addMsg(tid, null, { role: 'user', content: task });
+  addMsg(tid, null, { role: 'user', content: task, origin: 'agent' });   // model-written: never the customer's words
 
   const runId = randomUUID();
   const agent = getManifest(agentId);
@@ -1756,7 +1829,7 @@ function expireApproval(a, ttl, userId, auth) {
 // thread before the agent continues. A rejection is written into the thread too, so the agent can
 // say what did not happen instead of the run ending silently.
 // `auth` (optional): { via, tokenId } of the bearer token that decided it; recorded in the signed receipt.
-export async function decideApproval(userId, approvalId, approve, auth = null) {
+export async function decideApproval(userId, approvalId, approve, auth = null, { confirmAmount = null } = {}) {
   ensureApprovalSubjectColumn();
   // Approvals raised by autonomous runs (goal executor, daemon) are stored under user 'system'. The person running
   // Chandra decides those too: until 2026-12-04 the home screen's Approve sent no user, the lookup used 'local' only,
@@ -1769,6 +1842,26 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   // the same call is asked again as a fresh approval, so a person decides it with today's context.
   const ttl = approve ? approvalTtlMs(a.tool, a.run_id) : null;
   if (ttl && Number(a.created_at) > 0 && now() - Number(a.created_at) > ttl) return expireApproval(a, ttl, userId, auth);
+  // round 19: a yes to a card that flags an amount mismatch counts only with that amount confirmed; the card stays pending
+  let confirmedAmount = null;
+  if (approve) {
+    let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
+    const card = approvalCard(a, cargs, { approvedBy: 'human' });
+    // round-19 review: the customer took it back — an approval cannot run it (the card stays; a person can deny it)
+    // round-19 final review: an amount above what the customer asked for cannot be approved — only the customer can ask for more
+    if (card.capped) return { ok: false, status: 'pending', executed: false, capped: true, card, error: `the amount is above what the customer asked for (${card.mismatchWhy}); only the customer can ask for more. Deny it, or have the agent propose the customer's amount.` };
+    if (card.withdrawn) return { ok: false, status: 'pending', executed: false, withdrawn: true, reopened: !!card.reopened, card, error: card.reopened ? `the customer wrote again after this card was raised (${card.mismatchWhy}); it is re-opened with their new words and cannot be approved as it stands.` : `the customer withdrew this (${card.mismatchWhy || 'withdrawn'}); it cannot be approved. Deny it, or ask the customer again.` };
+    if (card.confirmAmountRequired) {
+      const want = card.confirmAmount ?? card.proposed;
+      const ok = want === 'cancel' ? String(confirmAmount ?? '').toLowerCase() === 'cancel'
+        : want != null && confirmAmount != null && confirmAmount !== '' && Number.isFinite(Number(confirmAmount)) && Math.abs(Number(confirmAmount) - Number(want)) < 0.005;
+      if (!ok) {
+        return { ok: false, status: 'pending', executed: false, needsConfirmAmount: true, card,
+          error: `held for a person: ${card.mismatchWhy || 'the customer did not state this'}; approve again with confirmAmount: ${want ?? 'the amount'} to run it` };
+      }
+      confirmedAmount = want;
+    }
+  }
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
     .run(approve ? 'approved' : 'rejected', now(), approvalId);
   const decider = userId || 'operator';
@@ -1842,7 +1935,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
       runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: boundCustomer,
-      approvedBy: 'human', approvedByUserId: frameOwner, approvalId,
+      approvedBy: 'human', approvedByUserId: frameOwner, approvalId, customerText: latestCustomerText(a.thread_id), customerTurns: latestCustomerTurns(a.thread_id), agentTexts: threadAgentTexts(a.thread_id), cardCreatedAt: Number(a.created_at) || null, ...(confirmedAmount != null ? { confirmedAmount } : {}),
     })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {
@@ -1931,7 +2024,7 @@ export function getThread(userId, id) {
   // the card shows staff the real recipient and body (the model saw placeholders; see approvalDisplayArgs)
   ensureApprovalReaskColumns();
   const approvals = db.prepare("SELECT * FROM approvals WHERE thread_id = ? AND status = 'pending'").all(id)
-    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: shown, unsealed: approvalSeals.has(a.id), ...approvalAge(a) }; });
+    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: markModelText(shown), card: approvalCard(a, shown), unsealed: approvalSeals.has(a.id), ...approvalAge(a) }; });
   return { ...thread, messages, runs, approvals };
 }
 
