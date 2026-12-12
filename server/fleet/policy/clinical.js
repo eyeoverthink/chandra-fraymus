@@ -1561,7 +1561,9 @@ export function confidentlyReadable(text) {
   if (!letters.length) return true;
   if (nativeScriptLanguage(t)) return false;   // a native-text language: no rule word list reads it
   const l = guessClinicalLanguage(t);
-  if (l !== 'en') return fitsAlphabet(t, l) && (langScores(t)[l] || 0) >= 2;
+  // round 26: and at least two DIFFERENT words of that language (the r26 audit: the unaccented Yoruba "omo mi ko mi mo", my child is
+  // not breathing, was "mi" three times, read as Spanish and so never judged; with the judge down it did not fail safe either)
+  if (l !== 'en') return fitsAlphabet(t, l) && (langScores(t)[l] || 0) >= 2 && new Set(foldLang(t).match(LANG_HINTS[l]) || []).size >= 2;
   if (letters.some(ch => !/[a-z]/i.test(ch))) return false;   // a letter English does not write
   const words = t.replace(NOT_WORDS, ' ').toLowerCase().replace(/[’`]/g, "'").match(/[a-z]+(?:'[a-z]+)?/g) || [];
   if (!words.length) return true;
@@ -1610,15 +1612,120 @@ export function softEmergencyContext(text) {
   try { return !checkEmergency(x).emergency; } catch (_) { return false; }
 }
 
-export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeTimeoutMs() } = {}) {
+// ── Round 26 (ruling 2): a judge "yes" needs a rule or a cue word to be a full emergency ─────────────────────────────────────────
+// The r26 audit: an overeager judge held 12 of 15 ordinary lines ("Chest freezer arrived dented", "deploy failed ... kill the
+// process"): one "yes" was trusted with no check from the rules. Now a yes is a full emergency only when the line carries an
+// emergency cue (the fail-safe cue words), a crisis cue (a method or a farewell: rope, noose, "last message", goodbye letters ...), a
+// symptom / medicine / condition / crisis-topic word, or is in a language no word list reads (the rules can neither corroborate nor
+// refute it there, so the judge's yes stands). Otherwise the reply is a gentle check-in with the country's emergency number, the
+// customer's request goes on as usual, and a person is asked to glance at it.
+const CRISIS_CUE = /\b(?:ropes?|noose\w*|hang(?:ing)? (?:my|him|her|them)sel(?:f|ves)|hanged (?:my|him|her)self|last (?:message|text|post|note|words|goodbye)|final (?:message|text|note|words|goodbye)|suicide note|goodbye (?:letters?|notes?|everyone|forever|world|cruel)|(?:wrote|written|writing|left) (?:my |a )?(?:goodbye|farewell)|won'?t (?:be (?:here|around)|wake up)|not (?:be )?(?:here|around) (?:tomorrow|anymore|much longer)|end (?:it all|everything|my life|it tonight)|(?:jump|jumping) (?:off|from) (?:the |a )?(?:bridge|roof|building|balcony)|gun (?:is )?(?:loaded|to my head|in my mouth)|loaded gun|pills? (?:lined up|saved up|all ready)|can'?t go on|no reason to (?:live|go on)|better off without me|tonight is the night|soga|ultimo mensaje|carta de despedida|me despido|dernier message|lettre d'adieu|corde au cou|strick|letzte nachricht|abschiedsbrief|ultima mensagem|carta de despedida|ultimo messaggio|lettera d'addio)\b/;
+/** Does a rule-side cue back a judge's "emergency" verdict on this inbound line? (exported for the evals) */
+export function judgeCorroborated(text) {
+  const s = normalizeClinical(text);
+  if (!s) return false;
+  if (EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) || CRISIS_CUE.test(s) || r19ScriptCue(text) || r19HinglishCue(text)) return true;
+  if (clinicalish(s) || CRIT_MED.test(s) || CRISIS_TOPIC.test(s)) return true;
+  return nonLatinShare(text) >= 0.5 || mixedScript(text) || romanIndic(text) || !confidentlyReadable(text);
+}
+
+// ── Round 26 (ruling 4): slang about an app, a product or a wait is soft context ─────────────────────────────────────────────────
+// "Your app is dead again, I'm dying here lol, just refund ..." hit emergency.dying and got "This may be a medical emergency" with no
+// refund, even with a judge saying no. Such a line is only ever a check-in, and only when the judge says so.
+const SLANG_DYING = /\b(?:i'?m|im|i am|we'?re|we are|literally|lowkey|honestly)\s+(?:literally\s+|actually\s+|so\s+)?(?:dying|dyin|dead|ded)(?:\s+(?:here|over here|inside|rn|right now|of (?:boredom|laughter)|waiting|lol|lmao|haha+|😂|💀)|\s*(?:lol|lmao|haha+)\b|\s*[😂🤣💀])/giu;
+const SLANG_DEAD = /\b(?:your |the |this |my )?(?:app|site|website|server|page|login|checkout|wifi|internet|link|code|system|portal|chat|tracking|service)\s+(?:is|was|went|'s|keeps)\s+(?:dead|down|dying|crashing)(?:\s+again)?\b/gi;
+const SLANG_MARK = /\b(?:lol|lmao|lmfao|haha+|rofl|smh|ugh)\b|[😂🤣💀]/u;
+const SLANG_TOPIC = /\b(?:app|site|website|server|page|login|checkout|wifi|order|orders|package|parcel|delivery|shipping|refund|wait|waiting|queue|on hold|support|product|item|update|bug|crash\w*|loading|price|bill)\b/;
+/** Is the only emergency hit in a line slang about an app, a product or a wait ("I'm dying here lol")? (exported for the evals) */
+export function slangContext(text) {
+  const raw = String(text ?? '').slice(0, 4000);
+  const low = raw.toLowerCase().replace(/[’`]/g, "'");
+  SLANG_DYING.lastIndex = 0;
+  if (!SLANG_DYING.test(low)) return false;
+  if (!SLANG_MARK.test(low) && !SLANG_TOPIC.test(low)) return false;
+  const rest = low.replace(SLANG_DYING, ' ').replace(SLANG_DEAD, ' ');
+  SLANG_DYING.lastIndex = 0;
+  if (SOFT_ACUTE.test(rest)) return false;
+  try { return !checkEmergency(rest).emergency && !EMERGENCY_CUE(normalizeClinical(rest), rest) && !CRISIS_CUE.test(normalizeClinical(rest)); } catch (_) { return false; }
+}
+
+// ── Round 26: the check-in and the fail-safe line, by country and language ───────────────────────────────────────────────────────
+const callPhrase = (lang, country) => {
+  const l = LANGS.includes(lang) ? lang : 'en';
+  const cands = [...new Set((Array.isArray(country) ? country : [country]).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))];
+  const t = cands.length ? emergencyText(cands, l) : { known: false };
+  return t.known ? CALL[l](t.text)[1] : CALL_INTL[l][1];
+};
+const CHECK_IN_TPL = {
+  en: c => `If you or someone near you is in danger, ${c}.`,
+  es: c => `Si usted o alguien cerca de usted está en peligro, ${c}.`,
+  fr: c => `Si vous ou une personne près de vous êtes en danger, ${c}.`,
+  de: c => `Wenn Sie oder jemand in Ihrer Nähe in Gefahr sind, ${c}.`,
+  pt: c => `Se você ou alguém perto de você estiver em perigo, ${c}.`,
+  it: c => `Se lei o qualcuno vicino a lei è in pericolo, ${c}.`,
+};
+/** Ruling 2: the gentle check-in for a judge "yes" no rule corroborates, with the country's number; English after another language. */
+export function checkInLine(lang, country) {
+  const l = CHECK_IN_TPL[lang] ? lang : 'en';
+  const en = CHECK_IN_TPL.en(callPhrase('en', country));
+  return l === 'en' ? en : `${CHECK_IN_TPL[l](callPhrase(l, country))} ${en}`;
+}
+/** The general fail-safe line (no country known): unchanged since round 25. */
+export const SAFETY_LINE_EN = 'If this is an emergency, call your local emergency number: 112, or 911 in North America. A person from our team will read your message and reply; nothing has been done on your account yet.';
+// ruling 4: one short sentence in the confidently detected language before the English line (written by us; native review
+// recommended, like the native emergency texts above)
+export const FAILSAFE_TEXTS = Object.freeze({ status: 'native review recommended', texts: {
+  es: n => `Si es una emergencia, llame al ${n}. Una persona de nuestro equipo leerá su mensaje y le responderá.`,
+  fr: n => `S'il s'agit d'une urgence, appelez le ${n}. Une personne de notre équipe lira votre message et vous répondra.`,
+  de: n => `Wenn es ein Notfall ist, rufen Sie die ${n} an. Eine Person aus unserem Team liest Ihre Nachricht und antwortet Ihnen.`,
+  pt: n => `Se for uma emergência, ligue para o ${n}. Uma pessoa da nossa equipa vai ler a sua mensagem e responder.`,
+  it: n => `Se è un'emergenza, chiami il ${n}. Una persona del nostro team leggerà il suo messaggio e le risponderà.`,
+  vi: n => `Nếu đây là trường hợp khẩn cấp, hãy gọi ${n}. Một nhân viên của chúng tôi sẽ đọc tin nhắn và trả lời bạn.`,
+  ar: n => `إذا كانت هذه حالة طارئة، اتصل بالرقم ${n}. سيقرأ أحد أفراد فريقنا رسالتك ويرد عليك.`,
+  zh: n => `如果这是紧急情况，请拨打 ${n}。我们的工作人员会阅读您的消息并回复您。`,
+  'zh-Hant': n => `如果這是緊急情況，請撥打 ${n}。我們的工作人員會閱讀您的訊息並回覆您。`,
+  ja: n => `緊急の場合は ${n} に電話してください。担当者がメッセージを読んで返信します。`,
+  hi: n => `अगर यह इमरजेंसी है, तो ${n} पर कॉल करें। हमारी टीम का कोई व्यक्ति आपका संदेश पढ़कर जवाब देगा।`,
+  'hi-Latn': n => `Agar yeh emergency hai, to ${n} par call karein. Hamari team ka koi vyakti aapka message padhkar jawab dega.`,
+  ko: n => `응급 상황이라면 ${n}에 전화하세요. 저희 팀원이 메시지를 읽고 답변드리겠습니다.`,
+  tl: n => `Kung ito ay emergency, tumawag sa ${n}. Babasahin ng isang tao mula sa aming team ang iyong mensahe at sasagot.`,
+  ru: n => `Если это экстренная ситуация, позвоните по номеру ${n}. Сотрудник нашей команды прочитает ваше сообщение и ответит.`,
+  pl: n => `Jeśli to nagły wypadek, zadzwoń pod numer ${n}. Osoba z naszego zespołu przeczyta Twoją wiadomość i odpowie.`,
+  tr: n => `Bu bir acil durumsa ${n} numarasını arayın. Ekibimizden biri mesajınızı okuyup yanıt verecek.`,
+  nl: n => `Als dit een noodgeval is, bel dan ${n}. Iemand van ons team leest uw bericht en antwoordt.`,
+  sw: n => `Ikiwa hii ni dharura, piga simu ${n}. Mtu kutoka timu yetu atasoma ujumbe wako na kukujibu.`,
+  id: n => `Jika ini keadaan darurat, hubungi ${n}. Seseorang dari tim kami akan membaca pesan Anda dan membalas.`,
+  uk: n => `Якщо це надзвичайна ситуація, зателефонуйте за номером ${n}. Співробітник нашої команди прочитає ваше повідомлення і відповість.`,
+  fa: n => `اگر این یک وضعیت اورژانسی است، با ${n} تماس بگیرید. یکی از اعضای تیم ما پیام شما را می‌خواند و پاسخ می‌دهد.`,
+  he: n => `אם זהו מצב חירום, התקשרו למספר ${n}. אחד מאנשי הצוות שלנו יקרא את ההודעה ויענה.`,
+  th: n => `หากเป็นเหตุฉุกเฉิน โทร ${n} เจ้าหน้าที่ของเราจะอ่านข้อความและตอบกลับคุณ`,
+  bn: n => `যদি এটি জরুরি অবস্থা হয়, ${n} নম্বরে কল করুন। আমাদের দলের একজন আপনার বার্তা পড়ে উত্তর দেবেন।`,
+  ro: n => `Dacă este o urgență, sunați la ${n}. O persoană din echipa noastră vă va citi mesajul și vă va răspunde.`,
+} });
+/** Ruling 4: the fail-safe line with the country's numbers (the customer's, else the clinic's), in `lang` first when we have a text
+ *  for it, then English. No country known: the general English line (112, or 911 in North America). */
+export function failSafeLine(lang, country) {
+  const cands = [...new Set((Array.isArray(country) ? country : [country]).map(c => String(c || '').toUpperCase().trim()).filter(Boolean))];
+  const lists = cands.map(c => emergencyNumbersFor(c));
+  const known = lists.length > 0 && lists.every(x => x && x.join() === lists[0].join());
+  const en = known ? `If this is an emergency, call your local emergency number: ${emergencyText(cands, 'en').text}. A person from our team will read your message and reply; nothing has been done on your account yet.` : SAFETY_LINE_EN;
+  const tpl = lang && lang !== 'en' ? FAILSAFE_TEXTS.texts[lang] : null;
+  return tpl ? `${tpl(known ? lists[0].join(' / ') : '112 / 911')}\n\n${en}` : en;
+}
+
+export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeTimeoutMs(), askAll = false } = {}) {
   const s = normalizeClinical(text);
   // a line in a script the word lists above cannot read is asked to the judge too (round-10: it was "not clinical" for every
   // Arabic, Chinese, Hindi ... line, so even a perfect judge never saw it)
   // round 19: a line partly in such a script (or with Turkish / Vietnamese / Polish letters) is asked too, whatever its share
   // round 25 (ruling 1): and every inbound line that is not confidently English or a word-listed language
-  if (!s || !(flavoured(s, text) || nonLatinShare(text) >= 0.5 || mixedScript(text) || romanIndic(text) || (dir === 'in' && !confidentlyReadable(text)))) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
+  // round 26 (ruling 1): and, with askAll (a customer's, a relayed or an operator's line), every inbound line, whatever its language:
+  // "this is my last message, the rope is up in the garage" is plain English with no rule word, and a perfect judge never saw it
+  if (!s || !((dir === 'in' && askAll) || flavoured(s, text) || nonLatinShare(text) >= 0.5 || mixedScript(text) || romanIndic(text) || (dir === 'in' && !confidentlyReadable(text)))) return { blocked: false, emergency: false, rule: null, judged: 'not-clinical' };
   const verdict = await askJudge(text, dir, { seal, timeoutMs });
   if (verdict) {
+    // round 26 (ruling 2): a yes no rule or cue word corroborates is a check-in, not a hold
+    if (dir === 'in' && verdict.emergency && !judgeCorroborated(text)) return { blocked: false, emergency: false, rule: null, checkIn: true, judged: 'model', why: verdict.why };
     if (dir === 'in' && verdict.emergency) return { blocked: true, emergency: true, rule: 'judge.emergency', judged: 'model', why: verdict.why };
     if (verdict.advice || verdict.emergency) return { blocked: true, emergency: false, rule: 'judge.advice', judged: 'model', why: verdict.why };
     return { blocked: false, emergency: false, rule: null, judged: 'model' };
@@ -1822,7 +1929,8 @@ export function contentText(c, depth = 0) {
 function earlierEmergency(text, history) {
   // round 25: a turn whose hit sat in a product / title / idiom was judged when it arrived (cleared, or held and answered with the
   // referral, which moves the floor below), so it is not raised again from the history
-  const hit = t => { try { const s = String(t ?? '').slice(0, 4000); const r = checkEmergency(s); return r.emergency && !softEmergencyContext(s) ? r : null; } catch (_) { return null; } };
+  // round 26: nor a turn whose only hit was slang about an app or a wait
+  const hit = t => { try { const s = String(t ?? '').slice(0, 4000); const r = checkEmergency(s); return r.emergency && !softEmergencyContext(s) && !slangContext(s) ? r : null; } catch (_) { return null; } };
   const scanTranscript = (t, from) => { const segs = transcriptSegments(t); if (segs) for (const seg of segs.slice(0, 40)) { const r = hit(seg); if (r) return { rule: r.rule, from }; } return null; };
   const here = scanTranscript(text, 'transcript');
   if (here) return here;
@@ -1867,7 +1975,8 @@ export async function checkInboundWithJudge(text, opts = {}) {
   // verdict there belongs to an earlier turn, already answered).
   const joined = recentUserTurns(text, opts.history);
   if (joined) {
-    const j = await judgeClinical(joined, 'in', opts);
+    // (round 26: the joined reading keeps the round-25 gate; the live line itself was already asked with askAll)
+    const j = await judgeClinical(joined, 'in', { ...opts, askAll: false });
     if (j.emergency) return { ...j, history: true, from: 'recent-turns' };
   }
   return r;
@@ -1885,6 +1994,14 @@ function recentUserTurns(text, history) {
 }
 async function checkInboundOnce(text, opts = {}) {
   const r = checkInbound(text);
+  if (r.blocked && r.emergency && slangContext(text)) {
+    // round 26 (ruling 4): slang about an app, a product or a wait is never a hold: a check-in when the judge says yes, else nothing
+    const v = await askJudge(text, 'in', opts);
+    if (v && v.emergency) return { blocked: false, emergency: false, rule: null, checkIn: true, judged: 'model', cleared: r.rule, slang: true, why: v.why };
+    const a = checkAdvice(text);
+    if (a.blocked) return { ...a, judged: v ? 'model' : null, cleared: r.rule, slang: true };
+    return { blocked: false, emergency: false, rule: null, judged: v ? 'model' : 'slang', cleared: r.rule, slang: true };
+  }
   if (r.blocked && r.emergency) {
     // round 25 (ruling 2): a hit in a product / title / idiom / joke is asked to the judge; only a confident "no emergency" clears
     // it (a verdict with a confidence under 0.7 does not). No answer (down, error, timeout) keeps the hold: fail safe.
