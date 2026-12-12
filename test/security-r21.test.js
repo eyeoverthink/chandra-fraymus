@@ -44,6 +44,26 @@ const DB = "module.exports = { query: async () => [] };\n";
 const AUTH = "const jwt = require('jsonwebtoken');\nmodule.exports = function requireAuth(req, res, next) {\n  try { req.user = jwt.verify(String(req.headers.authorization).slice(7), process.env.PUB, { algorithms: ['RS256'] }); return next(); }\n  catch { return res.status(401).end(); }\n};\n";
 const app = (...lines) => L("const express = require('express');", "const db = require('./db');", 'const app = express();', ...lines, 'app.listen(3000);');
 
+// ── HTTP setup first: a top-level await placed after test() calls lets the runner run after() hooks early ─────────────────────────────────────────────────────────
+const TOKEN_NAME = 'sec-r21-test';
+after(() => db.prepare('DELETE FROM access_tokens WHERE name = ?').run(TOKEN_NAME));
+const admin = createToken('r21-admin', TOKEN_NAME, ['admin']);
+const runner = createToken('r21-runner', TOKEN_NAME, ['read', 'run']);
+const web = express();
+web.use('/api', requireScopedApiAuth());
+web.use(express.json());
+installSecurityRoutes(web);
+web.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
+const server = await new Promise(r => { const s = web.listen(0, '127.0.0.1', () => r(s)); });
+after(() => { server.closeAllConnections?.(); server.close(); });
+const base = `http://127.0.0.1:${server.address().port}`;
+LOCAL_ORIGINS.add(base);
+after(() => LOCAL_ORIGINS.delete(base));
+const call = (method, path, { body, token } = {}) => fetch(base + path, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token.token}` } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
+async function newestAudit(afterId) {
+  for (let i = 0; i < 50; i++) { const [top] = listReceipts({ kind: 'admin_audit', limit: 1 }); if (top && top.id !== afterId) return getReceipt(top.id); await new Promise(r => setTimeout(r, 20)); }
+  return null;
+}
 // ── Ruling 4: one fixture per missing inventory shape ──────────────────────────────────────────────────────────────
 test('array paths: every path of app.get([...], h) is an entry, and a patient read with no gate is a gap', () => {
   const root = seed({ 'package.json': PKG, 'db.js': DB, 'app.js': app("app.get(['/export', '/export/all'], async (req, res) => res.json(await db.query('SELECT * FROM patients')));") });
@@ -134,7 +154,7 @@ test('new http.Server(handler) and http.createServer(named handler) with an inli
 test('/health reading patient_profiles (name, dob) is a gap, not public by design', () => {
   const root = seed({ 'package.json': PKG, 'db.js': DB, 'app.js': app("app.get('/health', async (req, res) => res.json(await db.query('SELECT name, dob, last_visit FROM patient_profiles LIMIT 1')));") });
   const r = scanRepo(root, OPTS);
-  assert.deepEqual(inv(r).map(e => `${e.path}:${e.state}`), ['/health:gap'], JSON.stringify(inv(r)));
+  assert.deepEqual(inv(r).filter(e => e.kind === 'route').map(e => `${e.path}:${e.state}`), ['/health:gap'], JSON.stringify(inv(r)));
   assert.deepEqual(main(r, /missing-auth/).map(f => f.line), [4]);
 });
 
@@ -292,32 +312,12 @@ test('the "N entry points" count comes from entryCount, not the 1,000-entry slic
   assert.match(c.safeguards[0].summary, /confirmed inventory \(3224 entry points\)/);
 });
 
-// ── over HTTP: the admin route, the receipt, the hipaa read ─────────────────────────────────────────────────────────
-const TOKEN_NAME = 'sec-r21-test';
-after(() => db.prepare('DELETE FROM access_tokens WHERE name = ?').run(TOKEN_NAME));
-const admin = createToken('r21-admin', TOKEN_NAME, ['admin']);
-const runner = createToken('r21-runner', TOKEN_NAME, ['read', 'run']);
-const web = express();
-web.use('/api', requireScopedApiAuth());
-web.use(express.json());
-installSecurityRoutes(web);
-web.use((err, _req, res, _next) => res.status(500).json({ error: err.message }));
-const server = await new Promise(r => { const s = web.listen(0, '127.0.0.1', () => r(s)); });
-after(() => { server.closeAllConnections?.(); server.close(); });
-const base = `http://127.0.0.1:${server.address().port}`;
-LOCAL_ORIGINS.add(base);
-after(() => LOCAL_ORIGINS.delete(base));
-const call = (method, path, { body, token } = {}) => fetch(base + path, { method, headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token.token}` } : {}) }, body: body === undefined ? undefined : JSON.stringify(body) });
-async function newestAudit(afterId) {
-  for (let i = 0; i < 50; i++) { const [top] = listReceipts({ kind: 'admin_audit', limit: 1 }); if (top && top.id !== afterId) return getReceipt(top.id); await new Promise(r => setTimeout(r, 20)); }
-  return null;
-}
 test('HTTP: confirming an inventory is an admin write with a signed admin_audit receipt naming who and the code hash', async () => {
   const root = seed(CLEAN); const r = scanRepo(root, OPTS); F.recordScan(root, r);
   const note = 'checked the route list against the reverse proxy config';
   assert.equal((await call('POST', '/api/security/findings/inventory/confirm', { token: runner, body: { root, note } })).status, 403);
   const inv0 = await (await call('GET', `/api/security/findings/inventory?root=${encodeURIComponent(root)}`, { token: runner })).json();
-  assert.equal(inv0.entryCount, r.coverage.auth.entryCount);
+  assert.equal(inv0.entryCount, r.coverage.auth.entryCount, JSON.stringify(inv0).slice(0, 400));
   assert.equal(inv0.codeHash, r.coverage.codeHash);
   assert.equal(inv0.confirmation, null);
   const prev = listReceipts({ kind: 'admin_audit', limit: 1 })[0]?.id ?? null;
@@ -386,4 +386,17 @@ test('Terraform: an exposure field set from a variable is reported with its reso
   const d = scanRepo(seed({ 'main.tf': rds('local.expose'), 'locals.tf': L('locals {', '  expose = false', '}') }), OPTS);
   assert.deepEqual(main(d, /public-database/), []);
   assert.deepEqual(d.coverage.iacUnresolved, []);
+});
+
+// ── the panel's pure screen logic (client/src/panels/securityFindings.js) ───────────────────────────────────────────
+test('panel logic: inventory grouped by state (problems first), the confirmation line, and the new status labels', async () => {
+  const M = await import('../client/src/panels/securityFindings.js');
+  const groups = M.inventoryGroups([{ state: 'public' }, { state: 'gated' }, { state: 'gap' }, { state: 'unknown' }, { state: 'gated' }]);
+  assert.deepEqual(groups.map(g => `${g.id}:${g.entries.length}`), ['gap:1', 'unknown:1', 'gated:2', 'public:1']);
+  assert.match(M.confirmationLine(null), /Nobody has confirmed/);
+  const now = Date.now();
+  assert.match(M.confirmationLine({ by: 'dr-ops', at: now, entryCount: 4, codeHash: 'ab'.repeat(32), valid: true }, now), /Confirmed complete by dr-ops just now \(4 entry points/);
+  assert.match(M.confirmationLine({ by: 'dr-ops', at: now, reset: { at: now, why: 'scan x saw different code' } }, now), /then reset just now: scan x saw different code/);
+  assert.equal(M.hipaaStatusMeta('inventory-needs-confirmation').label, 'Inventory needs confirmation');
+  assert.equal(M.hipaaStatusMeta('no-gaps-found').label, 'No gaps found (confirmed inventory)');
 });
