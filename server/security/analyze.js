@@ -1804,6 +1804,33 @@ const END_SESSION_RE = /\.\s*session\s*\.\s*destroy\s*\(|\breq\s*\.\s*session\s*
 // the caller's own credential: its cookie, bearer header or session
 const CALLER_CRED_RE = /\bcookies\b|\bheaders\s*\??\.\s*(?:cookie|authorization)\b|\bheaders\s*\[\s*['"](?:cookie|authorization)['"]\s*\]|\bgetCookie\s*\(|\breq\s*\.\s*session\b|\.\s*header\s*\(\s*['"](?:cookie|authorization)['"]/i;
 const SESSION_TABLE = /session|token/i;
+// Round 23 (ruling 2): the whole request body written to the store (spread, Object.assign, passed as the row, or as a
+// query parameter for `INSERT ... SET ?`): the caller chooses every field, a role or admin flag included
+const BODY_SRC = String.raw`(?:(?:req|request)\s*\.\s*body|ctx\s*\.\s*request\s*\.\s*body|(?:await\s+)?c\s*\.\s*req\s*\.\s*json\s*\(\s*\))`;
+const NOT_MEMBER = String.raw`(?!\s*(?:\.|\[|\?\.|\)\s*\.))`;
+const wholeBodyRe = (src) => new RegExp([
+  String.raw`\.\.\.\s*\(?\s*(?:await\s+)?${src}${NOT_MEMBER}`,
+  String.raw`\bObject\s*\.\s*assign\s*\([^;]{0,200}?${src}${NOT_MEMBER}`,
+  String.raw`\.\s*(?:insert\w*|create\w*|save|update\w*|upsert|build|bulkCreate|set|values|merge)\s*\(\s*(?:await\s+)?${src}\s*[,)]`,
+  String.raw`\bnew\s+[A-Z][\w$]*\s*\(\s*${src}\s*[,)]`,
+  String.raw`\[\s*${src}\s*[\],]`,
+].join('|'));
+const WHOLE_BODY_RE = wholeBodyRe(BODY_SRC);
+/** Round 23 (ruling 2): how a handler writes the whole request body into the store, or null. */
+export function massAssignment(text) {
+  const t = String(text || '');
+  if (!WRITE_RE.test(t)) return null;
+  const m = t.match(WHOLE_BODY_RE);
+  if (m) return m[0].replace(/\s+/g, ' ').slice(0, 60);
+  // an alias of the whole body: const data = req.body; insert(data)
+  for (const a of t.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*${BODY_SRC}\s*(?:;|\n|$)`, 'g'))) {
+    const hit = t.match(wholeBodyRe(String.raw`\b${a[1].replace(/\$/g, '\\$')}\b`));
+    if (hit) return `${a[0].trim().replace(/;$/, '')}; ${hit[0].replace(/\s+/g, ' ').slice(0, 50)}`;
+  }
+  return null;
+}
+// Round 23 (ruling 2): a value the caller chose in the request (query, path parameters, body)
+const REQUEST_INPUT_RE = /\b(?:req|request|ctx)\s*\.\s*(?:query|params|body)\b|\bctx\s*\.\s*request\s*\.\s*(?:query|body)\b|\bc\s*\.\s*req\s*\.\s*(?:query|param|json)\s*\(|\bsearchParams\b/;
 // Reading credentials is never public, whatever the table is called
 const CRED_COL = /\b(?:password\w*|passwd\w*|pass_hash|pwd\w*|api_?key\w*|secret\w*|totp_\w*|mfa_\w*|otp_secret\w*|reset_token\w*|refresh_token\w*|session_token\w*|access_token\w*|private_key\w*)\b/i;
 const NOT_MODEL = new Set(['Object', 'Array', 'Promise', 'Math', 'JSON', 'Date', 'Number', 'String', 'Boolean', 'Reflect', 'Intl', 'Buffer', 'Map', 'Set', 'WeakMap', 'URL', 'Symbol', 'RegExp', 'Error', 'BigInt', 'Atomics', 'Proxy', 'React', 'Vue']);
@@ -1873,6 +1900,222 @@ export function dynamicLoads(code, flat, mask) {
     out.push({ pos: m.index, why: `${m[1].replace(/\s+/g, '')}(...) loads every file a pattern matches: the routes or handlers they register are not assessed (an unresolved mount)` });
   }
   return out;
+}
+
+// ── Round 23 (ruling 1): a credential check counts only when its result decides the flow ───────────────────────────
+// A failed compare / verify / OTP check must lead to a refusal (a 4xx, a throw, next(err)) BEFORE the session or token
+// is issued, on every path to the issue. Verifiers whose failure throws (or that refuse the caller themselves) need no
+// check of their result, unless a try around them swallows the error.
+const THROWING_VERIFY = /^(?:jwt\s*\.\s*verify|jwtVerify|\.?\s*verifyIdToken|\.?\s*getToken|validateAuthorizationCode|authorizationCodeGrant|exchangeCode\w*|passport\s*\.\s*authenticate)/;
+const EXITS_RE = /\breturn\b|\bthrow\b/;
+const isWordCh = (c) => !!c && /[\w$]/.test(c);
+function wordBefore(flat, i) {
+  let j = i - 1; while (j >= 0 && /\s/.test(flat[j])) j--;
+  let k = j; while (k >= 0 && isWordCh(flat[k])) k--;
+  return { word: flat.slice(k + 1, j + 1), ch: flat[j], at: j, start: k + 1 };
+}
+/** The open brackets around a position (innermost last). */
+function openersAt(flat, pos) {
+  const st = [];
+  for (let i = 0; i < pos && i < flat.length; i++) { const c = flat[i]; if (c === '(' || c === '[' || c === '{') st.push(i); else if ((c === ')' || c === ']' || c === '}') && st.length) st.pop(); }
+  return st;
+}
+function openOf(flat, close) {
+  const c = flat[close], o = c === ')' ? '(' : c === ']' ? '[' : '{'; let d = 0;
+  for (let i = close; i >= 0; i--) { if (flat[i] === c) d++; else if (flat[i] === o) { d--; if (d === 0) return i; } }
+  return -1;
+}
+/** A `{` that opens a block (not an object literal): after `)`, `=>`, try/else/finally/do, or a statement boundary. */
+function isBlockBrace(flat, o) {
+  const wb = wordBefore(flat, o);
+  if (/^(?:try|else|finally|do)$/.test(wb.word)) return true;
+  if (wb.word) return false;
+  return wb.ch === undefined || wb.ch === ')' || wb.ch === ';' || wb.ch === '{' || wb.ch === '}' || (wb.ch === '>' && flat[wb.at - 1] === '=');
+}
+const CONT_END = '=+-*/&|?:,(<>%^~!{[';
+/** The statement holding `p`: { start, cond } where cond is the `(` of an if/while condition holding p, if any. */
+function exprContext(flat, p) {
+  const st = openersAt(flat, p);
+  let lo = 0;
+  for (let k = st.length - 1; k >= 0; k--) {
+    const o = st[k], c = flat[o];
+    if (c === '(') {
+      const w = wordBefore(flat, o).word;
+      if (w === 'if' || w === 'while') return { start: o + 1, cond: o };
+      if (/^(?:for|switch|catch|function)$/.test(w)) { lo = o + 1; break; }
+      continue;
+    }
+    if (c === '{' && isBlockBrace(flat, o)) { lo = o + 1; break; }
+  }
+  let start = lo, d = 0;
+  for (let i = lo; i < p; i++) {
+    const c = flat[i];
+    if (c === '(' || c === '[' || c === '{') d++;
+    else if (c === ')' || c === ']' || c === '}') { d--; if (d === 0 && c === '}') start = i + 1; if (d < 0) d = 0; }
+    else if (d === 0 && c === ';') start = i + 1;
+    else if (d === 0 && c === '\n') {
+      let j = i - 1; while (j >= lo && /[ \t\r]/.test(flat[j])) j--;
+      let k = i + 1; while (k < p && /\s/.test(flat[k])) k++;
+      if (j >= lo && !CONT_END.includes(flat[j]) && !'.?:+-,)]&|'.includes(flat[k] || '')) start = i + 1;
+    }
+  }
+  while (start < p && /\s/.test(flat[start])) start++;
+  return { start, cond: null };
+}
+/** Extent of `if (<cond>) THEN [else ELSE]` from the condition's `(`. */
+function ifExtent(flat, condOpen) {
+  const cc = matching(flat, condOpen); if (cc < 0) return null;
+  const branch = (from) => {
+    let i = from; while (i < flat.length && /\s/.test(flat[i])) i++;
+    if (flat[i] === '{') { const e = matching(flat, i); return { s: i, e: e < 0 ? flat.length : e + 1 }; }
+    const e = statementEnd(flat, i); return { s: i, e: Math.min(flat.length, e + (flat[e] === ';' ? 1 : 0)) };
+  };
+  const T = branch(cc + 1);
+  let E = null, i = T.e;
+  while (i < flat.length && /\s/.test(flat[i])) i++;
+  if (flat.startsWith('else', i) && !isWordCh(flat[i + 4])) {
+    let j = i + 4; while (j < flat.length && /\s/.test(flat[j])) j++;
+    if (flat.startsWith('if', j) && !isWordCh(flat[j + 2])) { const o = flat.indexOf('(', j); const sub = o > 0 ? ifExtent(flat, o) : null; E = { s: j, e: sub ? sub.end : flat.length }; }
+    else E = branch(i + 4);
+  }
+  return { cc, T, E, end: E ? E.e : T.e };
+}
+/**
+ * Round 23 (ruling 1): does the check at `pos` decide every path to `target`? Every block around it that does not hold
+ * the target must be a try whose catch refuses the caller; a check nested under another if without braces does not.
+ */
+function dominates(body, flat, pos, target, isStatement = false) {
+  if (isStatement) {
+    const wb = wordBefore(flat, pos);
+    if (wb.word === 'else') return false;
+    if (!wb.word && wb.ch === ')') { const o = openOf(flat, wb.at); if (o >= 0 && /^(?:if|while|for)$/.test(wordBefore(flat, o).word)) return false; }
+  }
+  const st = openersAt(flat, pos).filter(o => flat[o] === '{');
+  for (let k = st.length - 1; k >= 0; k--) {
+    const o = st[k], m = matching(flat, o), close = m < 0 ? flat.length : m;
+    if (target > o && target < close) return true;
+    if (wordBefore(flat, o).word === 'try') {
+      const cb = catchBlock(flat, close);
+      if (cb && REJECT_RE.test(body.slice(cb.s, cb.e)) && EXITS_RE.test(flat.slice(cb.s, cb.e))) continue;
+    }
+    return false;
+  }
+  return true;
+}
+function catchBlock(flat, tryClose) {
+  let i = tryClose + 1; while (i < flat.length && /\s/.test(flat[i])) i++;
+  if (!flat.startsWith('catch', i)) return null;
+  const o = flat.indexOf('{', i); if (o < 0) return null;
+  const e = matching(flat, o); return { s: o, e: e < 0 ? flat.length : e + 1 };
+}
+const within = (t, seg) => !!seg && t >= seg.s && t < seg.e;
+/** An if whose condition holds the check: a failed check must refuse before the target, on that branch. */
+function ifGates(body, flat, condOpen, target) {
+  const x = ifExtent(flat, condOpen); if (!x) return false;
+  const ifStart = wordBefore(flat, condOpen).start;
+  if (target < ifStart || (target > condOpen && target < x.cc)) return false;
+  const rej = (seg) => !!seg && REJECT_RE.test(body.slice(seg.s, seg.e));
+  const exits = (seg) => !!seg && EXITS_RE.test(flat.slice(seg.s, seg.e));
+  let ok = false;
+  if (within(target, x.T)) ok = rej(x.E) || REJECT_RE.test(body.slice(x.end));
+  else if (within(target, x.E)) ok = rej(x.T);
+  else if (target >= x.end) ok = (rej(x.T) && exits(x.T)) || (rej(x.E) && exits(x.E));
+  return ok && dominates(body, flat, ifStart, target, true);
+}
+/** `<check> ? A : B`: the target in one arm and a refusal in the other. */
+function ternaryGates(body, flat, refEnd, refPos, target) {
+  let i = refEnd; while (i < flat.length && /[\s)]/.test(flat[i])) i++;
+  if (flat[i] !== '?' || flat[i + 1] === '.' || flat[i + 1] === '?') return false;
+  let d = 0, q = 0, j = i + 1;
+  for (; j < flat.length; j++) {
+    const c = flat[j];
+    if (c === '(' || c === '[' || c === '{') d++;
+    else if (c === ')' || c === ']' || c === '}') { if (d === 0) return false; d--; }
+    else if (d === 0 && c === '?' && flat[j + 1] !== '.' && flat[j + 1] !== '?' && flat[j - 1] !== '?') q++;
+    else if (d === 0 && c === ':') { if (q === 0) break; q--; }
+    else if (d === 0 && c === ';') return false;
+  }
+  if (j >= flat.length) return false;
+  const A = { s: i + 1, e: j }, B = { s: j + 1, e: statementEnd(flat, j + 1) };
+  const ok = (within(target, A) && REJECT_RE.test(body.slice(B.s, B.e))) || (within(target, B) && REJECT_RE.test(body.slice(A.s, A.e)));
+  return ok && dominates(body, flat, refPos, target);
+}
+/** The names a statement assigns its value to: `const ok = ...`, `ok = ...`, `const { verified } = ...`. */
+function assignedNames(stmt) {
+  const d = stmt.match(/^\s*(?:const|let|var)\s*\{([^{}]*)\}\s*=(?![=>])/);
+  if (d) return d[1].split(',').map(x => x.split(':').pop().split('=')[0].trim()).filter(x => /^[A-Za-z_$][\w$]*$/.test(x));
+  const m = stmt.match(/^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*(?::[^=;]+)?=(?![=>])/);
+  return m ? [m[1]] : [];
+}
+/** A boolean-style check at [pos, end): its value (directly, or through the names it is stored in) must gate. */
+function boolGates(body, flat, pos, end, target) {
+  if (target <= pos) return false;
+  const ctx = exprContext(flat, pos);
+  if (ctx.cond != null) return ifGates(body, flat, ctx.cond, target);
+  if (end > pos && ternaryGates(body, flat, end, pos, target)) return true;
+  const seen = new Set(); let frontier = [{ names: assignedNames(flat.slice(ctx.start, pos)), from: statementEnd(flat, pos) }];
+  for (let depth = 0; depth < 3 && frontier.length; depth++) {
+    const next = [];
+    for (const { names, from } of frontier) for (const name of names) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      const re = new RegExp(`(?<![\\w$.])${name.replace(/\$/g, '\\$')}(?![\\w$])`, 'g');
+      re.lastIndex = from;
+      for (let m; (m = re.exec(flat));) {
+        const p = m.index;
+        if (p >= flat.length) break;
+        if (/^\s*=(?![=>])/.test(flat.slice(p + name.length, p + name.length + 4))) continue;   // reassigned, not read
+        const c2 = exprContext(flat, p);
+        if (c2.cond != null) { if (ifGates(body, flat, c2.cond, target)) return true; continue; }
+        if (ternaryGates(body, flat, p + name.length, p, target)) return true;
+        const alias = assignedNames(flat.slice(c2.start, p));                                    // const allowed = ok && ...
+        if (alias.length && alias[0] !== name) next.push({ names: alias, from: statementEnd(flat, p) });
+      }
+    }
+    frontier = next;
+  }
+  return false;
+}
+/** A verifier whose failure throws: gating unless a try around it swallows the error before the target. */
+function throwGates(body, flat, pos, target) {
+  if (target <= pos) return false;
+  const st = openersAt(flat, pos).filter(o => flat[o] === '{');
+  for (let k = st.length - 1; k >= 0; k--) {
+    const o = st[k];
+    if (wordBefore(flat, o).word !== 'try') continue;
+    const m = matching(flat, o), close = m < 0 ? flat.length : m;
+    const cb = catchBlock(flat, close);
+    if (!cb) continue;                                                                           // try/finally: it propagates
+    if (REJECT_RE.test(body.slice(cb.s, cb.e)) && EXITS_RE.test(flat.slice(cb.s, cb.e))) return true;
+    return target > o && target < close;                                                         // swallowed: only a target inside the try is guarded
+  }
+  return true;
+}
+/** Round 23 (ruling 2): every `DELETE FROM <session table>` is keyed by the caller's own credential (directly or by a
+ *  name declared from it). */
+function sessionDeletesKeyedByCaller(text) {
+  const { flat } = prepare(text);
+  for (const m of text.matchAll(/\bdelete\s+from\s+["`[]?\w*(?:session|token)\w*/gi)) {
+    // the whole statement holding the SQL: db.prepare('DELETE ...').run(token) keys it in a later call
+    const start = exprContext(flat, m.index).start, end = statementEnd(flat, start);
+    if (CALLER_CRED_RE.test(text.slice(start, end))) continue;
+    const names = [...flat.slice(start, end).matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)/g)].map(x => x[1]).filter(x => !/^_+$/.test(x));
+    const fromCaller = names.some(nm => new RegExp(String.raw`\b(?:const|let|var)\s+${nm.replace(/\$/g, '\\$')}\s*=[^;\n]*(?:${CALLER_CRED_RE.source})`, 'i').test(text));
+    if (!fromCaller) return false;
+  }
+  return true;
+}
+
+/** Round 23: does any check written in `body` itself gate the position `target`? */
+function credentialGates(body, target) {
+  const flat = prepare(body).flat;
+  for (const vm of body.matchAll(VERIFY_CRED_RE)) {
+    const open = vm[0].endsWith('(') ? vm.index + vm[0].length - 1 : -1;
+    const close = open >= 0 ? matching(flat, open) : -1;
+    const end = close >= 0 ? close + 1 : vm.index + vm[0].length;
+    if (THROWING_VERIFY.test(vm[0]) ? throwGates(body, flat, vm.index, target) : boolGates(body, flat, vm.index, end, target)) return true;
+  }
+  return false;
 }
 
 function pathToRegex(p) {
@@ -1965,21 +2208,36 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     if (flowCache.has(body)) return flowCache.get(body);
     const first = (re, s) => { re.lastIndex = 0; const m = re.exec(s); re.lastIndex = 0; return m ? { pos: m.index, what: m[0].replace(/\s+/g, '').replace(/\($/, '()') } : null; };
     let issue = first(ISSUE_RE, body), verify = first(VERIFY_CRED_RE, body);
+    // round 23 (ruling 1): every check in the body, each with how its failure shows: a value to test, or a throw
+    const checks = [];
+    const bflat = prepare(body).flat;
+    for (const vm of body.matchAll(VERIFY_CRED_RE)) {
+      const open = vm[0].endsWith('(') ? vm.index + vm[0].length - 1 : -1;
+      const close = open >= 0 ? matching(bflat, open) : -1;
+      checks.push({ pos: vm.index, end: close >= 0 ? close + 1 : vm.index + vm[0].length, throws: THROWING_VERIFY.test(vm[0]), what: vm[0].replace(/\s+/g, '').replace(/\($/, '()') });
+    }
     for (const cm of body.matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)) {
       if (NOT_HELPER.test(cm[1])) continue;
-      if ((issue && issue.pos < cm.index) && (verify && verify.pos < cm.index)) break;
       const d = defOf(cm[1]);
       if (!d || d.pkg || d.body == null || d.body.length >= 60_000) continue;
       const t = expanded(d.body);
       if (!issue || cm.index < issue.pos) { const x = first(ISSUE_RE, t); if (x) issue = { pos: cm.index, what: `${cm[1]}() (${x.what})` }; }
-      if (!verify || cm.index < verify.pos) { const x = first(VERIFY_CRED_RE, t); if (x) verify = { pos: cm.index, what: `${cm[1]}() (${x.what})` }; }
+      const x = first(VERIFY_CRED_RE, t);
+      if (x) {
+        if (!verify || cm.index < verify.pos) verify = { pos: cm.index, what: `${cm[1]}() (${x.what})` };
+        // a helper that throws when its own check fails refuses the caller itself; any other helper hands back a value
+        const helperThrows = /\bthrow\b/.test(prepare(d.body).flat) && credentialGates(d.body, d.body.length);
+        const open = cm.index + cm[0].length - 1, close = matching(bflat, open);
+        checks.push({ pos: cm.index, end: close >= 0 ? close + 1 : open + 1, throws: helperThrows, what: `${cm[1]}() (${x.what})` });
+      }
     }
     const text = expanded(body);
     const rejects = REJECT_RE.test(body) || REJECT_RE.test(text);
     // a check that issues nothing and writes nothing (it only answers yes or no) needs no refusal path; one that issues
-    // a session or writes data must refuse the caller when the check fails, and must check BEFORE it issues
+    // a session must refuse the caller when the check fails, BEFORE it issues, on every path (round 23, ruling 1)
     const writes = WRITE_RE.test(text);
-    const v = { issue, verify, verifiedFirst: !!(verify && (issue ? rejects && verify.pos < issue.pos : (rejects || !writes))) };
+    const gating = issue ? checks.find(c => (c.throws ? throwGates(body, bflat, c.pos, issue.pos) : boolGates(body, bflat, c.pos, c.end, issue.pos))) : null;
+    const v = { issue, verify: gating || verify, ungated: !!(issue && verify && !gating), verifiedFirst: issue ? !!gating : !!(verify && (rejects || !writes)) };
     flowCache.set(body, v);
     return v;
   };
@@ -1996,7 +2254,10 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     if (END_SESSION_RE.test(text) && !INSERT_WRITE_RE.test(text) && !UPDATE_WRITE_RE.test(text) && !/\bjwt\s*\.\s*sign\s*\(|\bnew\s+SignJWT\b|\breq\s*\.\s*(?:login|logIn)\s*\(|\bcreateSession\w*\s*\(/.test(text)) {
       const dr = dataReads(text, constOf);
       if (dr.unnamed.length || dr.tables.some(t => !SESSION_TABLE.test(t))) return null;
+      // round 23 (ruling 2): a logout that ends sessions named by the request ends ANOTHER account's sessions
+      if (dr.tables.length && REQUEST_INPUT_RE.test(text)) return { gap: `a logout that ends sessions in ${dr.tables.join(', ')} for a value taken from the request (${text.match(REQUEST_INPUT_RE)[0].replace(/\s+/g, '')}): anyone can end any account's sessions; a logout may only end the caller's own session (from its session or the token it presented)` };
       if (dr.tables.length && !CALLER_CRED_RE.test(text)) return null;
+      if (dr.tables.length && !sessionDeletesKeyedByCaller(text)) return { gap: `a logout that ends sessions in ${dr.tables.join(', ')} that are not keyed by the caller's own session or presented token: it may end any account's sessions` };
       return `a logout that ends only the caller's own session${dr.tables.length ? ` (it revokes the token the caller presented in ${dr.tables.join(', ')})` : ''} and reads or writes no other account's data`;
     }
     return null;
@@ -2308,7 +2569,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
       if (readGate) { entry('gated', `the handler checks the caller itself: ${readGate}`); continue; }
       const af = authFlow(hr.body);
       const dr = dataReads(expanded(hr.body), constOf);
-      if (af.issue && af.verifiedFirst) { entry('public', `a real sign-in or OAuth callback: its handler verifies a credential (${af.verify.what}) before it issues a session or token (${af.issue.what}), and refuses the caller otherwise`); continue; }
+      if (af.issue && af.verifiedFirst) { entry('public', `a real sign-in or OAuth callback: its handler checks a credential (${af.verify.what}) and a failed check refuses the caller on every path before it issues a session or token (${af.issue.what})`); continue; }
       if (!af.issue && !dr.credCols.length) {
         const what = r.catchAll ? 'a catch-all handler' : 'a read';
         if (!dr.touches) { entry('public', `${what} that touches no data store (its resolved handler reads no table, model or collection) and issues no session or token`); continue; }
@@ -2349,9 +2610,24 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // a handler that checks a credential it was sent and then issues a session or token is a sign-in (public by design);
     // one that checks the caller and issues nothing is gated by that check
     if (selfGate && !(af?.issue && af.verifiedFirst)) { entry('gated', `${selfWho} checks the caller itself: ${selfGate}`); ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
-    if (af?.verifiedFirst) { entry('public', `a real sign-in, sign-up or OAuth callback: its handler verifies a credential (${af.verify.what})${af.issue ? ` before it issues a session or token (${af.issue.what})` : ''}, and refuses the caller otherwise`); continue; }
+    // round 23 (ruling 2): a write of the whole request body sets privileges from the body, whatever else it checks
+    const mass = !isRead && hr.resolved ? massAssignment(expanded(hr.body)) : null;
+    if (mass) {
+      entry('gap', `it writes the whole request body into the store (${mass}): the caller can set any field, a role, admin or permission flag included; pick the fields explicitly`);
+      findings.push({ ...base, message: `${method.toUpperCase()} ${full} writes the whole request body into the store (${mass}) with no gate: the caller can set any field, including a role or admin flag (mass assignment).${decoyNote}${mountNote}` });
+      continue;
+    }
+    if (af?.verifiedFirst) { entry('public', `a real sign-in, sign-up or OAuth callback: its handler checks a credential (${af.verify.what})${af.issue ? ` and a failed check refuses the caller on every path before it issues a session or token (${af.issue.what})` : ', and refuses the caller otherwise'}`); continue; }
     const acct = !isRead && hr.resolved ? accountFlow(hr.body) : null;
+    if (acct?.gap) { entry('gap', acct.gap); findings.push({ ...base, message: `${method.toUpperCase()} ${full}: ${acct.gap}.${decoyNote}${mountNote}` }); continue; }
     if (acct) { entry('public', acct); continue; }
+    if (af?.issue && af.ungated) {
+      // round 23 (ruling 1): a check whose result does not decide the flow is no check
+      const why = `it calls ${af.verify.what}, but the result does not decide whether the caller is refused before it issues a session or token (${af.issue.what}): the result is ignored, used only after the token is issued, or checked on only one path, so anyone can sign in as any account`;
+      entry('gap', why);
+      findings.push({ ...base, message: `${method.toUpperCase()} ${full} issues a session or token (${af.issue.what}) whatever ${af.verify.what} returns: a failed check does not refuse the caller first, so anyone can sign in as any account.${decoyNote}${mountNote}` });
+      continue;
+    }
     if (af?.issue) { entry('gap', `it issues a session or token (${af.issue.what}) with no credential check before it${af.verify ? ` (${af.verify.what} comes after, or nothing refuses the caller when it fails)` : ''}: anyone can obtain one for any account`); findings.push({ ...base, message: `${method.toUpperCase()} ${full} issues a session or token (${af.issue.what}) and verifies no credential before it: anyone can sign in as any account.${decoyNote}${mountNote}` }); continue; }
     // round 22 (ruling 1): a captcha stops bots, not strangers: the form stays a gap in the inventory; the finding is
     // ranked likely safe for review order only

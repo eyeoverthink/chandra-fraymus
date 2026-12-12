@@ -8,7 +8,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { can, adminActor, pageVia } from '../mcp/auth.js';
 import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
-import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, scanInventory, confirmInventory, hipaaAppFor } from './findings.js';
+import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor } from './findings.js';
 import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
@@ -64,9 +64,11 @@ export function installSecurityRoutes(app) {
   // round 21 (ruling 1): the inventory of entry points of the last scan, and an admin's confirmation that it is complete.
   // Literal paths, before /:fp. The POST is an admin write (ADMIN_API_ROUTES), so it leaves a signed admin_audit receipt
   // naming who confirmed, with the scan's code hash in its detail.
+  // round 23 (ruling 3): every entry, paged (?page=1&pageSize=500, at most 500 a page), with the total and the
+  // inventory hash, so the panel can load every page and send the hash of what it received
   app.get('/api/security/findings/inventory', findingsRead, route((req, res) => {
-    if (!req.query.root) return res.status(400).json({ error: 'send ?root=<scanned folder>' });
-    res.json(scanInventory(String(req.query.root)));
+    if (!req.query.root) return res.status(400).json({ error: 'send ?root=<scanned folder>[&page=1&pageSize=500]' });
+    res.json(inventoryPage(String(req.query.root), { page: req.query.page ?? 1, pageSize: req.query.pageSize ?? undefined }));
   }));
   // round 21b (ruling 2): the body names the scan and code hash the person viewed ({ root, note, scanId, codeHash }); a
   // newer scan is a 409 "the inventory changed since you viewed it". The shared local identity is refused (403) unless

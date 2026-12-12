@@ -18,7 +18,7 @@ import { own } from './lexer.js';
 /** Round 21b (memory): a shallow copy whose string fields no longer reference the text they were cut from. */
 const detach = (o) => { if (!o || typeof o !== 'object') return o; for (const k of Object.keys(o)) if (typeof o[k] === 'string') o[k] = own(o[k]); return o; };
 
-export const SCANNER_VERSION = '1.3.0';
+export const SCANNER_VERSION = '1.4.0';
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 // round 19 (F3): IaC and config files are analysed for secrets, public exposure, privileged containers and TLS facts
 const CONFIG_EXT = new Set(['.yml', '.yaml', '.env', '.properties', '.ini', '.json', '.jsonc', '.json5', '.tf', '.tfvars', '.hcl', '.bicep', '.toml', '.cfg', '.conf', '.npmrc', '.pypirc', '.netrc', '.yarnrc']);
@@ -522,9 +522,10 @@ export function scanRepo(root, opts = {}) {
     authEntries.push({ file: u.file, line: 1, kind: 'module', state: 'unknown', why });
     authUnknown.push({ file: u.file, line: 1, method: 'ALL', path: '(anything it registers)', why });
   }
-  // round 21: the state counts come from the WHOLE inventory (the stored list is cut at 1,000 entries)
+  // round 21: the state counts come from the WHOLE inventory. Round 23 (ruling 3): so does the stored list: every entry
+  // is kept and served (paged), because a confirmation covers exactly the entries the person was shown
   const stateCounts = {}; for (const e of authEntries) stateCounts[e.state] = (stateCounts[e.state] || 0) + 1;
-  coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks, entries: authEntries.slice(0, 1000), entryCount: authEntries.length, stateCounts };
+  coverage.auth = { endpoints: authStats.endpoints, unknownCount: authUnknown.length, unknown: authUnknown.slice(0, 200), unresolvedMounts: (authModel.graph?.unresolved || []).slice(0, 50), unmodelled: authUnmodelled.slice(0, 200), unmodelledCount: authUnmodelled.length, frameworks, entries: authEntries, entryCount: authEntries.length, stateCounts };
   // round 21 (ruling 1): the code hash an inventory confirmation is tied to, with the scanner version (a new scanner may
   // find a different inventory). Round 21b: it covers EVERY file in the scan root that is not git-ignored or in a
   // dependency / tool tree, skipped and excluded ones included, so an edit to any of them resets a confirmation.
@@ -533,6 +534,7 @@ export function scanRepo(root, opts = {}) {
   const entryFiles = new Set(authEntries.map(e => e.file));
   coverage.codeHash = repoCodeHash(abs, listed.all, shas, (rel) => requiredBy.has(rel) || entryFiles.has(rel));
   coverage.inventoryHash = inventoryHashOf(authEntries);
+  coverage.inventoryHashPrefix = INVENTORY_HASH_PREFIX;
   coverage.options = scanOptionsOf(opts);
   coverage.optionsHash = optionsHashOf(coverage.options, publicData.tables);
   coverage.publicData = { file: PUBLIC_DATA_FILE, tables: publicData.tables, found: publicData.found, ...(publicData.error ? { error: publicData.error } : {}) };
@@ -595,10 +597,16 @@ export function readPublicData(abs) {
     return { found: true, tables, ...(tables.length < list.length ? { error: 'some publicData entries are not table names and were ignored' } : {}) };
   } catch (e) { return { found: true, tables: [], error: `could not be read as JSON (${String(e.message).slice(0, 80)})` }; }
 }
-/** SHA-256 over the whole inventory (every entry's file, line, kind, state, method and path), in a canonical order. */
-export function inventoryHashOf(entries) {
+/**
+ * SHA-256 over the whole inventory (every entry's file, line, kind, state, method and path), in a canonical order.
+ * Round 23 (ruling 3): the panel computes the same hash over the entries it received (inventoryHashOf in
+ * client/src/panels/securityFindings.js): the UTF-8 text `<prefix>\n` followed by one row per entry, the six fields
+ * joined by U+0000 and the rows sorted by UTF-16 code units, each row ended by `\n`.
+ */
+export const INVENTORY_HASH_PREFIX = `chandra-inventory ${SCANNER_VERSION}`;
+export function inventoryHashOf(entries, prefix = INVENTORY_HASH_PREFIX) {
   const rows = (entries || []).map(e => [e.file, e.line, e.kind, e.state, e.method || '', e.path || ''].map(x => String(x ?? '')).join('\u0000')).sort();
-  const h = createHash('sha256').update(`chandra-inventory ${SCANNER_VERSION}\n`);
+  const h = createHash('sha256').update(`${prefix}\n`);
   for (const r of rows) h.update(r + '\n');
   return h.digest('hex');
 }
