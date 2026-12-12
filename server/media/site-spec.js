@@ -29,6 +29,8 @@ import { koParticles, LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
 import { CLINIC_COUNT, STARTER_I18N } from './site-starter-i18n.js';
 import { pickZipTable } from './zip-centroids.js';
 import { bidiFields, bidiMessage } from './bidi.js';
+import { siteUrlNormal, siteUrlPlain, siteUrlProblem } from './public-url.js';
+import { foldDigits } from './digits.js';
 
 const hashSeed = s => { let h = 2166136261; for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
 
@@ -1066,6 +1068,8 @@ export function plainBriefProblem(x) {
   const url = /^(bookingUrl|requestUrl|reservationsUrl) must be/.exec(t);
   if (url) return `The ${url[1] === 'requestUrl' ? 'appointment request' : url[1] === 'bookingUrl' ? 'booking' : 'reservations'} address must be a full secure web address starting with https://.`;
   if (/^a brief must be an object/.test(t)) return 'No details were given for the site.';
+  const site = /^siteUrl (".*?"): siteUrl/.exec(t);
+  if (site) { let u = ''; try { u = JSON.parse(site[1]); } catch { /* keep empty */ } return `The site address cannot be used: ${siteUrlPlain(u) || 'it is not a public secure (https) web address'}. Enter the address your site will live at (it starts with https://), or leave it empty and set it later in Site settings.`; }
   if (/hidden character/.test(t)) return t;
   return 'Some details for the site are missing or not valid. Ask your web team to check them.';
 }
@@ -1083,6 +1087,9 @@ export function briefProblems(brief) {
   // round 20: a bidirectional control character in a name or title (R20: U+202E in the brand reversed the text on
   // every page, <title> included); the message is the owner's sentence (it is also SiteBuildError.messages)
   for (const f of bidiFields(brief)) p.push(bidiMessage(f, /^(brand\.name|name)$/.test(f.path) ? 'business name' : null));
+  // round 22: the site's public address from the brief wizard (siteUrl); the older baseUrl key is passed through and
+  // publishing waits while it is a reserved or placeholder name
+  if (brief.siteUrl != null && String(brief.siteUrl).trim() && siteUrlProblem(brief.siteUrl)) p.push(`siteUrl ${JSON.stringify(String(brief.siteUrl).slice(0, 200))}: ${siteUrlProblem(brief.siteUrl)}`);
   return p;
 }
 
@@ -1098,7 +1105,7 @@ export function briefProblems(brief) {
  */
 export function briefClaims(brief = {}, vertical = normaliseVertical(brief.vertical || brief.industry), kind = null) {
   const out = new Set();
-  const SKIP = new Set(['generated', 'mobile', 'bookingUrl', 'requestUrl', 'reservationsUrl', 'baseUrl', 'email', 'phone', 'palette', 'ui', 'locales', 'defaultLocale', 'currency', 'zipTable', 'geo', 'emergencyNumber', 'emergencyNumberOverride', 'machineTranslationLater', 'translation', 'pages', 'vertical', 'industry', 'kind', 'setting', 'season']);
+  const SKIP = new Set(['generated', 'mobile', 'bookingUrl', 'requestUrl', 'reservationsUrl', 'baseUrl', 'siteUrl', 'email', 'phone', 'palette', 'ui', 'locales', 'defaultLocale', 'currency', 'zipTable', 'geo', 'emergencyNumber', 'emergencyNumberOverride', 'machineTranslationLater', 'translation', 'pages', 'vertical', 'industry', 'kind', 'setting', 'season']);
   const walk = v => { if (typeof v === 'string') { for (const c of claimsIn(v)) out.add(c.key); return; } if (Array.isArray(v)) return v.forEach(walk); if (isObj(v)) for (const [k, x] of Object.entries(v)) if (!SKIP.has(k)) walk(x); };
   walk(brief);
   for (const c of brief.clinics || []) for (const k of c.services || []) if (typeof k === 'string') out.add(`svc:${k}`);
@@ -1108,7 +1115,19 @@ export function briefClaims(brief = {}, vertical = normaliseVertical(brief.verti
   return [...out].sort();
 }
 
+/**
+ * Round 22: digits typed in any script in the brief's number fields (emergency number, phones, postcodes) as ASCII
+ * digits (R22: the wizard took "۱۱۵" and publishing then said it did not match 115). A copy; the brief is not changed.
+ */
+const BRIEF_DIGIT_KEYS = new Set(['emergencyNumber', 'phone', 'fax', 'postalCode', 'postcode', 'zip']);
+export function foldBriefDigits(brief) {
+  const walk = (v, on) => (typeof v === 'string' ? (on ? foldDigits(v) : v) : Array.isArray(v) ? v.map(x => walk(x, on)) : isObj(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, on || BRIEF_DIGIT_KEYS.has(k))])) : v);
+  return isObj(brief) ? walk(brief, false) : brief;
+}
+
 export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto', siteImages = null, photoPainter = null, photoWaitMs = undefined, mapSource = null } = {}) {
+  brief = foldBriefDigits(brief);
+  if (isObj(brief) && brief.siteUrl != null && siteUrlNormal(brief.siteUrl)) brief = { ...brief, baseUrl: siteUrlNormal(brief.siteUrl) };
   const problems = briefProblems(brief);
   // round 20: messages are the same problems without the developer prefix, for a person (the Site CMS shows those)
   if (problems.length) throw Object.assign(new SiteBuildError(problems.map(x => `brief: ${x}`)), { messages: problems.map(plainBriefProblem) });
