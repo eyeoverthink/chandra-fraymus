@@ -54,6 +54,8 @@ export const EMERGENCY_NUMBERS = {
   TH: ['1669'], VN: ['115'], ID: ['119', '112'], MY: ['999', '112'], PH: ['911'], PK: ['1122'], BD: ['999'], LK: ['1990'], NP: ['102'],
   IR: ['115'], IQ: ['122'], JO: ['193'], LB: ['140'], QA: ['999'], KW: ['112'], DZ: ['14'], UG: ['999', '112'], ET: ['907'],
   EC: ['911'], VE: ['171'], UY: ['911'], CR: ['911'], PA: ['911'], DO: ['911'], GT: ['128'], BO: ['118'],
+  // round 21: Mongolia, 103 ambulance (101 fire, 102 police); UNCERTAIN, read again before a client launch there
+  MN: ['103'],
 };
 
 // Round 20 review: numbers a brief may give that the starter does not print. ZA 10111 is the national emergency (SAPS)
@@ -68,7 +70,7 @@ export const DIAL_CODES = {
   TW: '886', SG: '65', IN: '91', AU: '61', NZ: '64', KE: '254', TZ: '255', ZA: '27', NG: '234', GH: '233', MA: '212', TN: '216', EG: '20', AE: '971', SA: '966',
   IL: '972', RU: '7', UA: '380', BY: '375', KZ: '7', GE: '995', AM: '374', AL: '355', RS: '381', BA: '387', ME: '382', MK: '389', TH: '66', VN: '84', ID: '62',
   MY: '60', PH: '63', PK: '92', BD: '880', LK: '94', NP: '977', IR: '98', IQ: '964', JO: '962', LB: '961', QA: '974', KW: '965', DZ: '213', UG: '256', ET: '251',
-  EC: '593', VE: '58', UY: '598', CR: '506', PA: '507', DO: '1', GT: '502', BO: '591',
+  EC: '593', VE: '58', UY: '598', CR: '506', PA: '507', DO: '1', GT: '502', BO: '591', MN: '976',
 };
 
 /** The numbers for one country, or null when the table does not know it. */
@@ -108,20 +110,41 @@ export function emergencyText(countries, lang = 'en', { given = null } = {}) {
 // Alpha-3 codes for every country in the table, written by hand; names in English and in the languages the site builder
 // writes (Intl.DisplayNames), accent- and case-folded; plus common English aliases.
 const ALPHA3 = { AUT: 'AT', BEL: 'BE', BGR: 'BG', HRV: 'HR', CYP: 'CY', CZE: 'CZ', DNK: 'DK', EST: 'EE', FIN: 'FI', FRA: 'FR', DEU: 'DE', GRC: 'GR', HUN: 'HU', IRL: 'IE', ITA: 'IT', LVA: 'LV', LTU: 'LT', LUX: 'LU', MLT: 'MT', NLD: 'NL', POL: 'PL', PRT: 'PT', ROU: 'RO', SVK: 'SK', SVN: 'SI', ESP: 'ES', SWE: 'SE', ISL: 'IS', LIE: 'LI', NOR: 'NO', CHE: 'CH', GBR: 'GB', TUR: 'TR', USA: 'US', CAN: 'CA', MEX: 'MX', BRA: 'BR', ARG: 'AR', CHL: 'CL', COL: 'CO', PER: 'PE', JPN: 'JP', KOR: 'KR', CHN: 'CN', HKG: 'HK', TWN: 'TW', SGP: 'SG', IND: 'IN', AUS: 'AU', NZL: 'NZ', KEN: 'KE', TZA: 'TZ', ZAF: 'ZA', NGA: 'NG', GHA: 'GH', MAR: 'MA', TUN: 'TN', EGY: 'EG', ARE: 'AE', SAU: 'SA', ISR: 'IL', RUS: 'RU', UKR: 'UA', BLR: 'BY', KAZ: 'KZ', GEO: 'GE', ARM: 'AM', ALB: 'AL', SRB: 'RS', BIH: 'BA', MNE: 'ME', MKD: 'MK', THA: 'TH', VNM: 'VN', IDN: 'ID', MYS: 'MY', PHL: 'PH', PAK: 'PK', BGD: 'BD', LKA: 'LK', NPL: 'NP', IRN: 'IR', IRQ: 'IQ', JOR: 'JO', LBN: 'LB', QAT: 'QA', KWT: 'KW', DZA: 'DZ', UGA: 'UG', ETH: 'ET', ECU: 'EC', VEN: 'VE', URY: 'UY', CRI: 'CR', PAN: 'PA', DOM: 'DO', GTM: 'GT', BOL: 'BO' };
-const ALIASES = { uk: 'GB', 'great britain': 'GB', britain: 'GB', england: 'GB', scotland: 'GB', wales: 'GB', 'northern ireland': 'GB', usa: 'US', 'u.s.': 'US', 'u.s.a.': 'US', america: 'US', 'united states of america': 'US', holland: 'NL', turkey: 'TR', turkiye: 'TR', korea: 'KR', 'south korea': 'KR', 'republic of korea': 'KR', czechia: 'CZ', 'czech republic': 'CZ', 'hong kong': 'HK', uae: 'AE', emirates: 'AE', russia: 'RU', vietnam: 'VN', 'viet nam': 'VN', persia: 'IR', macedonia: 'MK', 'north macedonia': 'MK', bosnia: 'BA', 'bosnia and herzegovina': 'BA' };
-const NAME_LOCALES = ['en', 'fr', 'es', 'de', 'it', 'pt', 'nl', 'da', 'sv', 'nb', 'fi', 'is', 'pl', 'cs', 'sk', 'hu', 'ro', 'bg', 'hr', 'sr', 'sl', 'el', 'tr', 'ru', 'uk', 'be', 'kk', 'ka', 'hy', 'sq', 'mk', 'ar', 'he', 'fa', 'ur', 'hi', 'bn', 'ne', 'si', 'th', 'vi', 'id', 'ms', 'fil', 'ja', 'ko', 'zh', 'zh-Hant', 'sw', 'am', 'af', 'zu', 'et', 'lv', 'lt', 'mt', 'ga'];
+const ALIASES = { uk: 'GB', 'great britain': 'GB', britain: 'GB', england: 'GB', scotland: 'GB', wales: 'GB', 'northern ireland': 'GB', usa: 'US', 'u.s.': 'US', 'u.s.a.': 'US', america: 'US', 'united states of america': 'US', holland: 'NL', turkey: 'TR', turkiye: 'TR', korea: 'KR', 'south korea': 'KR', 'republic of korea': 'KR', czechia: 'CZ', 'czech republic': 'CZ', 'hong kong': 'HK', uae: 'AE', emirates: 'AE', russia: 'RU', vietnam: 'VN', 'viet nam': 'VN', persia: 'IR', macedonia: 'MK', 'north macedonia': 'MK', bosnia: 'BA', 'bosnia and herzegovina': 'BA',
+  // round 21: the country's own name as people write it in an address, where Intl gives only the short form
+  'монгол улс': 'MN', 'mongol uls': 'MN', 'ityoophiyaa': 'ET', 'itoophiyaa': 'ET', 'ityopya': 'ET', 'ityopʼya': 'ET', 'hayastan': 'AM', 'հայաստանի հանրապետություն': 'AM', 'ኢትዮጵያ ፌዴራላዊ ዲሞክራሲያዊ ሪፐብሊክ': 'ET' };
+// round 21: om (Afaan Oromo) and mn (Mongolian) added; am and hy were there. R21: "Монгол Улс", "Ityoophiyaa" and
+// "Монгол" did not resolve, because names were read only for countries in the emergency table and not in om or mn.
+const NAME_LOCALES = ['om', 'mn', 'en', 'fr', 'es', 'de', 'it', 'pt', 'nl', 'da', 'sv', 'nb', 'fi', 'is', 'pl', 'cs', 'sk', 'hu', 'ro', 'bg', 'hr', 'sr', 'sl', 'el', 'tr', 'ru', 'uk', 'be', 'kk', 'ka', 'hy', 'sq', 'mk', 'ar', 'he', 'fa', 'ur', 'hi', 'bn', 'ne', 'si', 'th', 'vi', 'id', 'ms', 'fil', 'ja', 'ko', 'zh', 'zh-Hant', 'sw', 'am', 'af', 'zu', 'et', 'lv', 'lt', 'mt', 'ga'];
 const foldName = s => String(s ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[’'`]/g, '').replace(/[.,()]/g, ' ').replace(/\s+/g, ' ').trim().replace(/^the /, '');
 let NAMES = null;
+// round 21: every ISO 3166-1 region Intl names (not only the countries in the emergency table), so a clinic in a country
+// without an emergency entry is named as such ("we have no emergency number on file for X") instead of "not a country"
+const NOT_COUNTRIES = new Set(['EU', 'EZ', 'UN', 'QO', 'XA', 'XB', 'ZZ', 'UK']);
+let REGIONS = null;
+export function allRegions() {
+  if (REGIONS) return REGIONS;
+  const en = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' });
+  REGIONS = [];
+  for (let a = 65; a <= 90; a++) for (let b = 65; b <= 90; b++) {
+    const c = String.fromCharCode(a, b);
+    if (NOT_COUNTRIES.has(c)) continue;
+    let n = null; try { n = en.of(c); } catch { n = null; }
+    if (n && n !== c) REGIONS.push(c);
+  }
+  return REGIONS;
+}
 const names = () => {
   if (NAMES) return NAMES;
   NAMES = new Map();
+  const regions = allRegions();
   for (const l of NAME_LOCALES) {
-    let dn; try { dn = new Intl.DisplayNames([l], { type: 'region', fallback: 'none' }); } catch { continue; }
-    for (const c of Object.keys(EMERGENCY_NUMBERS)) {
-      if (c === 'UK') continue;
-      for (const style of ['long', 'short']) {
-        let n; try { n = (style === 'long' ? dn : new Intl.DisplayNames([l], { type: 'region', fallback: 'none', style: 'short' })).of(c); } catch { n = null; }
-        if (n && !NAMES.has(foldName(n))) NAMES.set(foldName(n), c);
+    let long, short; try { long = new Intl.DisplayNames([l], { type: 'region', fallback: 'none' }); short = new Intl.DisplayNames([l], { type: 'region', fallback: 'none', style: 'short' }); } catch { continue; }
+    // countries in the emergency table first, so a name two regions share resolves to the one we can check
+    for (const c of [...Object.keys(EMERGENCY_NUMBERS).filter(k => k !== 'UK'), ...regions]) {
+      for (const dn of [long, short]) {
+        let n; try { n = dn.of(c); } catch { n = null; }
+        if (n && n !== c && !NAMES.has(foldName(n))) NAMES.set(foldName(n), c);
       }
     }
   }

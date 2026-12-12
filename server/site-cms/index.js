@@ -23,9 +23,11 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { extname, join, relative, resolve, isAbsolute } from 'node:path';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
-import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, FIELD_LABELS, ownerProblems, placeholderImages, runQualityGate, SECTION_TYPES } from '../media/site-builder.js';
+import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, eachLocalised, emergencyCheckOf, englishForNowOf, FIELD_LABELS, formTargets, hiddenLocalesOf, isUntranslated, ownerProblems, placeholderImages, runQualityGate, SECTION_TYPES, UI_STRINGS, uiTable } from '../media/site-builder.js';
 import { BUILDER_WRITTEN_LOCALES } from '../media/site-ui-strings.js';
-import { bidiFields, bidiMessage } from '../media/bidi.js';
+import { bidiControlIn, bidiFields, bidiMessage, codePointOf } from '../media/bidi.js';
+import { publicUrlPlain, publicUrlProblem } from '../media/public-url.js';
+import { parseCsv, parseXliff, toCsv, toXliff, TranslationFileError } from './translations.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
 import { KEYS_DIR, sealSecret, unsealSecret, writeSecretFile } from '../key-store.js';
@@ -84,7 +86,9 @@ export function importSite(slug, spec, { baseDir, by = 'import', fromBrief = fal
   const base = JSON.parse(JSON.stringify(spec));
   // round 18 review: the emergency-number record (with its owner override) and machineTranslationLater are the owner's
   // word, given in a brief; a raw imported spec cannot bring its own (they would waive publish checks)
-  if (!fromBrief) { delete base.emergency; delete base.machineTranslationLater; delete base.nativeReviewConfirmed; }
+  // round 21: so is "publish in English for now" (englishForNow), which only the CMS control records
+  if (!fromBrief) { delete base.emergency; delete base.machineTranslationLater; delete base.nativeReviewConfirmed; delete base.englishForNow; }
+  else delete base.englishForNow;
   const pages = base.pages; delete base.pages;
   const coll = { clinics: [], providers: [], properties: [] };
   for (const p of pages) {
@@ -182,11 +186,62 @@ function reviewList(slug) {
   }
   groupReview(out);
   for (const r of out) r.message = reviewMessage(r);
+  // round 21: everything else publishing refuses gets a line too, each with the control that fixes it (R21: the
+  // emergency confirm, the receiver address and "publish in English" pointed at no control in the CMS)
+  const spec = assembleSpec(slug);
+  const problems = ownerProblems(spec);
+  const englishNow = englishForNowOf(base), hidden = hiddenLocalesOf(spec);
+  for (const r of out) if ((r.kind === 'translate' || r.kind === 'ui') && englishNow.has(String(r.locale || /\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$/.exec(r.path || '')?.[1] || '').toLowerCase())) r.blocking = false;
+  const emp = problems.filter(p => p.kind === 'emergency');
+  if (emp.length) out.push({ collection: 'site', id: slug, path: 'emergency', kind: 'emergency', given: emp[0].given, reasons: emp.map(p => p.reason), canConfirm: emp.every(p => p.reason === 'unchecked' || p.reason === 'mismatch'), message: emp.map(p => p.message).join(' ') });
+  for (const p of problems.filter(x => x.kind === 'formUrl')) out.push({ collection: 'site', id: slug, path: p.field, kind: 'formUrl', field: p.field, url: p.url, message: p.message });
+  for (const p of problems.filter(x => x.kind === 'claim')) out.push({ collection: 'site', id: slug, path: p.path, kind: 'claim', key: p.key, message: p.message });
+  for (const c of COLLECTIONS) for (const it of items(slug, c)) for (const f of bidiFields(it.data)) out.push({ collection: c, id: it.id, path: f.path, kind: 'bidi', message: bidiMessage(f) });
+  for (const f of bidiFields(base)) out.push({ collection: 'site', id: slug, path: f.path, kind: 'bidi', message: bidiMessage(f, /^brand\.name/.test(f.path) ? 'business name' : null) });
+  const byLocale = new Map();
+  for (const p of problems) if (p.kind === 'translate' || p.kind === 'ui') { const x = byLocale.get(p.locale) || { count: 0, ui: false }; if (p.kind === 'ui') x.ui = true; else x.count += p.count || 0; byLocale.set(p.locale, x); }
+  for (const [l, x] of byLocale) {
+    const lang = langEn(l);
+    out.push({ collection: 'site', id: slug, path: `language.${l}`, kind: 'language', locale: l, count: x.count, ui: x.ui,
+      message: `The ${lang} pages have ${x.count ? `${x.count} text${x.count > 1 ? 's' : ''} not yet in ${lang}` : ''}${x.count && x.ui ? ' and ' : ''}${x.ui ? 'their menu, buttons and form labels in English' : ''}. Fill them all at once with a translation file (export it, fill it, import it), or choose "Publish in English for now": the ${lang} pages then go live in English and stay out of the language menu until they are translated.` });
+  }
+  for (const l of englishNow) if (hidden.has(l)) {
+    const rec = base.englishForNow?.[l] || {};
+    out.push({ collection: 'site', id: slug, path: `language.${l}`, kind: 'language', locale: l, englishForNow: true, blocking: false,
+      message: `${langEn(l)} is published in English for now (your choice${rec.by ? `, recorded by ${rec.by}` : ''}${rec.at ? ` on ${new Date(rec.at).toISOString().slice(0, 10)}` : ''}). Those pages stay out of the language menu until every text is translated.` });
+  }
   // photos first: while the site still shows generated placeholder art, "add real photos" heads the list (it changes
   // the look more than anything else on it); it names where the placeholders are. Not a publish blocker.
-  const pics = placeholderImages(assembleSpec(slug));
+  const pics = placeholderImages(spec);
   if (pics.placeholders) { const label = pics.onlyPlaceholders ? `Add real photos: all ${pics.placeholders} pictures are placeholder art` : `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art`; out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label, message: `${label}. Upload them in the Images tab and pick them for each section.` }); }
+  for (const r of out) r.action = reviewAction(r);
   return out;
+}
+
+/** Round 21: the control for one publish refusal (ownerProblems entry), the same as its Review list line's. */
+export function problemAction(p) {
+  const kind = p.kind === 'translate' ? 'language' : p.kind;
+  return { kind: p.kind, ...(reviewAction({ ...p, kind, items: p.group ? [] : undefined }) || { type: 'none', label: '' }), ...(p.locale ? { locale: p.locale } : {}) };
+}
+
+/**
+ * Round 21: the control that fixes a review line or a publish refusal (the Site CMS panel puts a button beside each):
+ *   images · confirm · text (type it here) · translations (export / import, publish in English for now) · emergency ·
+ *   formUrl · claim
+ */
+export function reviewAction(r) {
+  switch (r.kind) {
+    case 'photos': return { type: 'images', label: 'Open Images' };
+    case 'placeholder': return { type: 'confirm', label: r.group ? `Confirm all ${r.items?.length ?? ''}`.trim() : 'Confirm' };
+    case 'native': return { type: 'confirm', label: 'Confirm' };
+    case 'translate': case 'review': return { type: 'text', label: 'Type it' };
+    case 'bidi': return { type: 'text', label: 'Retype it' };
+    case 'ui': case 'language': return { type: 'translations', locale: r.locale || /\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$/.exec(r.path || '')?.[1] || null, label: r.englishForNow ? 'Open Translations' : 'Translate or publish in English' };
+    case 'emergency': return { type: 'emergency', label: 'Open Emergency number' };
+    case 'formUrl': return { type: 'formUrl', field: r.field, label: r.field === 'bookingUrl' ? 'Change the booking address' : 'Change the request form address' };
+    case 'claim': return { type: 'claim', key: r.key, label: 'Confirm' };
+    default: return null;
+  }
 }
 
 // ── round 20: what the owner reads ──────────────────────────────────────────────────────────────────────────────────
@@ -335,6 +390,329 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
   return { confirmed: { collection, id: idOf(id), path, field }, by };
 }
 
+// ── round 21: owner controls for what used to need a new brief ──────────────────────────────────────────────────────
+// R21: three publish refusals told the owner to do things the CMS had no control for (confirm the emergency number,
+// change the receiver address, publish untranslated text in English). Each is a control now, recorded as the owner's
+// word the way a brief records it (who and when, in site_cms_confirmations). ADMIN scope over HTTP (they clear the gate).
+const saveBase = (r, base) => db.prepare('UPDATE site_cms_sites SET spec = ?, updated_at = ? WHERE slug = ?').run(JSON.stringify(base), Date.now(), r.slug);
+const recordOwner = (r, path, field, by) => db.prepare('INSERT INTO site_cms_confirmations (site, collection, item, path, field, confirmed_by, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+  .run(r.slug, 'site', r.slug, String(path).slice(0, 300), field == null ? null : String(field).slice(0, 120), String(by || 'local').slice(0, 120), Date.now());
+const writeItem = (r, collection, id, data, by) => {
+  db.prepare('UPDATE site_cms_items SET data = ?, updated_at = ?, updated_by = ? WHERE site = ? AND collection = ? AND id = ?').run(JSON.stringify(data), Date.now(), String(by).slice(0, 120), r.slug, collection, id);
+  db.prepare('UPDATE site_cms_sites SET updated_at = ? WHERE slug = ?').run(Date.now(), r.slug);
+};
+const hasClinics = spec => (spec.pages || []).some(p => (p.sections || []).some(s => s.type === 'clinicFinder' || s.type === 'requestForm'));
+
+/**
+ * The emergency number the site prints ("If this is an emergency, call …"), and the owner's confirmation that it is
+ * right for the business (the brief's emergencyNumberOverride). The footer line and the request form's notice are
+ * rewritten with the new number in every language. A number that is not plain digits, or that carries another
+ * country's calling code, is refused (a confirmation does not lift that, as in a brief).
+ */
+export async function setEmergencyNumber(slug, { number, confirm = false } = {}, { by = 'local' } = {}) {
+  const r = siteRow(slug);
+  const base = JSON.parse(r.spec), spec = assembleSpec(r.slug);
+  if (!base.emergency && !hasClinics(spec)) throw err('This site has no emergency line to set.', 400, 'no clinic finder or request form on this site');
+  const text = String(number ?? '').trim();
+  if (!text) throw err('Type the emergency number visitors should call, for example 112.', 400, 'number is required');
+  if (text.length > 60) throw err('Type only the emergency number (at most 60 characters).', 400, 'number longer than 60 characters');
+  const prev = base.emergency || null;
+  const em = { given: text, override: confirm === true, clinics: Array.isArray(prev?.clinics) ? prev.clinics : [] };
+  const check = emergencyCheckOf({ ...spec, emergency: em });
+  if (check.badFormat) throw err(`The emergency number "${text}" must be written in digits only (a + in front is fine), for example ${Object.values(check.expected || {})[0]?.[0] || '112'}. Visitors are told to call exactly what is written.`, 400, 'emergency number is not plain digits');
+  if (check.wrongCountryCode?.length) throw err(`The emergency number "${text}" starts with the country code ${check.wrongCountryCode.join(', ')}, which is not the code of the country your clinics are in. Write the number as people dial it there.`, 400, `wrong country code ${check.wrongCountryCode.join(', ')}`);
+  const { CLINIC_STARTER, emergencyLine } = await import('../media/site-spec.js');
+  const { emergencyText } = await import('../media/emergency-numbers.js');
+  const countries = (spec.pages || []).flatMap(p => (p.sections || []).filter(s => s.type === 'clinicFinder').flatMap(s => s.items || [])).map(c => c.address?.country).filter(Boolean);
+  const codes = localesOf(r);
+  const oldText = l => (prev?.given ? String(prev.given) : emergencyText(countries, l).text);
+  // a line still as the starter wrote it is written again with the new number; a line the owner changed keeps their
+  // words, with the old number replaced where it appears
+  const rewrite = (cells, tpl) => {
+    if (!isObj(cells)) return cells;
+    const outCells = { ...cells };
+    for (const l of codes) {
+      const cur = cells[l], was = oldText(l);
+      if (cur == null) continue;
+      if (cellText(cur) === cellText(emergencyLine(tpl, l, was))) outCells[l] = emergencyLine(tpl, l, text);
+      else if (was && cellText(cur).includes(was)) outCells[l] = isObj(cur) ? { ...cur, text: cur.text.split(was).join(text) } : String(cur).split(was).join(text);
+    }
+    return outCells;
+  };
+  if (base.footer?.note) {
+    base.footer.note = rewrite(base.footer.note, CLINIC_STARTER.footerNote);
+    if (Array.isArray(base.footer.placeholder)) { base.footer.placeholder = base.footer.placeholder.filter(f => f !== 'note'); if (!base.footer.placeholder.length) delete base.footer.placeholder; }
+  }
+  const t = Date.now();
+  base.emergency = { ...check, clinics: em.clinics, setBy: String(by).slice(0, 120), setAt: t, ...(confirm === true ? { confirmedBy: String(by).slice(0, 120), confirmedAt: t } : {}) };
+  db.transaction(() => {
+    saveBase(r, base);
+    for (const row of items(r.slug, 'pages')) {
+      let changed = false;
+      for (const s of row.data.sections || []) if (s.type === 'requestForm' && s.notice) { const n = rewrite(s.notice, CLINIC_STARTER.notice); if (JSON.stringify(n) !== JSON.stringify(s.notice)) { s.notice = n; changed = true; } }
+      if (changed) writeItem(r, 'pages', row.id, row.data, by);
+    }
+    recordOwner(r, 'emergency', confirm === true ? `number ${text} confirmed` : `number ${text}`, by);
+  })();
+  const left = ownerProblems(assembleSpec(r.slug)).filter(p => p.kind === 'emergency');
+  return { emergency: { given: text, override: confirm === true, blocked: left.length > 0 }, messages: left.map(p => p.message), by: String(by).slice(0, 120) };
+}
+
+/** The address a form sends visitors' details to: requestUrl (appointment request forms) or bookingUrl (booking form). */
+export function setFormUrl(slug, { field, url } = {}, { by = 'local' } = {}) {
+  const r = siteRow(slug);
+  if (!['requestUrl', 'bookingUrl'].includes(field)) throw err('Choose the request form address or the booking address.', 400, 'field must be requestUrl or bookingUrl');
+  const u = String(url ?? '').trim();
+  const why = publicUrlProblem(u, field);
+  if (why) throw err(`That address cannot receive the form: ${publicUrlPlain(u)}. Enter the public https address of the service that receives it.`, 400, why);
+  const base = JSON.parse(r.spec);
+  let n = 0;
+  db.transaction(() => {
+    if (field === 'bookingUrl') {
+      if (!formTargets(assembleSpec(r.slug)).some(x => x.field === 'bookingUrl') && !base.booking) throw err('This site has no booking form.', 404, 'no booking section or booking settings');
+      base.booking = { ...(base.booking || {}), engineUrl: u }; n++;
+      saveBase(r, base);
+    } else {
+      for (const row of items(r.slug, 'pages')) {
+        let changed = false;
+        for (const s of row.data.sections || []) if (s.type === 'requestForm') { s.action = u; changed = true; n++; }
+        if (changed) writeItem(r, 'pages', row.id, row.data, by);
+      }
+      if (!n) throw err('This site has no appointment request form.', 404, 'no requestForm section');
+    }
+    recordOwner(r, field, u.slice(0, 120), by);
+  })();
+  return { field, url: u, forms: n, by: String(by).slice(0, 120) };
+}
+
+/**
+ * "Publish in English for now" for one locale: its untranslated text (and an English interface) no longer blocks
+ * publishing; its pages go live with that text marked lang="en" and stay out of the language switcher, hreflang and the
+ * sitemap until every string is translated. Recorded with who and when; on: false takes it back.
+ */
+export function setEnglishForNow(slug, { locale, on = true } = {}, { by = 'local' } = {}) {
+  const r = siteRow(slug);
+  const l = String(locale || '').toLowerCase();
+  if (!localesOf(r).includes(l)) throw err(`${langEn(l || '?')} is not one of this site's languages.`, 400, `${l} is not one of ${localesOf(r).join(', ')}`);
+  const base = JSON.parse(r.spec);
+  const now = { ...(isObj(base.englishForNow) ? base.englishForNow : {}) };
+  if (on) now[l] = { by: String(by).slice(0, 120), at: Date.now() }; else delete now[l];
+  if (Object.keys(now).length) base.englishForNow = now; else delete base.englishForNow;
+  db.transaction(() => { saveBase(r, base); recordOwner(r, `englishForNow.${l}`, on ? 'on' : 'off', by); })();
+  const spec = assembleSpec(r.slug);
+  return { locale: l, on: !!on, hidden: hiddenLocalesOf(spec).has(l), by: String(by).slice(0, 120) };
+}
+
+/** A claim the site makes that the brief did not (a spa, a service): the owner confirms it is true for the business. */
+export function confirmClaim(slug, { key } = {}, { by = 'local' } = {}) {
+  const r = siteRow(slug);
+  const k = String(key || '');
+  if (!ownerProblems(assembleSpec(r.slug)).some(p => p.kind === 'claim' && p.key === k)) throw err('nothing to confirm here: the site makes no such claim that needs you.', 404, `no open claim ${k}`);
+  const base = JSON.parse(r.spec);
+  base.claims = { ...(isObj(base.claims) ? base.claims : {}), allowed: [...new Set([...(Array.isArray(base.claims?.allowed) ? base.claims.allowed : []), k])] };
+  db.transaction(() => { saveBase(r, base); recordOwner(r, 'claims', k, by); })();
+  return { confirmed: k, by: String(by).slice(0, 120) };
+}
+
+// ── round 21: one text, anywhere (the Review list's "Type it"), and translation files ────────────────────────────────
+// Keys of fields that hold words a visitor reads; anything else (addresses of forms, image files, ids, settings) is
+// not a text field. A localized cell ({ en, fr }) is text wherever it is.
+const TEXT_KEYS = new Set(['name', 'title', 'text', 'body', 'tagline', 'subline', 'description', 'street', 'city', 'region', 'caption', 'quote', 'q', 'a', 'label', 'note', 'notice', 'bio', 'credentials', 'eyebrow', 'navLabel', 'consent', 'submitLabel', 'metaTitle', 'source', 'alt', 'slug', 'hoursText', 'specialty', 'bed', 'unit']);
+const NOT_TEXT = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'claims', 'emergency', 'englishForNow', 'uiTranslatedKeys', 'mapArt', 'action', 'engineUrl', 'url', 'href', 'src', 'id', 'booking', 'baseUrl', 'basePath', 'locales', 'defaultLocale', 'schemaType', 'social', 'images']);
+const segsOf = path => String(path || '').replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
+const LOCALE_SEG = /^[a-z]{2,3}(-[a-z0-9]{2,8})?$/i;
+function docOf(r, collection, id) {
+  if (collection === 'site') return { data: JSON.parse(r.spec), save: (data, by) => saveBase(r, data) };
+  if (!COLLECTIONS.includes(collection)) throw err('That kind of item cannot be edited here.', 400, `collection must be site or one of ${COLLECTIONS.join(', ')}`);
+  const row = db.prepare('SELECT id, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, idOf(id));
+  if (!row) throw err('That item no longer exists.', 404, `no ${collection} item ${id}`);
+  return { data: JSON.parse(row.data), save: (data, by) => writeItem(r, collection, row.id, data, by) };
+}
+/** Where a text goes: the parent object and key, or a plain refusal. locales: the site's locales. */
+function textSlot(data, path, locales) {
+  const seg = segsOf(path);
+  if (!seg.length || seg.some(s => NOT_TEXT.has(s))) throw err('That is not a text on the site.', 400, `${path}: not a text field`);
+  const last = seg.at(-1), parent = seg.slice(0, -1).reduce((n, k) => (n == null ? n : n[k]), data);
+  if (!parent || typeof parent !== 'object') throw err('That text is not on the site (any more).', 404, `${path}: no such field`);
+  if (LOCALE_SEG.test(last) && !Array.isArray(parent) && Object.keys(parent).length && Object.keys(parent).every(k => LOCALE_SEG.test(k))) {
+    if (!locales.includes(last.toLowerCase())) throw err(`${langEn(last)} is not one of this site's languages.`, 400, `${path}: ${last} is not one of ${locales.join(', ')}`);
+    return { parent, key: last };
+  }
+  if (TEXT_KEYS.has(last) && typeof parent[last] === 'string') return { parent, key: last };
+  throw err('That is not a text on the site.', 400, `${path}: not a text field (a localized cell or a plain text field)`);
+}
+const textProblem = (v, what = 'The text') => {
+  if (typeof v !== 'string') return `${what} must be plain text.`;
+  if (v.length > TEXT_MAX) return `${what} is too long (${TEXT_MAX} characters at most).`;
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(v)) return `${what} contains an invisible control character. Type it again as plain text.`;
+  const ch = bidiControlIn(v);
+  if (ch) return `${what} contains a hidden character (${codePointOf(ch)}) that changes the direction of the text, so it could read differently from what you typed. Type it again without that character.`;
+  return null;
+};
+
+/** Write one text: { collection, id, path, value }. A translation keeps the sample marks of the fact it translates. */
+export function setText(slug, { collection, id, path, value } = {}, { by = 'staff' } = {}) {
+  const r = siteRow(slug);
+  const doc = docOf(r, collection, id);
+  const { parent, key } = textSlot(doc.data, path, localesOf(r));
+  const v = typeof value === 'string' ? value.trim() : value;
+  const bad = textProblem(v);
+  if (bad) throw err(bad, 400, `${path}: refused`);
+  if (!v) throw err('Type the text first (it cannot be empty).', 400, `${path}: empty`);
+  parent[key] = v;
+  doc.save(doc.data, by);
+  return { collection, id, path, value: v };
+}
+
+const UI_KEYS = () => Object.keys(UI_STRINGS.en);
+const placeholdersOf = s => (String(s).match(/\{\w+\}/g) || []).sort();
+function contextOf(collection, docData, path, siteBase) {
+  const seg = segsOf(path);
+  const field = seg.filter(s => !/^\d+$/.test(s)).at(-1) || path;
+  const what = { title: 'heading', text: 'text', body: 'text', description: 'page description (search results)', slug: 'web address part (letters, digits and dashes)', navLabel: 'menu label', eyebrow: 'small heading', q: 'question', a: 'answer', alt: 'picture description (for screen readers)', label: 'button or link text', notice: 'notice above the form', consent: 'consent checkbox', note: 'footer note', tagline: 'tagline', subline: 'line under the business name', name: 'name', caption: 'picture caption', bio: 'biography', submitLabel: 'send button' }[field] || field;
+  const label = v => cellText(isObj(v) ? (v.en ?? Object.values(v)[0]) : v);
+  if (collection === 'pages') {
+    const si = seg[0] === 'sections' ? Number(seg[1]) : null;
+    const s = si != null ? docData.sections?.[si] : null;
+    return `Page "${label(docData.title) || docData.id}"${s ? `, ${SECTION_WORDS[s.type] || s.type} section` : ''}: ${what}`;
+  }
+  if (collection === 'clinics') return `Clinic "${label(docData.name)}": ${what}`;
+  if (collection === 'providers') return `Clinician "${label(docData.name)}": ${what}`;
+  if (collection === 'properties') return `Hotel "${label(docData.name)}": ${what}`;
+  return `Whole site (${seg[0] === 'brand' ? 'business' : seg[0] === 'footer' ? 'footer' : seg[0]}): ${what}`;
+}
+const SECTION_WORDS = { hero: 'top', intro: 'introduction', cards: 'cards', gallery: 'gallery', amenities: 'amenities', testimonials: 'testimonials', location: 'location', faq: 'questions and answers', booking: 'booking', cta: 'call to action', clinicFinder: 'clinic list', providers: 'clinicians', properties: 'hotels', requestForm: 'appointment request form', teaser: 'summary' };
+
+/**
+ * Every string of one locale: [{ key, english, current, context, collection, id, path, ui? }]. key is
+ * "<collection>/<id>/<path>" ("site/<path>" for the whole site, "ui/<key>" for the interface: menu, buttons, labels).
+ * english is the English source (or, on a site with no English, the text the cell came from); current is the locale's
+ * own text, empty while it is not translated yet.
+ */
+export function translationUnits(slug, locale) {
+  const r = siteRow(slug);
+  const codes = localesOf(r);
+  const l = String(locale || '').toLowerCase();
+  if (!codes.includes(l)) throw err(`${langEn(l || '?')} is not one of this site's languages (${codes.map(langEn).join(', ')}).`, 400, `${l} is not one of ${codes.join(', ')}`);
+  const base = JSON.parse(r.spec);
+  const def = String(base.defaultLocale || codes[0]).toLowerCase();
+  const out = [];
+  const docs = [...COLLECTIONS.flatMap(c => items(r.slug, c).map(it => ({ collection: c, id: it.id, data: it.data }))), { collection: 'site', id: r.slug, data: base }];
+  const src = v => {
+    if (v.en != null && cellText(v.en) && !isUntranslated(v.en)) return cellText(v.en);
+    const un = Object.values(v).find(x => isUntranslated(x) && (x.from || 'en') === 'en');
+    if (un) return un.text;
+    const own = v[def] != null && !isUntranslated(v[def]) ? cellText(v[def]) : cellText(Object.values(v).find(x => cellText(x) && !isUntranslated(x)));
+    return own || cellText(Object.values(v)[0]);
+  };
+  for (const d of docs) {
+    eachLocalised(d.data, new Set(codes), (v, path) => {
+      const cell = v[l];
+      const current = cell == null || isUntranslated(cell) ? '' : cellText(cell);
+      const key = d.collection === 'site' ? `site/${path}` : `${d.collection}/${d.id}/${path}`;
+      const note = isUntranslated(cell) ? ' (not translated yet)' : isObj(cell) && cell.needsReview ? ' (machine translation: check it)' : '';
+      out.push({ key, english: src(v), current, context: contextOf(d.collection, d.data, path, base) + note, collection: d.collection, id: d.id, path: `${path}.${l}` });
+    });
+  }
+  // the interface (menu, buttons, form labels, error messages): a locale with English copies shows them empty
+  const pending = new Set((Array.isArray(base.uiNeedsTranslation) ? base.uiNeedsTranslation : []).map(x => String(x).toLowerCase()));
+  const done = new Set(Array.isArray(base.uiTranslatedKeys?.[l]) ? base.uiTranslatedKeys[l] : []);
+  const have = uiTable(l, base.ui);
+  for (const k of UI_KEYS()) {
+    const en = UI_STRINGS.en[k];
+    const cur = typeof have[k] === 'string' ? have[k] : '';
+    const current = pending.has(l) && cur === en && !done.has(k) ? '' : cur;
+    const ph = placeholdersOf(en);
+    out.push({ key: `ui/${k}`, english: en, current, context: `Interface (menu, button, form label or message)${ph.length ? `: keep ${ph.join(' ')} exactly as written` : ''}${!current ? ' (not translated yet)' : ''}`, ui: k });
+  }
+  return out;
+}
+
+/** Export every string of one locale as CSV or XLIFF 2.0: { filename, mime, content, count, missing }. */
+export function exportTranslations(slug, locale, { format = 'csv' } = {}) {
+  const r = siteRow(slug);
+  const units = translationUnits(r.slug, locale);
+  const l = String(locale).toLowerCase();
+  const fmt = String(format).toLowerCase();
+  const missing = units.filter(u => !u.current).length;
+  if (fmt === 'csv') return { filename: `${r.slug}-${l}.csv`, mime: 'text/csv; charset=utf-8', content: toCsv(units), count: units.length, missing };
+  if (fmt === 'xliff' || fmt === 'xlf') return { filename: `${r.slug}-${l}.xlf`, mime: 'application/xliff+xml; charset=utf-8', content: toXliff({ srcLang: 'en', trgLang: l, original: r.slug, units }), count: units.length, missing };
+  throw err('Choose CSV or XLIFF as the file type.', 400, 'format must be csv or xliff');
+}
+
+/**
+ * Read a filled translation file back. apply: false (the default) only previews: { changes: [{ key, context, before,
+ * after }], unchanged, skipped }; apply: true writes them. The whole file is refused, with a plain message, when it is
+ * not a translation file, is for another language, names a key this site does not have (or one twice), or holds text
+ * that is too long, has hidden direction characters, or drops an interface {placeholder}. A translation keeps the
+ * sample marks of the fact it translates; a locale whose interface is complete leaves uiNeedsTranslation.
+ */
+export function importTranslations(slug, locale, { format = 'csv', content = '', apply = false } = {}, { by = 'staff' } = {}) {
+  const r = siteRow(slug);
+  const l = String(locale || '').toLowerCase();
+  const units = translationUnits(r.slug, l);
+  if (typeof content !== 'string' || content.length > 5_000_000) throw err('Choose the filled translation file (at most 5 MB).', 400, 'content must be a string of at most 5 MB');
+  let rows;
+  try { rows = String(format).toLowerCase() === 'csv' ? parseCsv(content) : ['xliff', 'xlf'].includes(String(format).toLowerCase()) ? parseXliff(content, { trgLang: l }) : null; }
+  catch (e) { if (e instanceof TranslationFileError) throw err(e.message, 400, 'translation file refused'); throw e; }
+  if (!rows) throw err('Choose CSV or XLIFF as the file type.', 400, 'format must be csv or xliff');
+  const byKey = new Map(units.map(u => [u.key, u]));
+  const unknown = rows.filter(x => !byKey.has(x.key));
+  const quote = xs => `${xs.slice(0, 5).map(x => `"${String(x.key || '(empty)').slice(0, 80)}" (line ${x.line})`).join(', ')}${xs.length > 5 ? ` and ${xs.length - 5} more` : ''}`;
+  if (unknown.length) throw err(`${unknown.length === 1 ? 'One line names a text' : `${unknown.length} lines name texts`} this site does not have: ${quote(unknown)}. Do not change the key column; export a fresh file from this site and fill that one.`, 400, `unknown keys: ${unknown.slice(0, 20).map(x => x.key).join(', ')}`);
+  const seen = new Map(), dup = [];
+  for (const x of rows) { if (seen.has(x.key)) dup.push(x); else seen.set(x.key, x); }
+  if (dup.length) throw err(`${dup.length === 1 ? 'A text appears' : `${dup.length} texts appear`} twice in the file: ${quote(dup)}. Keep one line for each text.`, 400, `duplicate keys: ${dup.slice(0, 20).map(x => x.key).join(', ')}`);
+  const bad = [];
+  for (const x of rows) {
+    const t = x.text.trim();
+    if (!t) continue;
+    const p = textProblem(t, `Line ${x.line} ("${x.key.slice(0, 60)}")`);
+    if (p) bad.push(p);
+    const u = byKey.get(x.key);
+    if (u.ui && placeholdersOf(u.english).join() !== placeholdersOf(t).join()) bad.push(`Line ${x.line} ("${x.key}") must keep ${placeholdersOf(u.english).join(' ') || 'no {placeholders}'} exactly as in the English (they are filled in on the page).`);
+  }
+  if (bad.length) throw err(`The file was not imported: ${bad.slice(0, 5).join(' ')}${bad.length > 5 ? ` And ${bad.length - 5} more.` : ''}`, 400, `${bad.length} line(s) refused`);
+  const changes = [], skipped = [], same = [];
+  for (const x of rows) {
+    const u = byKey.get(x.key), t = x.text.trim();
+    if (!t) { skipped.push(x.key); continue; }
+    if (t === u.current) { same.push(x.key); continue; }
+    changes.push({ key: x.key, context: u.context, before: u.current, after: t, u });
+  }
+  const preview = { locale: l, format: String(format).toLowerCase(), rows: rows.length, changes: changes.slice(0, 500).map(({ u, ...c }) => c), changed: changes.length, unchanged: same.length, skipped: skipped.length, missingAfter: units.filter(u => !u.current).length - changes.filter(c => !c.before).length, applied: false };
+  if (!apply || !changes.length) return preview;
+  db.transaction(() => {
+    const docs = new Map();
+    const doc = (collection, id) => { const k = `${collection}/${id}`; if (!docs.has(k)) docs.set(k, docOf(r, collection, id)); return docs.get(k); };
+    const uiDone = [];
+    for (const c of changes) {
+      if (c.u.ui) { uiDone.push([c.u.ui, c.after]); continue; }
+      const d = doc(c.u.collection, c.u.id);
+      const { parent, key } = textSlot(d.data, c.u.path, localesOf(r));
+      parent[key] = c.after;
+    }
+    if (uiDone.length || rows.some(x => byKey.get(x.key).ui && x.text.trim())) {
+      const site = doc('site', r.slug).data;
+      site.ui = { ...(site.ui || {}), [l]: { ...(site.ui?.[l] || {}) } };
+      for (const [k, v] of uiDone) site.ui[l][k] = v;
+      const doneKeys = new Set([...(Array.isArray(site.uiTranslatedKeys?.[l]) ? site.uiTranslatedKeys[l] : []), ...rows.filter(x => byKey.get(x.key).ui && x.text.trim()).map(x => byKey.get(x.key).ui)]);
+      site.uiTranslatedKeys = { ...(isObj(site.uiTranslatedKeys) ? site.uiTranslatedKeys : {}), [l]: [...doneKeys] };
+      if (Array.isArray(site.uiNeedsTranslation) && site.uiNeedsTranslation.map(x => String(x).toLowerCase()).includes(l)) {
+        const have = uiTable(l, site.ui);
+        if (UI_KEYS().every(k => doneKeys.has(k) || (typeof have[k] === 'string' && have[k] !== UI_STRINGS.en[k]))) {
+          site.uiNeedsTranslation = site.uiNeedsTranslation.filter(x => String(x).toLowerCase() !== l);
+          if (!site.uiNeedsTranslation.length) delete site.uiNeedsTranslation;
+        }
+      }
+    }
+    for (const d of docs.values()) d.save(d.data, by);
+    recordOwner(r, `translations.${l}`, `${changes.length} imported`, by);
+  })();
+  return { ...preview, applied: true, missingAfter: translationUnits(r.slug, l).filter(u => !u.current).length };
+}
+
 export function getSite(slug) {
   const r = siteRow(slug);
   const deploys = listDeploys({ limit: 200 }).filter(d => d.meta?.cmsSite === r.slug);
@@ -343,6 +721,22 @@ export function getSite(slug) {
     collections: Object.fromEntries(COLLECTIONS.map(c => [c, items(r.slug, c)])),
     publishes: deploys.slice(0, 10), live: deploys.find(d => d.status === 'deployed') || null, pending: deploys.find(d => d.status === 'pending') || null,
     releases: listReleases(r.slug), shares: listShares(r.slug), images: listImages(r.slug), review: reviewList(r.slug), confirmations: listConfirmations(r.slug, 50),
+    settings: siteSettings(r.slug), blocking: ownerProblems(assembleSpec(r.slug)).map(p => ({ message: p.message, kind: p.kind, action: problemAction(p) })),
+  };
+}
+
+/** Round 21: what the Site settings controls show (emergency number, form addresses, English-for-now languages). */
+export function siteSettings(slug) {
+  const r = siteRow(slug);
+  const base = JSON.parse(r.spec), spec = assembleSpec(r.slug);
+  const forms = formTargets(spec);
+  return {
+    emergency: base.emergency || hasClinics(spec) ? { given: base.emergency?.given || null, override: base.emergency?.override === true, confirmedBy: base.emergency?.confirmedBy || null, confirmedAt: base.emergency?.confirmedAt || null } : null,
+    requestUrl: forms.find(x => x.field === 'requestUrl')?.url ?? null,
+    bookingUrl: forms.find(x => x.field === 'bookingUrl')?.url ?? null,
+    englishForNow: base.englishForNow || {},
+    hiddenLocales: [...hiddenLocalesOf(spec)],
+    languages: localesOf(r).map(l => ({ code: l, name: langEn(l) })),
   };
 }
 
@@ -693,7 +1087,9 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
   // sample facts nobody confirmed and strings still in another language never go live (the preview shows both)
   // round 20: the owner reads plain sentences (messages); the developer lines stay in details (and problems, as before)
   const blocked = ownerProblems(assembleSpec(r.slug));
-  if (blocked.length) { const e = err(`publish blocked: ${blocked.length === 1 ? 'one thing needs' : `${blocked.length} things need`} you before this site can go live. The first: ${blocked[0].message}`, 409); e.messages = blocked.map(x => x.message); e.problems = e.messages; e.detail = blocked.map(x => x.detail); throw e; }
+  // round 21: the sentence starts with a capital (R21: "publish blocked: …"), and each problem carries the control that
+  // fixes it (actions[i] for messages[i]; the panel shows a button for each)
+  if (blocked.length) { const e = err(`Publish blocked: ${blocked.length === 1 ? 'one thing needs' : `${blocked.length} things need`} you before this site can go live. The first: ${blocked[0].message}`, 409); e.messages = blocked.map(x => x.message); e.problems = e.messages; e.detail = blocked.map(x => x.detail); e.actions = blocked.map(problemAction); throw e; }
   const outDir = join(rel, String(Date.now()));
   let build, gateResult;
   try {
@@ -768,7 +1164,7 @@ function serveFrom(root, sub, res, { csp, frame }) {
 }
 
 export function installSiteCmsRoutes(app) {
-  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message, ...(e.gate ? { gate: { failures: e.gate.failures, axe: e.gate.axe && { violations: e.gate.axe.violations }, lighthouseMin: e.gate.lighthouse?.min } } : {}), ...(e.messages ? { messages: e.messages } : {}), ...(e.problems ? { problems: e.problems } : {}), ...(e.detail != null ? { detail: e.detail } : {}) }) : e.name === 'SiteBuildError' ? res.status(422).json({ error: 'the site does not build', problems: e.problems }) : next(e)));
+  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message, ...(e.gate ? { gate: { failures: e.gate.failures, axe: e.gate.axe && { violations: e.gate.axe.violations }, lighthouseMin: e.gate.lighthouse?.min } } : {}), ...(e.messages ? { messages: e.messages } : {}), ...(e.actions ? { actions: e.actions } : {}), ...(e.problems ? { problems: e.problems } : {}), ...(e.detail != null ? { detail: e.detail } : {}) }) : e.name === 'SiteBuildError' ? res.status(422).json({ error: 'the site does not build', problems: e.problems }) : next(e)));
   // Share links live outside /api: whoever holds a valid, unexpired, unrevoked signed link may read the snapshot, and
   // nothing else. Read-only: forms post nowhere, scripts run in an opaque-origin sandbox, search engines are told no.
   app.get(/^\/site-share\/([A-Za-z0-9._-]+)(\/.*)?$/, (req, res) => {
@@ -794,6 +1190,19 @@ export function installSiteCmsRoutes(app) {
   app.get('/api/sites/cms/:slug/section-types', route((req, res) => res.json({ fields: SECTION_FIELDS, addable: ADDABLE_SECTIONS, all: SECTION_TYPES })));
   // a person confirms a sample fact from the review list (registered before the generic /:collection/:id routes).
   // ADMIN scope (r5 R5-3): it clears the publish gate. Only collection/id/path/field are read from the body.
+  // round 21: owner controls (ADMIN scope: they clear publish checks) and text / translation files ('run', like edits)
+  app.post('/api/sites/cms/:slug/settings/emergency', route(async (req, res) => res.json(await setEmergencyNumber(req.params.slug, { number: req.body?.number, confirm: req.body?.confirm === true }, { by: who(req) }))));
+  app.post('/api/sites/cms/:slug/settings/form-url', route((req, res) => res.json(setFormUrl(req.params.slug, { field: req.body?.field, url: req.body?.url }, { by: who(req) }))));
+  app.post('/api/sites/cms/:slug/settings/english-for-now', route((req, res) => res.json(setEnglishForNow(req.params.slug, { locale: req.body?.locale, on: req.body?.on !== false }, { by: who(req) }))));
+  app.post('/api/sites/cms/:slug/review/claim', route((req, res) => res.json(confirmClaim(req.params.slug, { key: req.body?.key }, { by: who(req) }))));
+  app.patch('/api/sites/cms/:slug/text', route((req, res) => res.json(setText(req.params.slug, { collection: req.body?.collection, id: req.body?.id, path: req.body?.path, value: req.body?.value }, { by: who(req) }))));
+  app.get('/api/sites/cms/:slug/translations/:locale/export', route((req, res) => {
+    const x = exportTranslations(req.params.slug, req.params.locale, { format: req.query?.format || 'csv' });
+    res.setHeader('Content-Disposition', `attachment; filename="${x.filename.replace(/[^a-z0-9._-]/gi, '_')}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.type(x.mime).send(x.content);
+  }));
+  app.post('/api/sites/cms/:slug/translations/:locale/import', route((req, res) => res.json(importTranslations(req.params.slug, req.params.locale, { format: req.body?.format, content: req.body?.content, apply: req.body?.apply === true }, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/review/confirm', route((req, res) => {
     const { collection, id, path, field, items: many } = req.body || {};
     res.json(confirmPlaceholder(req.params.slug, { collection, id, path, field, items: Array.isArray(many) ? many.map(x => ({ collection: x?.collection, id: x?.id, path: x?.path })) : null }, { by: who(req) }));

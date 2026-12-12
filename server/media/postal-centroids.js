@@ -413,8 +413,9 @@ export function km([a, b], [c, d]) {
   return 2 * 6371 * Math.asin(Math.sqrt(x * x + Math.cos(a * r) * Math.cos(c * r) * y * y));
 }
 /** Every area entry within radiusKm of any of the points (what one finder page embeds), keyed by area key. */
-export function areasNear(points, radiusKm = 450) {
+export function areasNear(points, radiusKm = 450, countries = ['us', 'ca']) {
   const out = {};
-  for (const [k, ll] of [...Object.entries(US_ZIP3), ...Object.entries(CA_FSA2)]) if (points.some(p => km(p, ll) <= radiusKm)) out[k] = ll;
+  // round 21: only the listed countries' areas (a Canadian network ships no US ZIP3 prefixes)
+  for (const [k, ll] of [...(countries.includes('us') ? Object.entries(US_ZIP3) : []), ...(countries.includes('ca') ? Object.entries(CA_FSA2) : [])]) if (points.some(p => km(p, ll) <= radiusKm)) out[k] = ll;
   return out;
 }

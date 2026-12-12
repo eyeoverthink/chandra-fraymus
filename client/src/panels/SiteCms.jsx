@@ -232,29 +232,133 @@ function ImagesTab({ site, slug, reload, run, setMsg }) {
 
 // What a person must look at before publishing: sample facts the starter invented (edit them, or confirm they are
 // true), strings with no text in a language yet, and English interface copies. Machine translations are listed too.
-const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation', native: 'Native review' };
-function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos }) {
+// Round 21: every line carries the control that fixes it (r.action from the server): Confirm, "Type it" (the text right
+// here), or a button that opens the Site settings control (emergency number, form address, translations). No line
+// points at something the CMS cannot do.
+const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation', native: 'Native review', language: 'Language', emergency: 'Emergency number', formUrl: 'Form address', claim: 'Claim', bidi: 'Hidden character' };
+const langName = code => { try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code; } catch { return code; } };
+function TypeIt({ r, slug, run, reload, setMsg }) {
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState('');
+  const id = `typeit-${r.collection}-${r.id}-${r.path}`.replace(/[^a-zA-Z0-9_-]/g, '-');
+  const save = () => run('text', async () => { await api('PATCH', `/api/sites/cms/${slug}/text`, { collection: r.collection, id: r.id, path: r.path, value }); setOpen(false); setValue(''); await reload(); setMsg({ ok: true, text: 'Saved. Rebuild the preview to see it.' }); });
+  if (!open) return <button style={S.btn} onClick={() => setOpen(true)}>{r.action.label}</button>;
+  return (
+    <span style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+      <label htmlFor={id} style={{ position: 'absolute', left: -9999 }}>Text</label>
+      <input id={id} style={{ ...S.input, width: 220 }} value={value} autoFocus onChange={e => setValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && value.trim()) save(); }} />
+      <button style={S.btnPrimary} disabled={!value.trim()} onClick={save}>Save</button>
+      <button style={S.btnSm} aria-label="Cancel" onClick={() => setOpen(false)}>×</button>
+    </span>
+  );
+}
+function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos, onOpen }) {
   // photos first: the server puts "add real photos" at the top while placeholder art remains; keep it there
   const review = [...raw.filter(r => r.kind === 'photos'), ...raw.filter(r => r.kind !== 'photos')];
   if (!review.length) return null;
   const confirm = r => run('confirm', async () => { await api('POST', `/api/sites/cms/${slug}/review/confirm`, r.group ? { field: r.field, items: r.items.map(x => ({ collection: x.collection, id: x.id, path: x.path })) } : { collection: r.collection, id: r.id, path: r.path }); await reload(); setMsg({ ok: true, text: `Confirmed: ${r.label || r.path || r.id}. Rebuild the preview to see it.` }); });
+  const claim = r => run('claim', async () => { await api('POST', `/api/sites/cms/${slug}/review/claim`, { key: r.action.key }); await reload(); setMsg({ ok: true, text: 'Confirmed as true for your business.' }); });
+  const button = r => {
+    const a = r.action;
+    if (!a) return null;
+    if (a.type === 'confirm') return <button style={S.btn} onClick={() => confirm(r)} title={r.kind === 'native' ? 'A native speaker has read these pages' : r.group ? `The sample ${r.field} is true for all ${r.items.length} items` : 'The sample is true for this business'}>{r.group ? `Confirm all ${r.items.length}` : 'Confirm'}</button>;
+    if (a.type === 'claim') return <button style={S.btn} onClick={() => claim(r)} title="This is true for your business">Confirm</button>;
+    if (a.type === 'images') return onPhotos ? <button style={S.btn} onClick={onPhotos}>{a.label}</button> : null;
+    if (a.type === 'text') return <TypeIt r={r} slug={slug} run={run} reload={reload} setMsg={setMsg} />;
+    return <button style={S.btn} onClick={() => onOpen?.(a)}>{a.label}</button>;
+  };
   return (
     <details style={{ marginTop: 10 }} open={review.some(r => r.kind && r.kind !== 'review')}>
       <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>Review list ({review.length})</summary>
-      <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0 0', maxHeight: 260, overflow: 'auto', fontSize: 12 }}>
+      <ul style={{ listStyle: 'none', padding: 0, margin: '8px 0 0', maxHeight: 320, overflow: 'auto', fontSize: 12 }}>
         {review.map((r, i) => (
-          <li key={i} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0', borderBottom: '1px solid #333' }}>
-            <span style={{ ...S.badge, minWidth: 120 }}>{KIND_LABEL[r.kind || 'review']}</span>
+          <li key={i} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0', borderBottom: '1px solid #333', opacity: r.blocking === false ? 0.75 : 1 }}>
+            <span style={{ ...S.badge, minWidth: 120 }}>{KIND_LABEL[r.kind || 'review'] || r.kind}</span>
             {/* round 20: the owner reads the server's plain sentence; where it lives (collection, path) is only a tooltip */}
             <span style={{ flex: 1 }} title={r.kind === 'photos' ? undefined : [r.collection, r.id, r.path].filter(Boolean).join(' / ')}>
               {r.message || (r.kind === 'photos' ? <>{r.label}. Upload them in the Images tab (alt text in every language) and pick them in each section.</> : r.label || r.kind)}
             </span>
-            {r.kind === 'native' && <button style={S.btn} onClick={() => confirm(r)} title="A native speaker has read these pages">Confirm</button>}
-            {r.kind === 'placeholder' && <button style={S.btn} onClick={() => confirm(r)} title={r.group ? `The sample ${r.field} is true for all ${r.items.length} items` : 'The sample is true for this business'}>{r.group ? `Confirm all ${r.items.length}` : 'Confirm'}</button>}
-            {r.kind === 'photos' && onPhotos && <button style={S.btn} onClick={onPhotos}>Open Images</button>}
+            {button(r)}
           </li>))}
       </ul>
-      <div style={{ fontSize: 11, color: '#888', marginTop: 6 }}>Publishing waits until every sample fact is edited or confirmed and every string has text in each language. Editing a field in the forms below clears it from this list.</div>
+      <div style={{ fontSize: 11, color: '#888', marginTop: 6 }}>Publishing waits until every sample fact is edited or confirmed and every string has text in each language (or that language is published in English for now). Each line has the button that fixes it.</div>
+    </details>
+  );
+}
+
+// Round 21: the settings a brief used to be the only place for. The emergency number (and the owner's confirmation that
+// it is right), the address each form sends to, and per language: a translation file (export, fill, import with a
+// preview) and "Publish in English for now". Every change here is recorded with who made it.
+const readFile = file => new Promise((ok, fail) => { const r = new FileReader(); r.onload = () => ok(String(r.result)); r.onerror = fail; r.readAsText(file, 'utf-8'); });
+function SiteSettings({ site, slug, run, reload, setMsg, focus, open, setOpen }) {
+  const st = site.settings || {};
+  const [num, setNum] = useState(st.emergency?.given || '');
+  const [sure, setSure] = useState(false);
+  const [urls, setUrls] = useState({ requestUrl: st.requestUrl || '', bookingUrl: st.bookingUrl || '' });
+  const [tLang, setTLang] = useState(focus?.locale || site.locales.find(l => l !== 'en') || site.locales[0]);
+  const [file, setFile] = useState(null);
+  const [preview, setPreview] = useState(null);
+  useEffect(() => { setNum(st.emergency?.given || ''); setUrls({ requestUrl: st.requestUrl || '', bookingUrl: st.bookingUrl || '' }); }, [slug, st.emergency?.given, st.requestUrl, st.bookingUrl]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (focus?.locale) setTLang(focus.locale); const el = focus && document.getElementById(focus.type === 'emergency' ? 'set-emergency' : focus.type === 'formUrl' ? `set-${focus.field}` : 'set-tlang'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, [focus]);
+  const saveNumber = () => run('emergency', async () => { const r = await api('POST', `/api/sites/cms/${slug}/settings/emergency`, { number: num, confirm: sure }); await reload(); setSure(false); setMsg({ ok: !r.emergency.blocked, text: r.emergency.blocked ? r.messages.join(' ') : `Emergency number saved${r.emergency.override ? ' and confirmed as right for your business' : ''}. Rebuild the preview to see it.` }); });
+  const saveUrl = field => run('url', async () => { await api('POST', `/api/sites/cms/${slug}/settings/form-url`, { field, url: urls[field] }); await reload(); setMsg({ ok: true, text: 'Address saved.' }); });
+  const englishNow = (code, on) => run('english', async () => { await api('POST', `/api/sites/cms/${slug}/settings/english-for-now`, { locale: code, on }); await reload(); setMsg({ ok: true, text: on ? `${langName(code)} will be published in English for now, out of the language menu until it is translated.` : `${langName(code)} waits for its translation again before publishing.` }); });
+  const doImport = apply => run('import', async () => {
+    if (!file) return;
+    const content = await readFile(file);
+    const format = /\.(xlf|xliff)$/i.test(file.name) ? 'xliff' : 'csv';
+    const r = await api('POST', `/api/sites/cms/${slug}/translations/${tLang}/import`, { format, content, apply });
+    setPreview(apply ? null : r);
+    if (apply) { setFile(null); await reload(); setMsg({ ok: true, text: `${r.changed} ${langName(tLang)} text(s) imported; ${r.missingAfter} still to translate.` }); }
+  });
+  const exportHref = fmt => `/api/sites/cms/${encodeURIComponent(slug)}/translations/${encodeURIComponent(tLang)}/export?format=${fmt}`;
+  return (
+    <details style={{ marginTop: 10 }} open={open} onToggle={e => setOpen(e.currentTarget.open)}>
+      <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>Site settings and translations</summary>
+      <div style={{ ...S.card, marginTop: 8 }}>
+        {st.emergency && <>
+          <div style={S.sub}>Emergency number</div>
+          <Field id="set-emergency" label="The number visitors are told to call in an emergency" value={num} onChange={setNum} hint={st.emergency.override ? `Confirmed as right for your business${st.emergency.confirmedBy ? ` by ${st.emergency.confirmedBy}` : ''}.` : 'Digits only (a + in front is fine). It is printed on every page.'} />
+          <div style={{ ...S.row, marginTop: 6 }}>
+            <input id="set-emergency-sure" type="checkbox" checked={sure} onChange={e => setSure(e.target.checked)} />
+            <label htmlFor="set-emergency-sure" style={{ fontSize: 12 }}>This number is right for my business (recorded as your word)</label>
+            <button style={S.btnPrimary} disabled={!num.trim()} onClick={saveNumber}>Save number</button>
+          </div>
+        </>}
+        {['requestUrl', 'bookingUrl'].filter(f => st[f] != null).map(f => (
+          <div key={f}>
+            <div style={S.sub}>{f === 'requestUrl' ? 'Request form address' : 'Booking address'}</div>
+            <Field id={`set-${f}`} label={f === 'requestUrl' ? 'Where appointment requests are sent (public https address)' : 'Where the booking form sends visitors (public https address)'} value={urls[f]} onChange={v => setUrls({ ...urls, [f]: v })} />
+            <button style={{ ...S.btnPrimary, marginTop: 6 }} disabled={!urls[f].trim()} onClick={() => saveUrl(f)}>Save address</button>
+          </div>))}
+        <div style={S.sub}>Translations</div>
+        <div style={S.row}>
+          <label htmlFor="set-tlang" style={{ fontSize: 12 }}>Language</label>
+          <select id="set-tlang" style={{ ...S.input, width: 'auto' }} value={tLang} onChange={e => { setTLang(e.target.value); setPreview(null); }}>{site.locales.map(l => <option key={l} value={l}>{langName(l)}</option>)}</select>
+          <a style={S.btn} href={exportHref('csv')} download>Export CSV</a>
+          <a style={S.btn} href={exportHref('xliff')} download>Export XLIFF</a>
+        </div>
+        <div style={{ fontSize: 11, color: '#888', margin: '4px 0' }}>Every text of the language, with its English source and a note on where it appears. Fill the "current" column (or the XLIFF targets) and import the file here; you see the changes before anything is saved.</div>
+        <div style={S.row}>
+          <label htmlFor="set-tfile" style={{ fontSize: 12 }}>Filled file</label>
+          <input id="set-tfile" type="file" accept=".csv,.xlf,.xliff,text/csv,application/xliff+xml" onChange={e => { setFile(e.target.files?.[0] || null); setPreview(null); }} />
+          <button style={S.btn} disabled={!file} onClick={() => doImport(false)}>Preview import</button>
+          {preview && preview.changed > 0 && <button style={S.btnPrimary} onClick={() => doImport(true)}>Import {preview.changed} change(s)</button>}
+        </div>
+        {preview && <div role="status" style={{ fontSize: 11, marginTop: 6 }}>
+          {preview.changed} change(s), {preview.unchanged} unchanged, {preview.skipped} left empty.
+          <ul style={{ maxHeight: 160, overflow: 'auto', paddingLeft: 18 }}>{preview.changes.slice(0, 50).map(c => <li key={c.key}>{c.context}: <s>{c.before || '(empty)'}</s> → {c.after}</li>)}</ul>
+        </div>}
+        <div style={{ ...S.row, marginTop: 8 }}>
+          {site.locales.filter(l => l !== 'en').map(l => {
+            const on = !!st.englishForNow?.[l];
+            return <span key={l} style={{ fontSize: 12 }}>
+              <input id={`set-efn-${l}`} type="checkbox" checked={on} onChange={e => englishNow(l, e.target.checked)} />{' '}
+              <label htmlFor={`set-efn-${l}`}>Publish {langName(l)} in English for now{on && st.hiddenLocales?.includes(l) ? ' (out of the language menu until translated)' : ''}</label>
+            </span>;
+          })}
+        </div>
+      </div>
     </details>
   );
 }
@@ -264,10 +368,10 @@ function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos }) {
 const VERTICAL_CHOICES = [['hospitality', 'Hotel or hotel group'], ['clinic', 'Clinic or practice'], ['restaurant', 'Restaurant'], ['professional', 'Professional services'], ['retail', 'Shop']];
 const PHOTO_TYPES = ['image/jpeg', 'image/png'];
 const PHOTO_MAX = 4 * 1024 * 1024;
-const LOCATION_HINT = { hospitality: 'One hotel per line: Name | City | Country code (e.g. Aurelia Nice | Nice | FR)', clinic: 'One clinic per line: Name | Street | City | State/region | Postal code', restaurant: '', professional: '', retail: '' };
+const LOCATION_HINT = { hospitality: 'One hotel per line: Name | City | Country code (e.g. Aurelia Nice | Nice | FR)', clinic: 'One clinic per line: Name | Street | City | State/region | Postal code | Country code (optional)', restaurant: '', professional: '', retail: '' };
 function BriefWizard({ busy, run, onCreated }) {
   const [step, setStep] = useState(0);
-  const [b, setB] = useState({ slug: '', vertical: 'hospitality', name: '', locales: 'en', tagline: '', phone: '', email: '', street: '', city: '', region: '', postalCode: '', country: '', url: '', locations: '' });
+  const [b, setB] = useState({ slug: '', vertical: 'hospitality', name: '', locales: 'en', tagline: '', phone: '', email: '', street: '', city: '', region: '', postalCode: '', country: '', url: '', locations: '', emergency: '', emergencySure: false });
   const [photos, setPhotos] = useState({});
   const set = (k, v) => setB({ ...b, [k]: v });
   const brief = () => {
@@ -278,9 +382,11 @@ function BriefWizard({ busy, run, onCreated }) {
     out.contact = { ...(b.phone.trim() ? { phone: b.phone.trim() } : {}), ...(b.email.trim() ? { email: b.email.trim() } : {}), ...(Object.keys(address).length ? { address } : {}) };
     const urlKey = { hospitality: 'bookingUrl', clinic: 'requestUrl', restaurant: 'reservationsUrl' }[b.vertical];
     if (urlKey && b.url.trim()) out[urlKey] = b.url.trim();
+    // round 21: the emergency number visitors are told to call (clinics), and the owner's word that it is right
+    if (b.vertical === 'clinic' && b.emergency.trim()) { out.emergencyNumber = b.emergency.trim(); if (b.emergencySure) out.emergencyNumberOverride = true; }
     const rows = b.locations.split('\n').map(l => l.split('|').map(x => x.trim())).filter(r => r[0]);
     if (b.vertical === 'hospitality' && rows.length) out.properties = rows.map(([name, city, country]) => ({ name, city, ...(country ? { country: country.toUpperCase() } : {}) }));
-    if (b.vertical === 'clinic' && rows.length) out.clinics = rows.map(([name, street, city, region, postalCode]) => ({ name, street, city, ...(region ? { region } : {}), ...(postalCode ? { postalCode } : {}) }));
+    if (b.vertical === 'clinic' && rows.length) out.clinics = rows.map(([name, street, city, region, postalCode, country]) => ({ name, street, city, ...(region ? { region } : {}), ...(postalCode ? { postalCode } : {}), ...(country ? { country: country.toUpperCase() } : {}) }));
     return out;
   };
   const urlLabel = { hospitality: 'Booking engine URL (https)', clinic: 'Appointment request receiver URL (https, BAA-covered)', restaurant: 'Table reservations URL (https, optional)' }[b.vertical];
@@ -313,6 +419,13 @@ function BriefWizard({ busy, run, onCreated }) {
       <select id="bw-vertical" style={S.input} value={b.vertical} onChange={e => set('vertical', e.target.value)}>{VERTICAL_CHOICES.map(([v, l]) => <option key={v} value={v}>{l}</option>)}</select></>,
     <>{[['phone', 'Phone'], ['email', 'Email'], ['street', 'Street'], ['city', 'City'], ['region', 'State / region (US: two letters)'], ['postalCode', 'Postal code'], ['country', 'Country code (US, FR, GB…)']].map(([k, l]) => <Field key={k} id={`bw-${k}`} label={l} value={b[k]} onChange={v => set(k, v)} />)}
       {urlLabel && <Field id="bw-url" label={urlLabel} value={b.url} onChange={v => set('url', v)} />}
+      {b.vertical === 'clinic' && <>
+        <Field id="bw-emergency" label="Emergency number (what visitors should call, e.g. 112)" value={b.emergency} onChange={v => set('emergency', v)} hint="Leave it empty to use the number we have for your clinics' country; you confirm it before publishing." />
+        <div style={{ ...S.row, marginTop: 6 }}>
+          <input id="bw-emergency-sure" type="checkbox" checked={b.emergencySure} disabled={!b.emergency.trim()} onChange={e => set('emergencySure', e.target.checked)} />
+          <label htmlFor="bw-emergency-sure" style={{ fontSize: 12 }}>This number is right for my business</label>
+        </div>
+      </>}
       {LOCATION_HINT[b.vertical] && <Field id="bw-loc" label={LOCATION_HINT[b.vertical]} multiline value={b.locations} onChange={v => set('locations', v)} />}</>,
     <><div style={{ fontSize: 12, color: '#bbb', marginBottom: 6 }}>Real photos make the biggest difference. Add any you have (JPEG or PNG, up to 4 MB); every photo needs a description in each language. Anything left empty gets placeholder art, listed first in the review list.</div>
       {slots.map(([slot, label]) => (
@@ -359,6 +472,10 @@ export default function SiteCms() {
   const [previewPath, setPreviewPath] = useState('en/');
   const [shareHours, setShareHours] = useState('72');
   const [starter, setStarter] = useState({ slug: '', name: '', city: '' });
+  const [focus, setFocus] = useState(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // round 21: a review line or a refusal opens the control that fixes it
+  const openControl = a => { if (a.type === 'images') { setTab('images'); setSel(null); setDraft(null); return; } setSettingsOpen(true); setFocus({ ...a, at: Date.now() }); };
 
   const loadSites = useCallback(() => api('GET', '/api/sites/cms').then(d => { setSites(d.sites); if (!slug && d.sites[0]) setSlug(d.sites[0].slug); }).catch(e => setMsg({ ok: false, text: e.message })), [slug]);
   const loadSite = useCallback(() => slug && api('GET', `/api/sites/cms/${slug}`).then(s => { setSite(s); if (!s.locales.includes(lang)) setLang(s.locales[0]); }).catch(e => setMsg({ ok: false, text: e.message })), [slug, lang]);
@@ -366,7 +483,8 @@ export default function SiteCms() {
   useEffect(() => { setSel(null); setDraft(null); loadSite(); if (slug) api('GET', `/api/sites/cms/${slug}/section-types`).then(setTypes).catch(() => {}); }, [slug]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // round 20: a refusal shows the owner's plain sentences (messages); the developer lines (problems) stay out of view
-  const run = async (label, fn) => { setBusy(label); setMsg(null); try { await fn(); } catch (e) { setMsg({ ok: false, text: e.message + (e.data?.messages?.length > 1 ? ' Also: ' + e.data.messages.slice(1, 4).join(' ') : '') }); } finally { setBusy(''); } };
+  // round 21: a publish refusal lists every problem with the button that fixes it (e.data.actions[i] for messages[i])
+  const run = async (label, fn) => { setBusy(label); setMsg(null); try { await fn(); } catch (e) { const ms = e.data?.messages || []; setMsg({ ok: false, text: ms.length > 1 ? e.message.replace(/ The first: .*$/s, '') : e.message, items: ms.length > 1 ? ms.map((m, i) => ({ message: m, action: e.data?.actions?.[i] || null })) : null }); } finally { setBusy(''); } };
   const locales = site?.locales || ['en'];
   const reviewCounts = { review: (site?.review || []).filter(r => !r.kind || r.kind === 'review').length, blocking: (site?.review || []).filter(r => r.kind && r.kind !== 'review' && r.kind !== 'photos').length };
   const collTabs = ['clinics', 'providers', 'properties'].filter(c => c !== 'properties' || site?.collections?.properties?.length || site?.collections?.pages?.some(p => p.data.sections?.some(s => s.source === 'properties')));
@@ -394,12 +512,13 @@ export default function SiteCms() {
           </select>
           {locales.length > 1 && <>
             <label htmlFor="cms-lang" style={{ fontSize: 12 }}>Editing language</label>
-            <select id="cms-lang" style={{ ...S.input, width: 'auto' }} value={lang} onChange={e => setLang(e.target.value)}>{locales.map(l => <option key={l} value={l}>{l}</option>)}</select>
+            <select id="cms-lang" style={{ ...S.input, width: 'auto' }} value={lang} onChange={e => setLang(e.target.value)}>{locales.map(l => <option key={l} value={l}>{langName(l)}</option>)}</select>
           </>}
           {reviewCounts.review > 0 && <span style={S.badge}>{reviewCounts.review} machine translation(s) need review</span>}
           {reviewCounts.blocking > 0 && <span style={{ ...S.badge, background: '#7a3b00' }}>{reviewCounts.blocking} item(s) block publishing</span>}
         </div>
-        {site && <ReviewList review={site.review || []} slug={slug} run={run} reload={loadSite} setMsg={setMsg} onPhotos={() => { setTab('images'); setSel(null); setDraft(null); }} />}
+        {site && <ReviewList review={site.review || []} slug={slug} run={run} reload={loadSite} setMsg={setMsg} onPhotos={() => { setTab('images'); setSel(null); setDraft(null); }} onOpen={openControl} />}
+        {site && <SiteSettings site={site} slug={slug} run={run} reload={loadSite} setMsg={setMsg} focus={focus} open={settingsOpen} setOpen={setSettingsOpen} />}
         <BriefWizard busy={busy} run={run} onCreated={async (s, report, failed = []) => { setSlug(s); await loadSites(); setMsg({ ok: failed.length === 0, text: `Site ${s} created from the brief: ${report?.pages?.length ?? '?'} pages, ${report?.placeholders?.count ?? 0} sample fact(s) and ${report?.needsTranslation ?? 0} untranslated string(s) to check before publishing.${failed.length ? ` Photos not attached: ${failed.join('; ')}.` : ''} Rebuild the preview to see it.` }); }} />
         <details style={{ marginTop: 10 }}>
           <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>New clinic site from the starter</summary>
@@ -410,7 +529,7 @@ export default function SiteCms() {
         </details>
       </section>
 
-      {msg && <div role="status" style={S.msg(msg.ok)}>{msg.text}</div>}
+      {msg && <div role="status" style={S.msg(msg.ok)}>{msg.text}{msg.items && <ul style={{ margin: '6px 0 0', paddingLeft: 18 }}>{msg.items.map((x, i) => <li key={i} style={{ marginBottom: 4 }}>{x.message}{' '}{x.action && ['translations', 'emergency', 'formUrl', 'images'].includes(x.action.type) ? <button style={S.btnSm} onClick={() => openControl(x.action)}>{x.action.label}</button> : x.action && x.action.type !== 'none' ? <span style={{ color: '#bbb' }}>(its button is in the Review list)</span> : null}</li>)}</ul>}</div>}
 
       {site && <section style={S.section} aria-labelledby="cms-content">
         <h2 id="cms-content" style={S.title}>Content</h2>

@@ -139,8 +139,9 @@ test('languages: 15 bundled interface tables; Arabic pages are lang="ar" dir="rt
   // every [EN] fallback run sits in a span that says it is English, left-to-right (WCAG 3.1.2; bidi punctuation)
   const body = ar.slice(ar.indexOf('<body'));
   // (round 17: the starter copy is Arabic now, so only the brief's own English text is left to mark)
-  assert.ok((body.match(/<span lang="en" dir="ltr">\[EN\]/g) || []).length > 0);
-  assert.equal(body.replace(/<span lang="en" dir="ltr">\[EN\]/g, '').match(/>\s*\[EN\]/g), null, 'every [EN] text run in the page is wrapped (attributes cannot be)');
+  // (round 21: the fallback is the English text itself, with no "[EN]" marker in it)
+  assert.ok((body.match(/<span lang="en" dir="ltr">/g) || []).length > 0);
+  assert.doesNotMatch(ar, /\[EN\]/, 'no [EN] marker anywhere in the page');
   assert.doesNotMatch(ar, /[\uE000-\uE002]/, 'no marker characters leak');
   assert.match(read(built['kyma-santorini'].out, 'el/index.html'), /<html lang="el" dir="ltr">[\s\S]*Μενού/);
   assert.match(read(built['harbor-miami'].out, 'ht/index.html'), /Mande yon randevou/);

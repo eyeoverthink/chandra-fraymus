@@ -70,11 +70,15 @@ export function pickZipTable(nearby, postalCodes = [], { geos = [], countries = 
   // round 6: a metro table that covers every clinic wins (finer); otherwise the US ZIP3 / Canadian FSA area table
   // (postal-centroids.js) covers any US or Canadian city. The page embeds only the areas within 450 km of a clinic.
   const codes = postalCodes.filter(c => c != null && String(c).trim());
-  if (best && hits === codes.length) return { ...best, zips: { ...areasNear(codes.map(c => best.zips[postalKey(c)]).filter(Boolean)), ...best.zips }, areas: true };
+  if (best && hits === codes.length) return { ...best, zips: { ...areasNear(codes.map(c => best.zips[postalKey(c)]).filter(Boolean), 450, ['us']), ...best.zips }, areas: true };
   const areas = codes.map(areaOf);
   if (!codes.length || areas.some(a => !a)) return best;
   const us = areas.filter(a => a.country === 'us').length;
-  return { id: 'us-ca-postal-areas', label: 'United States ZIP3 and Canadian FSA areas (approximate)', unit: us * 2 >= areas.length ? 'mi' : 'km', areas: true, zips: areasNear([...areas.map(a => a.ll), ...geos]) };
+  // round 21: only the clinic countries' areas ship (R21: a Canadian site embedded US ZIP3 prefixes near the border),
+  // and a table with Canadian codes (letters) is marked alpha, so the postcode box opens a full keyboard on phones
+  const inCountries = [...new Set(areas.map(a => a.country))];
+  const label = inCountries.length === 2 ? 'United States ZIP3 and Canadian FSA areas (approximate)' : inCountries[0] === 'ca' ? 'Canadian FSA areas (approximate)' : 'United States ZIP3 areas (approximate)';
+  return { id: inCountries.length === 2 ? 'us-ca-postal-areas' : `${inCountries[0]}-postal-areas`, label, unit: us * 2 >= areas.length ? 'mi' : 'km', areas: true, zips: areasNear([...areas.map(a => a.ll), ...geos], 450, inCountries), ...(inCountries.includes('ca') ? { alpha: true } : {}) };
 }
 /** A clinic's (or visitor's) coordinates from a table: the exact code, else (area tables) its ZIP3 / FSA area. */
 export function zipLookup(tbl, code) {

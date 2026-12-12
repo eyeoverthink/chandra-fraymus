@@ -51,7 +51,7 @@ test('a locale the starters do not cover: without a model the preview builds wit
   assert.deepEqual(report.uiNeedsTranslation, ['fi']);
   const build = await buildSite(spec, { outDir: join(ROOT, 'fi', 'site'), baseDir: join(ROOT, 'fi', 'img') });
   assert.equal(build.translations.needsTranslation, report.untranslated);
-  assert.match(readFileSync(join(ROOT, 'fi', 'site', 'fi', 'index.html'), 'utf8'), /\[EN\] /);
+  assert.match(readFileSync(join(ROOT, 'fi', 'site', 'fi', 'index.html'), 'utf8'), /<span lang="en" dir="ltr">/);   // round 21: marked by lang="en", no "[EN]"
   await assert.rejects(buildSite(spec, { outDir: join(ROOT, 'fi', 'site2'), baseDir: join(ROOT, 'fi', 'img'), publish: true }), e => e instanceof SiteBuildError && e.problems.some(p => /publish blocked: \d+ string\(s\) have no "fi" text yet/.test(p)) && e.problems.some(p => /locale "fi": the menu/.test(p)));
   // a raw spec with a cell simply missing still fails the build (no fallback outside the needsTranslation marker)
   const raw = JSON.parse(JSON.stringify(spec)); delete raw.pages[0].description.fi;

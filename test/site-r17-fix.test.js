@@ -97,7 +97,9 @@ for (const name of Object.keys(BRIEFS)) {
 test('the brief\'s own untranslated text still shows marked [EN] in the preview (never silently English)', async () => {
   const { out } = await build('ishigaki');
   const ja = readFileSync(join(out, 'ja', 'index.html'), 'utf8');
-  assert.match(ja, /<span lang="en" dir="ltr">\[EN\] Twenty villas on a coral beach/);
+  // round 21: marked as English by lang="en"; no "[EN]" marker in built output
+  assert.match(ja, /<span lang="en" dir="ltr">Twenty villas on a coral beach/);
+  assert.doesNotMatch(ja, /\[EN\]/);
   assert.match(ja, /ホテル/, 'the Japanese starter copy is there');
 });
 
