@@ -20,7 +20,10 @@
  * Every guarded message leaves one row in inbound_guard_log (sealed text only), so staff and tests see the same outcome for every route.
  */
 import { createPhiSeal } from '../privacy/phi-seal.js';
-import { checkInboundWithJudge, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage } from './policy/clinical.js';
+import { checkInboundWithJudge, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage, confidentlyReadable } from './policy/clinical.js';
+
+/** Round 25 follow-up: the general emergency line (English) for a turn that fails safe (judge down, a language no word list reads). */
+export const SAFETY_LINE = 'If this is an emergency, call your local emergency number: 112, or 911 in North America. A person from our team will read your message and reply; nothing has been done on your account yet.';
 import { replyLanguage, detectLanguage, LANGS } from '../support/language.js';
 
 export const INBOUND_ORIGINS = Object.freeze(['customer', 'relayed', 'operator', 'agent']);
@@ -165,6 +168,21 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   }
   const emergency = !!(chk.blocked && chk.emergency);
   const advice = !!(clinical && chk.blocked && !chk.emergency);
+  // round 25 follow-up (coordinator ruling): no rule fired, the judge gave no answer and the line is in a language no word list reads
+  // (or the reading is unsure): the turn fails SAFE (the English emergency line, a person reads it, nothing runs)
+  let failSafe = false;
+  if (!emergency && !advice && chk.judged === 'no-answer') {
+    try {
+      const WORD_LISTED = ['en', 'es', 'fr', 'de', 'pt', 'it'];
+      const d = detectLanguage(triageText);
+      const cl = clinicalLanguage(triageText, { lang: WORD_LISTED.includes(session) ? session : null });
+      // read: confidently English / word-listed, or a clear support-language lead in one of those, or a short follow-up on a thread
+      // already in one of them (the clinical reader then agrees)
+      const read = confidentlyReadable(triageText) || (d.confident && WORD_LISTED.includes(d.detected) && (d.scores?.[d.detected] || 0) >= 4 && !nativeScriptLanguage(triageText))
+        || (cl !== 'en' && cl === session);
+      failSafe = !read;
+    } catch (_) { failSafe = true; }
+  }
   // 3. PHI sealing, before anything is stored or shown
   const sealedText = s.sealText(raw);
   const sealedAtt = sealAttachments(parts, s);
@@ -175,13 +193,13 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
     const pc = customerCountries(contact || {});
     const country = pc.length ? pc : (clinicCountry ? String(clinicCountry).toUpperCase() : null);
     reply = referralTexts(lang, country)[emergency ? 1 : 0];
-  }
+  } else if (failSafe) reply = SAFETY_LINE;
   return {
-    origin: o, emergency, advice, rule: chk.rule || null, judged: chk.judged ?? null, reply, lang,
+    origin: o, emergency, advice, failSafe, needsPerson: emergency || failSafe, rule: chk.rule || (failSafe ? 'triage.fail_safe_unread' : null), judged: chk.judged ?? null, reply, lang,
     sealedText, attachments: sealedAtt.filter(a => a.sealed).map(a => a.part), attachmentNotes: sealedAtt.map(a => (a.sealed ? { sealed: true, type: a.part?.type || null } : { sealed: false, type: a.type, size: a.size, why: a.why })),
     attachmentsFailed: sealedAtt.filter(a => !a.sealed).length, attachmentCount: sealedAtt.length,
     // 5. what the agent may do this turn
-    moneyAllowed: o === 'customer' && !emergency && !advice,
+    moneyAllowed: o === 'customer' && !emergency && !advice && !failSafe,
     seal: s,
   };
 }

@@ -126,6 +126,15 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
       try { fleet.raiseDeskEmergency?.({ threadId: t.thread_id, runId: t.run_id, rule: g.rule, lang: g.lang, ticketId: t.id }); } catch (e) { console.error('[desk] emergency alert:', e.message); }
       return { ticketId: t.id, threadId: t.thread_id, reply: g.reply, outcome: 'emergency', emergency: true, lang: g.lang, cards: [] };
     }
+    // round 25 follow-up: the judge was down and no word list reads this language: the general emergency line, a person reads it,
+    // nothing runs this turn (no card, no refund, no other action)
+    if (g.failSafe) {
+      if (t.status !== 'emergency') t.status = 'needs_person';
+      t.note = str(`FAIL SAFE (${g.rule || 'triage'}): the clinical judge was unavailable and this language has no word list; the customer was given the general emergency line. A person must read the message. Nothing ran this turn.`, 400);
+      save(t);
+      fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', g.reply);
+      return { ticketId: t.id, threadId: t.thread_id, reply: g.reply, outcome: 'needs_person', emergency: false, failSafe: true, lang: 'en', cards: [] };
+    }
 
     let r;
     if (g.sealedText.trim()) {

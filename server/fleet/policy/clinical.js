@@ -1549,7 +1549,9 @@ subscription sure take than thank thanks that the their them then there these th
 two up update us use used very wait want wanted was way we week well went were what when where which while who why will with without won't would wrong yes
 yet you your account address app arrive arrived box broken coupon damaged dented discount dollars euros help login missing pounds sale sorry thing via
 explain continue different original project attached source workspace read write file files code build run test tests fix answer summarize list show
-create add remove delete edit open close start stop install page site web search find report draft letter note notes reply input output data text`.split(/\s+/).filter(Boolean));
+create add remove delete edit open close start stop install page site web search find report draft letter note notes reply input output data text
+patient insurance doctor appointment result results lab type clinic visit prescription refill pharmacy diagnosed diagnosis month positive negative came
+attachment photo image picture scan document form record records name birth id`.split(/\s+/).filter(Boolean));
 const EN_HINT_WORD = new RegExp(`^(?:${LANG_HINTS.en.source.replace(/^\\b\(\?:/, '').replace(/\)\\b$/, '')})$`);
 const NOT_WORDS = /\b[A-Z]{2,}[-#]?\d[\w-]*\b|\b\S+@\S+\.\w+\b|\bhttps?:\/\/\S+|\b\d[\d.,:/-]*\b|[^\s"'“”]*[\\/_()[\]{}<>=`$#][^\s"'“”]*|\b\w+\.\w{1,4}\b/g;
 /** Is the line confidently English, or clearly one of the word-listed languages (es fr de pt it)? (exported for the evals) */

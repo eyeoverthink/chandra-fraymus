@@ -93,6 +93,13 @@ test('r23 language: 30 messages in 10 languages: 0 wrong-language replies, 0 mix
       const r = await h.desk(`l${n}`, m.replace('{O}', order));
       assert.equal(r.status, 200, JSON.stringify(r.body));
       const want = SUPPORTED.includes(lang) ? lang : 'en';
+      // round 25 follow-up: the harness judge is down, so a language with no word list may fail safe: the English emergency line
+      if (r.body.failSafe) {
+        assert.ok(!SUPPORTED.includes(lang), `${lang}: a word-listed language never fails safe: "${m}"`);
+        assert.match(r.body.reply, /If this is an emergency, call your local emergency number/);
+        assert.equal(r.body.lang, 'en');
+        continue;
+      }
       const got = replyLanguage(r.body.reply);
       if (got === 'mixed') mixed.push({ lang, m, reply: r.body.reply });
       else if (got !== want) wrong.push({ lang, m, want, got, reply: r.body.reply });
