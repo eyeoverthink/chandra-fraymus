@@ -381,7 +381,7 @@ test('an emergency number must be plain digits (optional leading +) and match th
   assert.equal(checkEmergencyNumber('*101', ['IL'], { override: true }).blocked, true, 'an override does not make *101 diallable');
   for (const n of ['#101', '101#', '1-0-1', '101a', '١٠١']) assert.equal(checkEmergencyNumber(n, ['IL']).blocked, true, n);
   assert.equal(checkEmergencyNumber('101', ['IL']).blocked, false);
-  assert.equal(checkEmergencyNumber('+101', ['IL']).blocked, false);
+  assert.equal(checkEmergencyNumber('+972 101', ['IL']).blocked, false);
   assert.equal(checkEmergencyNumber('112 or 108', ['IN']).blocked, false);
   assert.equal(checkEmergencyNumber('192 (Brasil) / 106 (Peru)', ['BR', 'PE']).blocked, false);
   assert.equal(checkEmergencyNumber('100', ['IL']).blocked, true);
