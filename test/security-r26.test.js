@@ -24,7 +24,7 @@ import { migrateWorkspaces } from '../server/db-migrate.js';
 import { LOCAL_ORIGINS } from '../server/config.js';
 migrateWorkspaces(db);
 import { createToken, verifyBearer, requireScopedApiAuth, installAccessRoutes } from '../server/mcp/auth.js';
-import { listReceipts } from '../server/fleet/receipts.js';
+import { listReceipts, getReceipt } from '../server/fleet/receipts.js';
 import { scanRepo } from '../server/security/scan.js';
 import * as F from '../server/security/findings.js';
 import { installSecurityRoutes } from '../server/security/routes.js';
@@ -134,12 +134,14 @@ test('the confusable skeleton folds capital I with l, 0 with O, 1 with l and rn 
 });
 
 test('an admin mints tokens for named people over HTTP; a look-alike of an existing person is 409, a shared name 400; unnamed tokens stay local', async () => {
+  const prev = listReceipts({ kind: 'admin_audit', limit: 1 })[0]?.id ?? null;
   const leeTok = await mintOk('dr.lee');
   assert.equal(verifyBearer(`Bearer ${leeTok}`)?.userId, 'dr.lee');
-  const [top] = listReceipts({ kind: 'admin_audit', limit: 1 });
+  let top = null;
+  for (let i = 0; i < 50 && !top; i++) { const [x] = listReceipts({ kind: 'admin_audit', limit: 1 }); if (x && x.id !== prev) top = getReceipt(x.id); else await new Promise(r => setTimeout(r, 20)); }
   assert.ok(top, 'the mint left an admin_audit receipt');
   assert.match(JSON.stringify(top), /dr\.lee/, 'the receipt names the person the token was minted for');
-  for (const look of ['dr.Iee', 'DR.LEE', 'dr.1ee', ' dr.lee​']) {
+  for (const look of ['dr.Iee', 'DR.LEE', 'dr.1ee', 'dr.lеe']) {
     const r = await mint(look);
     assert.equal(r.status, 409, `${JSON.stringify(look)}: ${await r.text()}`);
   }
