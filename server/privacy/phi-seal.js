@@ -1339,12 +1339,23 @@ const PLACEHOLDER_SPAN = /⟦[A-Z][A-Z_]*_\d+⟧/g;
  *  followed by a name); a span touching a placeholder is the seal's own. */
 function residualIn(t, { mode = 'pii', names = true } = {}) {
   if (!t || !t.trim()) return [];
-  const phs = [...t.matchAll(PLACEHOLDER_SPAN)].map(m => [m.index, m.index + m[0].length]);
-  if (!phs.length) return detectPhi(t, { mode, names }).filter(sp => resealable(t, sp));
-  // each placeholder is read as a same-length run of a symbol: no digit or letter inside it starts a match (fast), and a cue before
-  // it is not followed by a word
-  const v = t.replace(PLACEHOLDER_SPAN, m => '§'.repeat(m.length));
-  return detectPhi(v, { mode, names }).filter(sp => resealable(v, sp) && !phs.some(([a, b]) => sp.start < b && sp.end > a)).map(sp => ({ ...sp, value: t.slice(sp.start, sp.end) }));
+  if (!t.includes('⟦')) return detectPhi(t, { mode, names }).filter(sp => resealable(t, sp));
+  // each placeholder is read as ONE symbol: no digit or letter inside it starts a match, the text gets shorter (fast), and a cue before
+  // it is not followed by a word. Spans are mapped back to the sealed text; one that covers a placeholder is the seal's own.
+  const marks = [];   // [position in the short text, extra length]
+  let v = '', last = 0;
+  for (const m of t.matchAll(PLACEHOLDER_SPAN)) { v += t.slice(last, m.index); marks.push([v.length, m[0].length - 1]); v += '§'; last = m.index + m[0].length; }
+  v += t.slice(last);
+  const cum = []; { let a = 0; for (const [, x] of marks) { a += x; cum.push(a); } }
+  const before = pos => { let lo = 0, hi = marks.length; while (lo < hi) { const mid = (lo + hi) >> 1; if (marks[mid][0] < pos) lo = mid + 1; else hi = mid; } return lo; };
+  const out = [];
+  for (const sp of detectPhi(v, { mode, names })) {
+    const a = before(sp.start), b = before(sp.end);
+    if (b > a || !resealable(v, sp)) continue;   // a placeholder inside the span
+    const start = sp.start + (a ? cum[a - 1] : 0), end = sp.end + (b ? cum[b - 1] : 0);
+    out.push({ ...sp, start, end, value: t.slice(start, end) });
+  }
+  return out;
 }
 function residualSpans(payload, { mode = 'pii' } = {}) {
   const found = [];
@@ -1683,12 +1694,32 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
     s = sealEmbedded(s, depth);
     const { spans } = spansFor(s, { role });
     if (!spans.length) return s;
-    let out = session.apply(s, spans);
+    const out = session.apply(s, spans);
     // round 22 (ruling 4): the sealed text is read again; a value that only shows once its neighbour is a placeholder (a number after
-    // a sealed address key) is sealed too, so the check that re-scans the output (audit) finds nothing the seal left behind
-    for (let i = 0; i < 2; i++) { const rest = residualIn(out, { mode, names: role !== 'system' }); if (!rest.length) break; out = session.apply(out, rest); }
+    // a sealed address key) is sealed too, so the check that re-scans the output (audit) finds nothing the seal left behind.
+    // sealMessages defers this to one pass over its final output (its own passes re-seal the same messages several times).
+    return deferResidual ? out : resealResidual(out, role !== 'system');
+  };
+  let deferResidual = false;
+  // the seal's note goes into the system message once anything was sealed
+  const withNote = list => {
+    const out = [...list];
+    if (session.size && !out.some(m => m.role === 'system' && typeof m.content === 'string' && m.content.endsWith(MEMBRANE_NOTE))) {
+      const i = out.findIndex(m => m.role === 'system');
+      if (i >= 0) out[i] = { ...out[i], content: `${out[i].content}\n\n${MEMBRANE_NOTE}` };
+      else out.unshift({ role: 'system', content: MEMBRANE_NOTE });
+    }
     return out;
   };
+  const resealResidual = (text, names) => {
+    let out = text;
+    for (let i = 0; i < 2; i++) { const rest = residualIn(out, { mode, names }); if (!rest.length) break; out = session.apply(out, rest); }
+    return out;
+  };
+  const resealDeep = (v, names, depth = 0) => typeof v === 'string' ? (v.includes('⟦') ? resealResidual(v, names) : v)
+    : depth > 10 || v == null || typeof v !== 'object' ? v
+    : Array.isArray(v) ? v.map(x => resealDeep(x, names, depth + 1))
+    : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, resealDeep(x, names, depth + 1)]));
   // A6 (2026-12-08): the triage profile (see triageSpan). Same detection and the same placeholders as sealText; only
   // the guesses that are not identifiers are left as written, and they are not added to the run's sealed values.
   const subjectSet = new Set([...plainNames.terms, ...capNames.terms, ...terms].map(t => String(t).toLowerCase()));
@@ -1747,14 +1778,34 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
       });
       // a value first found in a later message (a tool result naming "MRN 1234567") is sealed in the earlier ones too;
       // passes repeat until no new value turns up (a second pass can itself find one, e.g. a sealed name's part)
-      let before = session.size;
-      let out = pass(messages);
-      for (let i = 0; i < 4 && session.size !== before; i++) { before = session.size; out = pass(messages); }
-      if (session.size) {
-        const i = out.findIndex(m => m.role === 'system');
-        if (i >= 0) out[i] = { ...out[i], content: `${out[i].content}\n\n${MEMBRANE_NOTE}` };
-        else out.unshift({ role: 'system', content: MEMBRANE_NOTE });
-      }
+      // round 22: the residual re-read (see sealText) is not run per pass here: the check (audit) re-reads the output once, and a
+      // caller whose check finds only residual values calls repairResidual (the fleet runtime does), so the usual cost is unchanged
+      let out;
+      deferResidual = true;
+      try {
+        let before = session.size;
+        out = pass(messages);
+        for (let i = 0; i < 4 && session.size !== before; i++) { before = session.size; out = pass(messages); }
+      } finally { deferResidual = false; }
+      return withNote(out);
+    },
+    /**
+     * Round 22 (ruling 4): seal what the check's re-read still finds in sealMessages' output (a value that only shows once its
+     * neighbour is a placeholder, e.g. a number after a sealed address key). New values are sealed in every message: the passes run
+     * again with them known. Returns the repaired output; the caller checks it again (audit).
+     */
+    repairResidual(messages, outgoing) {
+      const fix = list => list.map(m => (m.role === 'system' && m.content === MEMBRANE_NOTE ? m : { ...m, content: resealDeep(m.content, m.role !== 'system'),
+        ...(Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls.map(tc => ({ ...tc, function: tc.function ? { ...tc.function, arguments: resealDeep(tc.function.arguments, true) } : tc.function })) } : {}) }));
+      const sized = session.size;
+      let out = fix(outgoing);
+      if (session.size !== sized) out = fix(this.sealMessages(messages));
+      return out;
+    },
+    /** Sealed messages that also pass the re-read: sealMessages, then repairResidual only when the check finds residual values. */
+    sealMessagesChecked(messages) {
+      let out = this.sealMessages(messages);
+      if (this.audit(out).residual) out = this.repairResidual(messages, out);
       return out;
     },
     /**
@@ -1772,11 +1823,12 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
         const d = value.replace(/\D/g, '');
         if (d.length >= 7 && new RegExp(`(?<!\\d)${d}(?!\\d)`).test(squeezed)) leaks.push(type);
       }
+      const known = leaks.length;
       // round 22 (ruling 4): the check also re-reads its own input with every detector: anything that still looks like PHI (a value
       // this session never sealed, or text that was never sealed at all) fails the check, so unsealed input is never "clean"
       try { for (const sp of residualSpans(payload, { mode })) leaks.push(sp.type); }
       catch (e) { leaks.push('UNCHECKED'); console.error('[phi-seal] audit re-scan:', e.message); }
-      return { clean: leaks.length === 0, leaks };
+      return { clean: leaks.length === 0, leaks, ...(leaks.length > known ? { residual: leaks.length - known } : {}) };
     },
     unsealText: t => session.unseal(t),
     /** The reply with real values back. `keepSealed(toolName)`: calls whose arguments keep their placeholders (a call

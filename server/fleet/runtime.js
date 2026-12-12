@@ -798,7 +798,10 @@ async function chat(messages, tools, model, { runId, agentId, agent = null } = {
   let outgoing = messages, sealedCount = null;
   if (seal) {
     outgoing = seal.sealMessages(messages);
-    const left = seal.audit(outgoing);
+    let left = seal.audit(outgoing);
+    // round 22 (ruling 4): the check re-reads the sealed prompt with every detector; when all it finds is a value that showed only once
+    // its neighbour became a placeholder, that value is sealed too and the prompt checked again (anything else still stops the call)
+    if (!left.clean && left.residual === left.leaks.length && typeof seal.repairResidual === 'function') { outgoing = seal.repairResidual(messages, outgoing); left = seal.audit(outgoing); }
     if (!left.clean) {
       const err = new Error(`privacy seal: ${left.leaks.length} sensitive value(s) would have reached the model (${[...new Set(left.leaks)].join(', ')}); the call was not sent`);
       recordModelCall({ runId, agentId, host: null, model: model || null, ms: 0, ok: false, error: err.message, sealed: seal.size });

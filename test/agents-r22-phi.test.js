@@ -70,3 +70,17 @@ test('r22 PHI: the new shapes do not seal ordinary text (possessive "its", "at .
     assert.equal(seal.sealText(t), t, t);
   }
 });
+
+test('r22 PHI: a value that shows only once its neighbour is a placeholder is found by the check and sealed by repairResidual', () => {
+  const seal = createPhiSeal({ mode: 'pii' });
+  const ticket = JSON.stringify({ result: { customer: 'Dana Whitfield', address: '742 Evergreen Terrace, Springfield', text: 'My order #88123 arrived broken.' } });
+  const msgs = [{ role: 'user', content: 'Handle ticket T-1001.' }, { role: 'tool', name: 'crm.get_ticket', content: ticket }];
+  let out = seal.sealMessages(msgs);
+  let a = seal.audit(out);
+  if (!a.clean) { assert.equal(a.residual, a.leaks.length, 'only residual values'); out = seal.repairResidual(msgs, out); a = seal.audit(out); }
+  assert.equal(a.clean, true, JSON.stringify(out));
+  assert.doesNotMatch(JSON.stringify(out), /Dana|Evergreen/);
+  // sealMessagesChecked does the same in one call
+  const s2 = createPhiSeal({ mode: 'pii' });
+  assert.equal(s2.audit(s2.sealMessagesChecked(msgs)).clean, true);
+});
