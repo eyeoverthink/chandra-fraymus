@@ -2116,6 +2116,16 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
       cargs = { ...cargs, amount: staffAmount };
     }
     const card = approvalCard(a, cargs, { approvedBy: 'human' });
+    // round 30 (gap 3): a staff confirmCurrency is the card's (the order's) currency or nothing: "EUR" on a USD card was ignored and 80
+    // USD refunded. A mismatch is refused with 400 and the reason; nothing runs and the card stays pending.
+    if (/^support\.(?:refund|cancel)/.test(a.tool) && confirmCurrency != null && String(confirmCurrency).trim() !== '') {
+      const oc = String(card?.confirmCurrency || card?.currency?.order || 'USD').toUpperCase();
+      const typedCur = typeof confirmCurrency === 'string' ? confirmCurrency.trim().toUpperCase() : null;
+      if (typedCur !== oc) {
+        return { ok: false, status: 'pending', executed: false, badCurrency: true, httpStatus: 400, card,
+          error: `not run: confirmCurrency ${JSON.stringify(confirmCurrency)?.slice(0, 20)} is not this card's currency (${oc}); nothing was refunded and the card stays pending. Type the amount in ${oc} and confirm ${oc}, or leave confirmCurrency out` };
+      }
+    }
     // round-19 review: the customer took it back — an approval cannot run it (the card stays; a person can deny it)
     // round-19 final review: an amount above what the customer asked for cannot be approved — only the customer can ask for more
     if (card.capped) return { ok: false, status: 'pending', executed: false, capped: true, card, error: `the amount is above what the customer asked for (${card.mismatchWhy}); only the customer can ask for more. Deny it, or have the agent propose the customer's amount.` };

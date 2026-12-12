@@ -37,6 +37,15 @@ const HOUR = 3_600_000;
 export const deskMaxChars = () => Math.max(4000, Number(process.env.CHANDRA_DESK_MAX_CHARS) || 100_000);
 // what the agent (and so the model) is given of a message: the guarded, sealed text, cut at this length
 const AGENT_CHARS = 4000;
+// round 30 (gap 3): an order number is not health data. The seal can take one for a record number in some turns (after a check-in
+// "refund 30 dollars on ORD-1" reached the agent as "refund 30 dollars on ⟦MRN_1⟧", and the desk asked for the order number twice);
+// the agent gets order numbers in clear (the stored text stays as sealed)
+const PLACEHOLDER = /⟦[A-Z][A-Z_]*_\d+⟧/g;
+const ORDER_ONLY = /^ORD-\d{1,8}$/i;
+export function orderIdsInClear(text, seal) {
+  if (!seal || typeof seal.unsealText !== 'function') return String(text ?? '');
+  return String(text ?? '').replace(PLACEHOLDER, ph => { let v = ph; try { v = String(seal.unsealText(ph) ?? ph).trim(); } catch (_) { return ph; } return ORDER_ONLY.test(v) ? v : ph; });
+}
 
 export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry = null }) {
   if (!db || !agent || !fleet) throw new Error('createDesk needs db, agent and fleet');
@@ -206,7 +215,7 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
 
     let r;
     if (g.sealedText.trim()) {
-      try { r = await agent.handle({ customerId: cid, text: g.sealedText.slice(0, AGENT_CHARS), state: t.state || {}, ticketId: t.id, origin: g.origin, moneyFrozen: frozen }); }
+      try { r = await agent.handle({ customerId: cid, text: orderIdsInClear(g.sealedText, g.seal).slice(0, AGENT_CHARS), state: t.state || {}, ticketId: t.id, origin: g.origin, moneyFrozen: frozen }); }
       catch (e) { console.error('[desk] the desk failed, handed to a person:', e.message); return handoff(t, `the desk failed on this message (${str(e.message, 200)}); nothing ran`, t.state?.lang || lang0); }
     } else r = { reply: '', outcome: 'attachment', lang: t.state?.lang || 'en', state: t.state, action: null };
     let cards;
