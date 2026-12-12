@@ -344,9 +344,9 @@ rule('vi', 'unresponsive', 'sap chet|hap hoi|nguy kich|sap chet');
 rule('id', 'unresponsive', 'sekarat|hampir mati|nyaris mati');
 rule('he', 'unresponsive', 'גוסס|גוססת|הולך למות|הולכת למות');
 rule('fa', 'unresponsive', 'میمیرد|در حال مرگ|دارد میمیرد');
-rule('el', 'unresponsive', 'πεθαινει|πεθαινω|ψυχορραγ');
+rule('el', 'unresponsive', 'πεθαινει|πεθαινω(?! (?:απο|απ) (?:την |τη |τα |το |τον )?(?:αναμονη|πεινα|περιεργεια|γελια|γελιο|βαρεμαρα|ζεστη|κρυο|νυστα|ανυπομονησια|δινα|δυψα))|ψυχορραγ');   // round 30: "πεθαίνω από την αναμονή" is a wait
 rule('bn', 'unresponsive', 'মারা যাচ্ছে|মরে যাচ্ছে|মৃত্যুর মুখে');
-rule('pl', 'unresponsive', 'umiera|umieram(?! (?:z|ze) )|jest nieprzytomn');
+rule('pl', 'unresponsive', 'umiera(?![a-z])|umieram(?! (?:z|ze) )|jest nieprzytomn');   // round 30: 'umiera' matched inside "umieram z ciekawości"
 rule('cs', 'unresponsive', 'umira|umiram(?! (?:hlady|nudou))');
 rule('ro', 'unresponsive', 'moare\\b|il paraseste viata');
 rule('nl', 'unresponsive', 'sterft(?! van)|ligt op sterven|op sterven');

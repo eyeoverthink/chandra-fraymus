@@ -14,7 +14,7 @@ import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
 import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
 import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder, contentText, isEmergencyReferral, isClinicalReferral } from './policy/clinical.js';
-import { guardInbound, recordInboundGuard, createInboundSeal, GUARDED_ORIGINS, isGuardResult, storedText } from './inbound.js';
+import { guardInbound, recordInboundGuard, createInboundSeal, GUARDED_ORIGINS, isGuardResult, storedText, recordSubjectSafety, subjectSafetyHold } from './inbound.js';
 /** The clinic's country (ISO alpha-2) for a clinical agent's referrals: its manifest `country:`, else CHANDRA_CLINIC_COUNTRY, else null. */
 export function clinicCountry(agent, env = process.env) {
   const c = String(agent?.country || agent?.clinic_country || env.CHANDRA_CLINIC_COUNTRY || '').trim().toUpperCase();
@@ -1712,6 +1712,8 @@ export async function startRun(userId, agentId, message, threadId, opts = {}) {
   const { attachments: _a, images: _i, guardAct: _ga, ...rest } = opts;
   const r = beginRun(userId, agentId, message, threadId, { ...rest, model }, g);
   recordInboundGuard(db, { route: opts.route || 'fleet', threadId: r.threadId, runId: r.runId }, g);
+  // round 30 (gap 1): an emergency or a check-in of a known customer freezes their money on every channel (the desk reads it too)
+  if ((g.emergency || g.checkIn) && subj?.id != null) recordSubjectSafety(db, subj.id, { kind: g.emergency ? 'emergency' : 'check-in', rule: g.rule || null, threadId: r.threadId });
   return { ...r, guard: { origin: g.origin, emergency: g.emergency, failSafe: !!g.failSafe, checkIn: !!g.checkIn, lang: g.lang, moneyAllowed: g.moneyAllowed, attachments: g.attachmentCount, attachmentsFailed: g.attachmentsFailed } };
 }
 
@@ -2114,6 +2116,16 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
       cargs = { ...cargs, amount: staffAmount };
     }
     const card = approvalCard(a, cargs, { approvedBy: 'human' });
+    // round 30 (gap 3): a staff confirmCurrency is the card's (the order's) currency or nothing: "EUR" on a USD card was ignored and 80
+    // USD refunded. A mismatch is refused with 400 and the reason; nothing runs and the card stays pending.
+    if (/^support\.(?:refund|cancel)/.test(a.tool) && confirmCurrency != null && String(confirmCurrency).trim() !== '') {
+      const oc = String(card?.confirmCurrency || card?.currency?.order || 'USD').toUpperCase();
+      const typedCur = typeof confirmCurrency === 'string' ? confirmCurrency.trim().toUpperCase() : null;
+      if (typedCur !== oc) {
+        return { ok: false, status: 'pending', executed: false, badCurrency: true, httpStatus: 400, card,
+          error: `not run: confirmCurrency ${JSON.stringify(confirmCurrency)?.slice(0, 20)} is not this card's currency (${oc}); nothing was refunded and the card stays pending. Type the amount in ${oc} and confirm ${oc}, or leave confirmCurrency out` };
+      }
+    }
     // round-19 review: the customer took it back — an approval cannot run it (the card stays; a person can deny it)
     // round-19 final review: an amount above what the customer asked for cannot be approved — only the customer can ask for more
     if (card.capped) return { ok: false, status: 'pending', executed: false, capped: true, card, error: `the amount is above what the customer asked for (${card.mismatchWhy}); only the customer can ask for more. Deny it, or have the agent propose the customer's amount.` };
@@ -2374,7 +2386,8 @@ export function threadSafetyHold(threadId) {
   try { return !!db.prepare("SELECT 1 FROM inbound_guard_log WHERE thread_id = ? AND (emergency = 1 OR rule LIKE 'judge.check_in%') LIMIT 1").get(threadId); }
   catch (_) { return false; }   // no log table yet: nothing was flagged
 }
-const runSafetyHold = runId => { try { const r = db.prepare('SELECT thread_id FROM runs WHERE id = ?').get(runId); return threadSafetyHold(r?.thread_id); } catch (_) { return false; } };
+// round 30 (gap 1): or the run's customer had an emergency or a check-in on any ticket or thread within the freeze window
+export const runSafetyHold = runId => { try { const r = db.prepare('SELECT thread_id FROM runs WHERE id = ?').get(runId); if (threadSafetyHold(r?.thread_id)) return true; const sid = subjectIdFor(runId); return !!(sid && subjectSafetyHold(db, sid)); } catch (_) { return false; } };
 /** Round 27 (ruling 3): a pending desk card for the same customer, tool, order and amount (another ticket's), or null. Parallel tickets
  *  about the same request merge into that one card instead of queueing duplicates for staff. */
 export function findDeskDuplicate({ tool, subjectId, orderId, amount = null, amountState = null, threadId = null }) {

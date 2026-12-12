@@ -13,7 +13,7 @@
  */
 import { ORDER_RE } from './customer-context.js';
 
-const CUR_WORD = String.raw`(?:dollars?|bucks|euros?|pounds?|quid|usd|eur|gbp|cad|aud|nzd|chf|kwd|yen|jpy|dólares|dolares|dolar|dólar|pesos?|libras?|francs?|francos?|reais|real|dollari|sterline|sterlina|euro|kronor|kroner|złotych|zloty|rupees?|yuan|rmb|cny|inr|mxn|riyals?|dinars?|dirhams?|shekels?|baht|lira|rubles?)`;
+const CUR_WORD = String.raw`(?:dollars?|bucks|euros?|pounds?|pfund|quid|usd|eur|gbp|cad|aud|nzd|chf|kwd|yen|jpy|dólares|dolares|dolar|dólar|pesos?|libras?|francs?|francos?|reais|real|dollari|sterline|sterlina|euro|kronor|kroner|złotych|zloty|rupees?|yuan|rmb|cny|inr|mxn|riyals?|dinars?|dirhams?|shekels?|baht|lira|rubles?)`;
 // a number as people write money: 5, 5.50, 5,50, 1,000, 1.000,00, 1 000; with a k suffix 5k = 5000 (round-19 review)
 const NUM = String.raw`\d{1,3}(?:[,.  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?`;
 // round 20: the rupee, peso, won, rouble, lira, shekel and baht signs read as money too (a currency check then decides)
@@ -109,7 +109,7 @@ const CUR_FAMILIES = [
   ['AUD', ['AUD'], /(?<![\p{L}])(?:aud|a\$)(?![\p{L}])/iu],
   ['NZD', ['NZD'], /(?<![\p{L}])nzd(?![\p{L}])/iu],
   ['EUR', ['EUR'], /€|(?<![\p{L}])(?:eur|euros?|евро)(?![\p{L}])/iu],
-  ['GBP', ['GBP'], /£|(?<![\p{L}])(?:gbp|pounds?|quid|libras?|sterlin[ag]|sterline)(?![\p{L}])/iu],
+  ['GBP', ['GBP'], /£|(?<![\p{L}])(?:gbp|pounds?|pfund|quid|libras?|sterlin[ag]|sterline|livres? sterling)(?![\p{L}])/iu],   // round 30: "30 Pfund\"
   ['JPY', ['JPY'], /円|(?<![\p{L}])(?:jpy|yen)(?![\p{L}])/iu],
   ['yen/yuan', ['JPY', 'CNY'], /¥/u],
   ['CNY', ['CNY'], /元|(?<![\p{L}])(?:cny|rmb|yuan|renminbi)(?![\p{L}])/iu],

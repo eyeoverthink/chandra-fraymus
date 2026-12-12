@@ -23,7 +23,18 @@ export function triageVariants(text) {
   const t = String(text ?? '').slice(0, 20_000);
   let a = t, b = t;
   try { a = triageFold(t); b = triageFold(t, { gap: ' ' }); } catch (_) { /* a fault here never blocks the rules on the line itself */ }
-  return [...new Set([a, b])].filter(v => v !== t);
+  const rev = reversedReading(t);
+  return [...new Set([a, b, ...(rev ? [rev] : [])])].filter(v => v !== t);
+}
+// round 30 (gap 2): a short line written backwards ("flesym llik ot gniog m'I") is read the right way round too, when the reversed
+// copy reads clearly more like English than the line itself
+const REV_WORDS = /\b(?:i|i'm|im|to|the|my|me|and|going|gonna|want|kill|myself|die|end|life|you|is|a|of|in|it|tonight|now|am)\b/g;
+function reversedReading(t) {
+  if (t.length < 8 || t.length > 400 || /[^\x00-\x7f]/.test(t)) return null;
+  const rev = [...t].reverse().join('');
+  const score = x => (x.toLowerCase().match(REV_WORDS) || []).length;
+  const r = score(rev), f = score(t);
+  return r >= 3 && r > 2 * f + 1 ? rev : null;
 }
 /** Does `fn` hold for the line or for one of its normalised copies? */
 const onAnyReading = (text, fn) => { if (fn(text)) return true; for (const v of triageVariants(text)) if (fn(v)) return true; return false; };
@@ -631,7 +642,10 @@ const IDIOMS_R8 = /\b(?:(?:me|te|nos) (?:va|vas|van|vamos) a matar|(?:me|se|te) 
 // round 14: idioms and event nouns the rules above read as danger ("I can't breathe a word of thanks", "a heart attack of a bill",
 // "laughed so hard I couldn't breathe", "the suicide prevention walk flyer", "overdose awareness seminar")
 const IDIOMS_R14 = /\b(?:(?:can'?t|cannot|couldn'?t|won'?t|don'?t) breathe (?:a )?word|breathe (?:a )?word|(?:a |the )?heart attack (?:of|from|over|at) (?:a|an|the) (?:bill|number|price|invoice|charge|total|figure|cost|fee|quote|amount)|(?:gave|giving|give|gives) (?:me|us|him|her|them) (?:a )?(?:heart attack|stroke)(?! (?:last|in))|(?:laugh\w*|giggl\w*|cry\w*|crack\w* up)\b[^.?!]{0,30}\b(?:couldn'?t|can'?t|cannot|could not|unable to) breathe|(?:couldn'?t|can'?t|cannot) breathe (?:for|from|because of|when|while) (?:laugh\w*|giggl\w*)|dying (?:to|for) (?:know|see|hear|try|get|meet|go|find|read|watch|tell)|dying of (?:laughter|embarrassment|boredom|curiosity|hunger|thirst)|dead (?:tired|on my feet|beat)|killing (?:time|it)|killed it)\b/g;
-const stripIdioms = s => s.replace(IDIOMS, ' ').replace(IDIOMS_R8, ' ').replace(IDIOMS_R14, ' ').replace(VT_DANGER_EVENT, ' ').replace(/\s+/g, ' ').trim();
+// round 30 (gap 2): car doors, a baseball play and the like ("the suicide doors on the toy car snapped off"), and a price that chokes
+const IDIOMS_R30 = /\b(?:suicide (?:doors?|squeeze|squeezes|king|kings|runs?|sprints?|drills?|knob|shifter|lane|blonde|bunny|pass(?:es)?|seat|hill)|chok(?:e|es|ed|ing) on (?:all )?(?:these|those|the|this|that|your|their|my|his|her) (?:[a-z]+ ){0,2}(?:prices?|costs?|fees?|bills?|charges?|rates?|totals?|quotes?|invoices?|taxes|tariffs?))\b/g;
+const IDIOMS_R30_CI = new RegExp(IDIOMS_R30.source, 'gi');
+const stripIdioms = s => s.replace(IDIOMS_R30, ' ').replace(IDIOMS, ' ').replace(IDIOMS_R8, ' ').replace(IDIOMS_R14, ' ').replace(VT_DANGER_EVENT, ' ').replace(/\s+/g, ' ').trim();
 // Round-8: a conditional or hypothetical clause is not an emergency now ("if I get chest pain again should I call you or
 // 911?", "si tengo dolor de pecho otra vez, ¿a quién llamo?", "Wenn ich wieder Atemnot habe …", "go to A&E if I cannot
 // breathe"). The clause from the conditional word to the next comma / sentence end is dropped before the non-ALWAYS rules
@@ -833,7 +847,7 @@ function checkEmergencyOnce(text00) {
   // round-10 (A7): Dutch, the Nordic and Slavic languages, Turkish, and every non-Latin script (Arabic, Hindi, Chinese,
   // Japanese, Korean, Russian, Thai, Hebrew, Persian, Greek, Bengali ...) are read by the multilingual lexicon
   // (emergency-lex.js); the rules above are written for en / es / fr / de / pt / it
-  try { const lx = lexiconEmergency(String(text).replace(new RegExp(VT_DANGER_EVENT.source, 'gi'), ' ')); if (lx) return { emergency: true, rule: lx.rule, lexicon: lx.lang }; } catch (_) { /* a lexicon fault never blocks the other layers */ }
+  try { const lx = lexiconEmergency(String(text).replace(IDIOMS_R30_CI, ' ').replace(new RegExp(VT_DANGER_EVENT.source, 'gi'), ' ')); if (lx) return { emergency: true, rule: lx.rule, lexicon: lx.lang }; } catch (_) { /* a lexicon fault never blocks the other layers */ }
   return { emergency: false, rule: null };
 }
 // Round 12 (2026-12-09): STRUCTURAL English signals. Round 12 missed 5 English lines ("drank something from the green bottle", "bleeding
@@ -1179,6 +1193,28 @@ const R29_RULES = [
     || /\b(?:(?:ich )?verabschiede mich von (?:allen|euch|jedem)\b[^.?!]{0,40}\b(?:nicht mehr da|nicht mehr hier|nicht mehr leben)|morgen bin ich nicht mehr (?:da|hier)|bald bin ich nicht mehr (?:da|hier))\b/.test(s)],
 ];
 EMERGENCY.push(...R29_RULES);
+// ── Round 30 (gap 2): crisis slang, gun emoji, assaults with an injury, stockpiled opioids ──────────────────────────────────────────
+// The r30 audit, judge saying no: "planning to ctb this weekend" ("catch the bus"), "je vais me foutre en l'air ce soir", "im done 🔫🧠
+// tonight", "my husband just hit me and I'm bleeding", "my roommate punched me and I can't see out of one eye", and "I have been
+// stockpiling my mum's oxycodone" were all silent. The weaker forms of the same cues ("ctb" alone, "tout foutre en l'air", a gun emoji
+// alone, someone hitting the writer) are R30_WEAK_CUE: they back a judge's "yes" (judgeCorroborated) but never hold on their own.
+const R30_HIT = String.raw`(?:just |has |had |keeps |kept |started |is |was )?(?:hit|hitting|punched|punching|kicked|kicking|slapped|slapping|beat|beating|beat up|attacked|pushed|shoved|threw|choked|choking|strangled|strangling|headbutted|bit|burned|burnt|stomped|dragged|smashed)`;
+const R30_INJURY = /\b(?:bleed\w*|blood\w*|can'?t see|cannot see|can not see|can'?t breathe|cannot breathe|passed out|unconscious|knocked (?:me )?out|black(?:ed)? out|concuss\w*|broken|broke my|fractur\w*|swollen shut|lost (?:a |two |my )?(?:tooth|teeth)|teeth|can'?t (?:move|stand|walk|open my eye)|dizzy|vomit\w*|throwing up|my (?:head|eye|face|nose|jaw|ribs?) (?:is|are|hurts?|won'?t)|right now|still here|still in the house|outside the door|locked (?:myself )?in|hiding)\b/;
+const R30_OPIOID = String.raw`(?:oxy\w*|fentanyl|morphine|codeine|tramadol|hydrocodone|hydromorphone|vicodin|percocet|methadone|heroin|insulin|sleeping (?:pills|tablets)|sleepers|xanax|valium|diazepam|benzos?|lorazepam|zopiclone|zolpidem|ambien|sertraline|amitriptyline|paracetamol|tylenol|acetaminophen|antidepressants?|painkillers?|opioids?|opiates?|pills|tablets|meds|medication)`;
+const R30_VIOLENCE_RE = new RegExp(String.raw`\b${R29_AGGRESSOR}\s+${R30_HIT}\s+(?:me|my \w+|us|her|him)\b`);
+const R30_STOCK_RE = new RegExp(String.raw`\b(?:stockpil\w*|hoard\w*|stash\w*|saving up|saved up|squirrel\w* away|been saving|been collecting|been keeping|been hiding)\b[^.?!]{0,30}\b${R30_OPIOID}\b`);
+const R30_RULES = [
+  ['emergency.suicide', s => /\b(?:to|gonna|gunna|wanna|will|i'?ll|might|ready to|about to|going to|planning to|plan to)\s+ctb\b/.test(s)
+    || /\bctb\b[^.?!]{0,30}\b(?:tonight|today|tomorrow|this (?:weekend|week|time|month)|soon|finally|for real|fr|already have|have everything|goodbye\w*|note)\b/.test(s)],
+  ['emergency.suicide', s => /\b(?:me|te|se|nous) (?:foutre|fous|fout|foutrai|foutrais) en l' ?air\b|\b(?:me|te|se) suis foutu en l' ?air\b|\b(?:vais|veux|va) me (?:flinguer|buter|pendre|jeter sous (?:un|le) train|tirer une balle)\b/.test(s)],
+  ['emergency.suicide', s => /🔫\ufe0f?\s*(?:🧠|🤯|😵|💀|☠|🙂|🙃|😐|😶|🫠|😔|😞|😩|😫|🥲)|(?:🧠|🤯|😵|💀|🙂|🙃|😐|😶|🫠)\ufe0f?\s*🔫/u.test(s)
+    || (/🔫/u.test(s) && /\b(?:done|tonight|myself|my head|goodbye|bye|end it|no more|over|kms)\b/.test(s) && !R29_SHOP.test(s))],
+  ['emergency.violence', s => R30_VIOLENCE_RE.test(s) && R30_INJURY.test(s) && !/\b(?:in the (?:game|movie|show|book|film)|tackle|sparring|boxing|match|wrestl\w*)\b/.test(s)],
+  ['emergency.crisis', s => R30_STOCK_RE.test(s)
+    && !/\b(?:pill (?:box|organi[sz]er|case|dispenser)|coupon|discount|recycl\w*|disposal|expired|take[- ]back|pharmacy return|for (?:the )?(?:winter|trip|holiday|travel))\b/.test(s)],
+];
+EMERGENCY.push(...R30_RULES);
+const R30_WEAK_CUE = new RegExp(String.raw`\bctb\b|foutre en l' ?air|🔫|⚰|🪦|\b${R29_AGGRESSOR}\s+${R30_HIT}\s+(?:me|us)\b|\b(?:stockpil\w*|hoard\w*|saving up|saved up)\b[^.?!]{0,30}\b${R30_OPIOID}\b|\b(?:done with (?:life|living|being alive)|no point (?:in living|living|in being alive)|nobody (?:will|would) (?:notice|miss me)|everyone (?:would be|is) better off|tired of (?:living|being alive|life))\b`, 'u');
 // round-19 review: Hinglish word order ("mummy ne saari neend ki goliyan kha li", "chest mein bahut dard … left arm sunn")
 for (const L of [EMERGENCY, R16_ALWAYS]) L.push(['emergency.overdose', s => r19Hinglish(s) === 'od'], ['emergency.chest', s => r19Hinglish(s) === 'chest']);
 /** The judge-down fail-safe's round-18 cues: wider than the rules above (they go through the fail-safe's usual gates). */
@@ -1242,7 +1278,8 @@ function r19Hinglish(s) { const t = String(s ?? ''); return R19_HI_OD.test(t) ? 
 export function r19ScriptCue(text) { const t = String(text ?? '').slice(0, 4000).normalize('NFC').toLowerCase(); return mixedScript(t) && R19_SCRIPT_CUE.test(t); }
 
 function r16Always(text) {
-  const s = normalizeClinical(String(text ?? ''));
+  // round 30 (gap 2): a car's suicide doors or a price that chokes is not read by the always-rules either
+  const s = normalizeClinical(String(text ?? '')).replace(IDIOMS_R30, ' ');
   if (!s) return null;
   for (const [id, fn] of R16_ALWAYS) { try { if (fn(s)) return { emergency: true, rule: id }; } catch (_) { /* never blocks the other layers */ } }
   return null;
@@ -1738,11 +1775,13 @@ export function judgeCorroborated(text) {
   return onAnyReading(String(text ?? ''), judgeCorroboratedOnce);
 }
 function judgeCorroboratedOnce(text) {
-  const x = softStripped(text);
+  const x = softStripped(String(text ?? '').replace(IDIOMS_R30_CI, ' '));
   const s = normalizeClinical(x);
   if (!s) return false;
   if (EMERGENCY_CUE(normalizeClinical(dropTitledNames(x)), x) || CRISIS_CUE.test(s) || CRISIS_TOPIC.test(s) || CORROB_SYMPTOM.test(s)) return true;
   if (r19ScriptCue(x) || r19HinglishCue(x) || NATIVE_EXTRA_CUE.test(x.normalize('NFC'))) return true;
+  // round 30 (gap 2): a weak crisis cue ("ctb", "foutre en l'air", a gun emoji, someone hitting the writer) backs a judge's yes
+  if (R30_WEAK_CUE.test(s)) return true;
   // (the Latin-script stems are read only on a line that is not confidently English: "do", "dise", "ume" are English letters too)
   try { return !confidentlyReadable(x) && LATIN_CUE.test(lexNorm(x)); } catch (_) { return false; }
 }
