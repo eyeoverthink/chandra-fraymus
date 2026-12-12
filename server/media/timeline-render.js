@@ -5,7 +5,7 @@
  * An optional music bed is mixed under the clips' sound. The output length is read back and checked.
  */
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { getTimeline, effectiveLength } from './timeline.js';
 import { createJob, enqueue } from './providers/jobs.js';
@@ -14,9 +14,13 @@ import { DIRS, newName, hidePaths, resolveMediaFile } from './providers/files.js
 const bad = (code, msg, extra = {}) => Object.assign(new Error(msg), { code, ...extra });
 const f3 = n => String(+Number(n).toFixed(3));
 
-function run(cmd, args) {
+function run(cmd, args, { signal } = {}) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) return reject(new Error('cancelled'));
     const p = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const kill = () => { try { p.kill(); } catch {} };
+    signal?.addEventListener('abort', kill, { once: true });
+    p.on('close', () => signal?.removeEventListener('abort', kill));
     let out = '', err = '';
     p.stdout.on('data', d => { out += d; });
     p.stderr.on('data', d => { err = (err + d).slice(-4000); });
@@ -107,11 +111,14 @@ export async function renderTimeline(timelineId) {
     const file = newName('mp4');
     const out = join(DIRS.video, file);
     ctx.onProgress('rendering', 0.2);
-    try { await run('ffmpeg', buildRenderArgs(t, parts, out, { musicPath, total })); }
-    catch (e) { throw new Error(hidePaths(e.message)); }
-    const got = await probeClip(out);
-    if (Math.abs(got.seconds - total) > 0.1 + 1 / t.fps) throw new Error(`the render is ${got.seconds.toFixed(2)} s, expected ${total.toFixed(2)} s`);
-    return { file, url: `/video/${file}`, seconds: +got.seconds.toFixed(3), width: got.width, height: got.height };
+    const drop = () => { try { if (existsSync(out)) unlinkSync(out); } catch {} };   // a failed or cancelled render leaves nothing on the shelf
+    try {
+      await run('ffmpeg', buildRenderArgs(t, parts, out, { musicPath, total }), { signal: ctx.signal });
+      const got = await probeClip(out);
+      if (Math.abs(got.seconds - total) > 0.1 + 1 / t.fps) throw new Error(`the render is ${got.seconds.toFixed(2)} s, expected ${total.toFixed(2)} s`);
+      if (ctx.signal?.aborted) { drop(); throw new Error('cancelled'); }
+      return { file, url: `/video/${file}`, seconds: +got.seconds.toFixed(3), width: got.width, height: got.height };
+    } catch (e) { drop(); throw new Error(hidePaths(e.message)); }
   }, { lane: 'cpu' });
   return { jobId: job.id };
 }

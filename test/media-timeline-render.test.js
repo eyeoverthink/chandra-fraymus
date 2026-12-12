@@ -37,6 +37,24 @@ test('buildRenderArgs is deterministic for a fixed input', () => {
   assert.match(withMusic[withMusic.indexOf('-filter_complex') + 1], /amix=inputs=2/);
 });
 
+test('cancelling a running render stops ffmpeg and leaves no file on the shelf', { skip: !ffmpeg && 'ffmpeg missing' }, async () => {
+  const { readdirSync } = await import('node:fs');
+  const { cancelJob } = await import('../server/media/providers/jobs.js');
+  const vdir = join(dir, 'video'); mkdirSync(vdir, { recursive: true });
+  execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=1280x720:rate=30:duration=40', '-c:v', 'libx264', '-preset', 'ultrafast', '-y', join(vdir, 'long.mp4')], { windowsHide: true });
+  const t = tl.createTimeline({ title: 'cancel test', width: 1920, height: 1080, fps: 30 });
+  tl.addClip(t.id, { source: 'file', file: 'long.mp4' });
+  const before = new Set(readdirSync(vdir));
+  const { jobId } = await renderTimeline(t.id);
+  await until(() => getJob(jobId).stage === 'rendering');
+  cancelJob(jobId);
+  const job = await until(() => { const j = getJob(jobId); return ['done', 'failed', 'cancelled'].includes(j.status) && j; }, 20_000);
+  assert.equal(job.status, 'cancelled');
+  await new Promise(r => setTimeout(r, 500));
+  const added = readdirSync(vdir).filter(f => !before.has(f) && f.endsWith('.mp4'));
+  assert.deepEqual(added, []);
+});
+
 test('render mixes sizes, frame rates and a clip without sound into one file of the right length', { skip: !ffmpeg && 'ffmpeg missing' }, async () => {
   const vdir = join(dir, 'video'); mkdirSync(vdir, { recursive: true });
   execFileSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=size=640x360:rate=30:duration=2', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-shortest', '-c:v', 'libx264', '-c:a', 'aac', '-y', join(vdir, 'one.mp4')], { windowsHide: true });
