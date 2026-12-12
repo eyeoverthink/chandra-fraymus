@@ -310,6 +310,14 @@ test('panel logic: the panel loads every page before it can confirm, and sends t
   assert.equal(M.canConfirm(partial), false);
 });
 
+test('panel logic: the SHA-256 used where the page has no crypto.subtle matches node crypto', async () => {
+  const { createHash } = await import('node:crypto');
+  for (const len of [0, 1, 55, 56, 63, 64, 65, 1000, 70001]) {
+    const b = new Uint8Array(len).map((_, i) => (i * 131 + len) & 255);
+    assert.equal(Buffer.from(M.sha256(b)).toString('hex'), createHash('sha256').update(b).digest('hex'), `length ${len}`);
+  }
+});
+
 test('confirm: a hash over only the entries of the first page is refused (409); the hash of every entry passes', async () => {
   const first = await pageOf(1, 500);
   const bind = { root: MONO, note: NOTE, scanId: first.scanId, codeHash: first.codeHash, optionsHash: first.optionsHash };

@@ -286,7 +286,7 @@ test('the audit T6x shape: a dynamic loader plus an exclude list is partially as
 });
 
 // ── Ruling 2: a confirmation is bound to everything that produced it ───────────────────────────────────────────────
-test('coverage carries an inventory hash and an options hash; the inventory view and the HIPAA rows show them', () => {
+test('coverage carries an inventory hash and an options hash; the inventory view and the HIPAA rows show them', async () => {
   const root = seed({ ...CLINIC, 'src/app.js': clinicApp() });
   const r = scanRepo(root, OPTS);
   assert.match(r.coverage.inventoryHash, /^[0-9a-f]{64}$/);
@@ -299,7 +299,10 @@ test('coverage carries an inventory hash and an options hash; the inventory view
   assert.equal(v.inventoryHash, r.coverage.inventoryHash); assert.equal(v.optionsHash, r.coverage.optionsHash);
   const row = F.hipaaAppFor(root).safeguards.find(s => s.id === AC[0]);
   assert.equal(row.inventoryHash, r.coverage.inventoryHash); assert.equal(row.optionsHash, r.coverage.optionsHash);
-  assert.deepEqual(M.confirmBody(root, NOTE, row), { root, note: NOTE, scanId: row.scanId, codeHash: row.codeHash, inventoryHash: row.inventoryHash, optionsHash: row.optionsHash });
+  // round 23 (ruling 3): the inventory hash sent is the one the panel computed over the entries it received
+  const view = await M.loadInventory(async (page, size) => F.inventoryPage(root, { page, pageSize: size }));
+  assert.equal(view.hash, row.inventoryHash);
+  assert.deepEqual(M.confirmBody(root, NOTE, row, view), { root, note: NOTE, scanId: row.scanId, codeHash: row.codeHash, inventoryHash: row.inventoryHash, optionsHash: row.optionsHash });
 });
 
 test('confirming needs all four bindings; a missing or stale inventory or options hash is refused with 409', () => {
