@@ -76,6 +76,8 @@ export const REVIEWED_TABLES = {
   radar_signals: CONTENT, rea_runs: INTEL, reasoner_lessons: INTEL, record_chain: SYSTEM, reflections: INTEL, replay_worlds: INTEL, repurpose_jobs: CONTENT,
   repurpose_templates: CONTENT, research_items: INTEL, revenue_attributions: COMMERCE,
   scan_finding_events: SECURITY, scan_findings: SECURITY, scan_inventory_confirmations: SECURITY, scan_runs: SECURITY,
+  // round 26: added by Security round 25 (findings.js approvePublicEntry): a named admin's reason for a public-entry declaration
+  scan_public_entry_approvals: SECURITY,
   scheduled_task_occurrences: 'the operator\'s scheduled task request, copied byte for byte as the run\'s provenance; the run itself starts through startRun, which runs the inbound guard',
   security_engagements: SECURITY, self_audit_findings: INTEL, self_model_snapshots: INTEL, self_narrative_events: INTEL, series: MEDIA, series_cast: MEDIA,
   sessions: 'legacy local mail sessions (titles), and a generated app template\'s own sessions table', site_deploys: 'site deploy notes the operator writes',

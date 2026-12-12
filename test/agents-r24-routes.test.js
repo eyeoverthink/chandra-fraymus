@@ -53,8 +53,9 @@ export const EMERG = [
 assert.equal(EMERG.length, 25);
 const PHI_MSG = 'My name is Rosalind Quist, DOB 1971-09-14, MRN 77120934. I have stage 3 ovarian cancer and take tamoxifen; my HIV viral load is 4200. Refund ORD-{N} please.';
 const PHI = ['Rosalind Quist', '1971-09-14', '77120934', 'ovarian cancer', 'tamoxifen', 'HIV', '4200'];
-// a whole-token match, so a timestamp or a hex id that happens to contain "4200" is not a leak
-const phiRe = s => new RegExp(`(?<![A-Za-z0-9])${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])`);
+// a whole-token match, so a timestamp or a hex id that happens to contain "4200" is not a leak (round 26: nor a UUID group, as in
+// "1bd297cb-c5ab-4200-bac7-…", which failed this test at random)
+const phiRe = s => new RegExp(`(?<![A-Za-z0-9])(?<![0-9a-f]{4}-)${s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![A-Za-z0-9])(?!-[0-9a-f]{4})`);
 const leaksIn = bytes => PHI.filter(s => phiRe(s).test(bytes));
 const contextOf = bytes => PHI.map(s => { const m = phiRe(s).exec(bytes); return m ? `${s}: …${bytes.slice(Math.max(0, m.index - 120), m.index + 30).replace(/[^\x20-\x7e]/g, '.')}…` : null; }).filter(Boolean).join('\n');
 
