@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { can, adminActor, pageVia } from '../mcp/auth.js';
 import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
 import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor, servedCoverage, approvePublicEntry, exportApprovals, issueSignoffNonce, statusBinding, publicEntryBinding } from './findings.js';
-import { googleOidcConfig, googleJwks, verifyGoogleIdToken, googleSignerName } from './google-oidc.js';
+import { googleOidcConfig, googleJwks, verifyGoogleIdToken, googleSignerName, NO_SIGNERS_WHY } from './google-oidc.js';
 import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
@@ -51,13 +51,18 @@ async function googleSignerOf(req) {
   if (b.googleIdToken == null && b.googleNonce == null) return null;
   const cfg = googleOidcConfig();
   if (!cfg.available) throw Object.assign(new Error(cfg.why), { status: 409 });
+  // round 29 (ruling 1): no Google sign-off counts until the owner binds accounts to named people
+  if (!cfg.signers.size) throw Object.assign(new Error(NO_SIGNERS_WHY), { status: 409 });
   let jwks;
   try { jwks = await googleJwks(); } catch (e) { throw Object.assign(new Error(`Google's signing keys could not be read (${e.message}): try again`), { status: 503 }); }
   const v = verifyGoogleIdToken(String(b.googleIdToken || ''), { clientId: cfg.clientId, nonce: String(b.googleNonce || ''), jwks, allowedDomains: cfg.allowedDomains, allowedEmails: cfg.allowedEmails });
   if (!v.ok) throw Object.assign(new Error(`Google sign-off refused: ${v.why}`), { status: 401 });
-  return { ...v.claims, nonce: String(b.googleNonce) };
+  const person = cfg.signers.get(v.claims.sub) || null;
+  if (!person) throw Object.assign(new Error(`Google sign-off refused: the Google account ${v.claims.email || v.claims.sub} is not bound to a named person on this install (the owner binds accounts in GOOGLE_OIDC_SIGNERS="<sub>=<Name>")`), { status: 409 });
+  return { ...v.claims, person, nonce: String(b.googleNonce) };
 }
-const signerArgs = (actor, g) => (g ? { by: googleSignerName(g), via: 'google', mintChain: [], google: { sub: g.sub, email: g.email, name: g.name }, googleNonce: g.nonce } : { by: actor.principal, via: actor.via, mintChain: actor.mintChain || [] });
+// round 29 (ruling 1): a Google sign-off also records who carried it in (the token that relayed the request)
+const signerArgs = (actor, g) => (g ? { by: googleSignerName(g), via: 'google', mintChain: [], google: { sub: g.sub, email: g.email, name: g.name }, googleNonce: g.nonce, carrier: { by: actor.principal, chain: actor.mintChain || [] } } : { by: actor.principal, via: actor.via, mintChain: actor.mintChain || [] });
 let hipaaCache = null; // { at, body }: verifyChain walks the whole receipt chain, so the read is cached for a minute
 const HIPAA_TTL_MS = 60_000;
 const listParam = v => (Array.isArray(v) ? v : String(v || '').split(',')).map(s => s.trim()).filter(Boolean).slice(0, 100);
@@ -106,7 +111,7 @@ export function installSecurityRoutes(app) {
   // round 28 (ruling 1): Google sign-in for independent sign-offs: whether it is set up, and a nonce for one sign-off
   app.get('/api/security/findings/google/config', findingsRead, route((req, res) => {
     const c = googleOidcConfig();
-    res.json({ available: c.available, clientId: c.clientId, why: c.why, issuers: c.issuers || [], restrictedTo: { domains: c.allowedDomains, emails: c.allowedEmails.length } });
+    res.json({ available: c.available, signOffs: !!c.signOffs, boundAccounts: c.signers.size, clientId: c.clientId, why: c.why, issuers: c.issuers || [], restrictedTo: { domains: c.allowedDomains, emails: c.allowedEmails.length } });
   }));
   app.post('/api/security/findings/google/nonce', route((req, res) => {
     const c = googleOidcConfig();

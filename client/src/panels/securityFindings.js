@@ -201,7 +201,11 @@ export const MIN_REASON = 20;
 
 /** Round 18: a critical/high someone asked to bury stays counted until a different admin confirms. '' when not pending. */
 export function reviewLabel(f) {
-  if (!f || !f.reviewState) return '';
+  if (!f) return '';
+  // round 29 (ruling 3): a decision CI will not apply says so, in the words the CLI uses
+  const ci = f.ciApplies === false && f.ciNote ? String(f.ciNote) : '';
+  if (!f.reviewState) return ci ? `${ci.charAt(0).toUpperCase()}${ci.slice(1)}.` : '';
+  if (f.reviewState === 'confirmed' && ci) return `Signed by ${whoLabel(f.statusBy, f.statusVia)} and ${whoLabel(f.confirmedBy, f.confirmedVia)}: ${ci}.`;
   if (f.reviewState === 'pending') return `Pending second review: ${f.statusBy ? whoLabel(f.statusBy, f.statusVia) : 'one admin'} asked for "${statusMeta(f.status).label}". It stays in the open count until a different admin confirms.`;
   if (f.reviewState === 'confirmed') return `Confirmed by ${whoLabel(f.confirmedBy, f.confirmedVia)} after ${whoLabel(f.statusBy, f.statusVia)} asked (independent sign-offs).`;
   // round 28 (ruling 1)
@@ -286,7 +290,9 @@ export const ONE_LINEAGE_TEXT = 'same administrator lineage — not independentl
 export function googleSignInLine(cfg) {
   if (!cfg) return 'Checking whether Google sign-in is set up…';
   if (!cfg.available) return 'Google sign-in is not set up on this install (GOOGLE_OIDC_CLIENT_ID is not set), so no sign-off can be independently verified: two people of this install are always one administrator lineage.';
-  return 'Two people of this install are one administrator lineage. Sign in with Google to make an independent sign-off: it counts as a second person only from a different Google account.';
+  // round 29 (ruling 1): a Google account counts only once the owner bound it to a named person
+  if (cfg.signOffs === false) return 'Google sign-offs are refused on this install: no Google account is bound to a named person yet (the owner sets GOOGLE_OIDC_SIGNERS="<google sub>=<Name>"). Anyone can make a Google account, so an unbound one proves nothing about who signed.';
+  return 'Two people of this install are one administrator lineage. Sign in with Google to make an independent sign-off: it counts only from a Google account the owner bound to a named person, who is not you, not in your lineage and not the other signer. Two Google sign-offs carried in by the same admin are still one lineage.';
 }
 /** The body of a Google sign-off: the request's own fields plus the ID token and the nonce it was issued for. */
 export const googleSignOffBody = (body, idToken, nonce) => ({ ...body, googleIdToken: idToken, googleNonce: nonce });

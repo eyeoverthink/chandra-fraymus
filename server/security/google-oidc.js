@@ -12,19 +12,51 @@
 //  - when GOOGLE_OIDC_ALLOWED_EMAILS or GOOGLE_OIDC_ALLOWED_DOMAINS (the `hd` claim) is set, the account is on it.
 // Without GOOGLE_OIDC_CLIENT_ID, Google sign-offs are unavailable and say so. Two Google sign-offs are independent only
 // with two different `sub`s; a Google sign-off is independent of every local lineage.
+//
+// Round 29 (ruling 1): a verified Google account is not yet a second person: anyone can make a free Gmail account. A
+// Google sign-off counts only for an account the owner bound to a named person in GOOGLE_OIDC_SIGNERS
+// ("<sub>=<Name>;<sub>=<Name>", one entry per account, `;` or a new line between entries). Without that list every
+// Google sign-off is refused (409), and so is an account that is not on it. The list is environment only, never an
+// admin setting: the admin who carries a sign-off must not be able to bind a fresh account of their own to someone else.
+// findings.js then refuses a sign-off whose bound person carried it in or is in the carrier's lineage.
 import { createPublicKey, verify as cryptoVerify } from 'node:crypto';
+import { isNamedPrincipal } from './principal.js';
 
 export const GOOGLE_ISSUERS = Object.freeze(['https://accounts.google.com', 'accounts.google.com']);
 export const GOOGLE_CERTS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 export const LEEWAY_SEC = 60;
 const list = (v) => String(v || '').split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
 
-/** The install's Google sign-in settings: { available, clientId, allowedDomains, allowedEmails, why }. */
+export const SIGNERS_ENV = 'GOOGLE_OIDC_SIGNERS';
+export const NO_SIGNERS_WHY = `Google sign-offs are refused on this install: no Google account is bound to a named person (${SIGNERS_ENV}="<google sub>=<Name>;..." is not set), and an unbound Google account proves nothing about who signed (anyone can make one)`;
+/**
+ * Round 29 (ruling 1): GOOGLE_OIDC_SIGNERS parsed into sub -> person. An entry without a sub, or bound to a shared
+ * identity (local, admin, operator...), is skipped and named in `rejected`; a sub listed twice keeps its first person.
+ */
+export function parseGoogleSigners(v) {
+  const signers = new Map(), rejected = [];
+  for (const raw of String(v || '').split(/[;\n]/)) {
+    const item = raw.trim(); if (!item) continue;
+    const eq = item.indexOf('=');
+    const sub = eq > 0 ? item.slice(0, eq).trim() : '', person = eq > 0 ? item.slice(eq + 1).trim().normalize('NFKC').slice(0, 80) : '';
+    if (!sub || sub.length > 255 || !person) { rejected.push(`${item.slice(0, 40)}: not "<sub>=<Name>"`); continue; }
+    if (!isNamedPrincipal(person)) { rejected.push(`${sub}: "${person}" is a shared identity, not a named person`); continue; }
+    if (!signers.has(sub)) signers.set(sub, person);
+  }
+  return { signers, rejected };
+}
+/** The install's Google sign-in settings: { available, signOffs, clientId, allowedDomains, allowedEmails, signers, why }. */
 export function googleOidcConfig(env = process.env) {
   const clientId = String(env.GOOGLE_OIDC_CLIENT_ID || '').trim();
   const allowedDomains = list(env.GOOGLE_OIDC_ALLOWED_DOMAINS), allowedEmails = list(env.GOOGLE_OIDC_ALLOWED_EMAILS);
-  if (!clientId) return { available: false, clientId: null, allowedDomains, allowedEmails, why: 'Google sign-in is not set up on this install (GOOGLE_OIDC_CLIENT_ID is not set), so no sign-off can be independently verified: two local people are always one administrator lineage' };
-  return { available: true, clientId, allowedDomains, allowedEmails, issuers: [...GOOGLE_ISSUERS], why: null };
+  const { signers, rejected } = parseGoogleSigners(env[SIGNERS_ENV]);
+  if (!clientId) return { available: false, signOffs: false, clientId: null, allowedDomains, allowedEmails, signers, rejectedSigners: rejected, why: 'Google sign-in is not set up on this install (GOOGLE_OIDC_CLIENT_ID is not set), so no sign-off can be independently verified: two local people are always one administrator lineage' };
+  return { available: true, signOffs: signers.size > 0, clientId, allowedDomains, allowedEmails, signers, rejectedSigners: rejected, issuers: [...GOOGLE_ISSUERS], why: signers.size ? null : NO_SIGNERS_WHY };
+}
+/** The named person the owner bound to a Google sub, or null. */
+export function googlePersonOf(sub, env = process.env) {
+  const p = parseGoogleSigners(env[SIGNERS_ENV]).signers.get(String(sub ?? ''));
+  return p && isNamedPrincipal(p) ? p : null;
 }
 
 // tests inject a key set here (and so never fetch); nothing reaches this over HTTP
@@ -110,5 +142,5 @@ export function verifyGoogleIdToken(token, { clientId, nonce, jwks, issuers = GO
   return { ok: true, claims: { sub: body.sub, email: email || null, name: typeof body.name === 'string' ? body.name.slice(0, 80) : null, hd: hd || null, iss: body.iss } };
 }
 
-/** A sign-off's display name for a verified Google account: "Name (email)", or the email, or the sub. */
-export const googleSignerName = (c) => (c.name && c.email ? `${c.name} (${c.email})` : c.email || `google:${c.sub}`).slice(0, 120);
+/** A sign-off's display name for a verified Google account: "Person via Google (email)" once bound, else "Name (email)". */
+export const googleSignerName = (c) => (c.person ? `${c.person} via Google (${c.email || c.sub})` : c.name && c.email ? `${c.name} (${c.email})` : c.email || `google:${c.sub}`).slice(0, 120);

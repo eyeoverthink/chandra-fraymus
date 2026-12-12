@@ -157,12 +157,79 @@ export function lineageKeys({ by, chain = [], google = null } = {}) {
  */
 export function sameLineage(a, b) {
   const ka = lineageKeys(a), kb = lineageKeys(b);
-  if (a?.google?.sub && b?.google?.sub) return String(a.google.sub) === String(b.google.sub) ? `both signed in with the same Google account (${String(a.google.email || a.google.sub).slice(0, 80)})` : null;
-  if (a?.google?.sub || b?.google?.sub) return null;
+  if (a?.google?.sub || b?.google?.sub) {
+    if (a?.google?.sub && b?.google?.sub && String(a.google.sub) === String(b.google.sub)) return `both signed in with the same Google account (${String(a.google.email || a.google.sub).slice(0, 80)})`;
+    // round 29 (ruling 1): a Google sign-off counts as a person only with a bound person and a recorded carrier
+    for (const s of [a, b]) if (s?.google?.sub && !s.google.person) return `${ONE_LINEAGE}: the Google account ${String(s.google.email || s.google.sub).slice(0, 80)} signed before round 29, when no named person was bound to it`;
+    if (a?.google?.person && b?.google?.person && canonicalPrincipal(a.google.person) === canonicalPrincipal(b.google.person)) return `${ONE_LINEAGE}: both Google accounts are bound to ${String(a.google.person).slice(0, 60)}`;
+    const pa = peopleBehind(a), pb = peopleBehind(b);
+    const hit = [...pa.keys()].find(k => pb.has(k));
+    if (hit) {
+      const name = pa.get(hit);
+      const both = a?.google?.sub && b?.google?.sub;
+      return `${ONE_LINEAGE}: ${name} ${both ? 'carried both Google sign-offs in' : 'stands behind both sign-offs (one signer, or in its lineage, and the carrier of the Google sign-off, or in the lineage of that carrier)'}, so one administrator could have made both`;
+    }
+    return null;
+  }
   const shared = [...ka].filter(k => kb.has(k) && k.startsWith('person:')).map(k => k.slice(7));
   if (shared.length) {
     const name = [a?.by, ...(a?.chain || []), b?.by, ...(b?.chain || [])].find(x => x != null && canonicalPrincipal(x) === shared[0]) ?? shared[0];
     return `${ONE_LINEAGE}: both tokens descend from ${String(name).slice(0, 60)}`;
   }
   return `${ONE_LINEAGE}: both tokens start at this install's boot token, so one administrator could have made both people`;
+}
+
+// ── round 29 (ruling 1): who stands behind a sign-off ───────────────────────────────────────────────────────────────
+const SHARED_NAME = 'the shared local identity (the boot token, the operator secret or the page)';
+/**
+ * The people who could have made a sign-off, as canonical key -> display name. A local sign-off: its signer and every
+ * named person in its minting chain. A Google sign-off: the admin who carried it in (relayed the request), every named
+ * person in that admin's minting chain, and the admin who was issued its nonce (introduced it). A shared identity is
+ * one key of its own ('shared:local'): the boot token and the page are one administrator.
+ */
+export function peopleBehind(s) {
+  const out = new Map();
+  const add = (x, { shared = true } = {}) => { if (x == null || x === '') return; const c = canonicalPrincipal(x); if (c.startsWith('shared:')) { if (shared) out.set(c, SHARED_NAME); return; } if (!out.has(c)) out.set(c, String(x).slice(0, 60)); };
+  if (s?.google?.sub) {
+    const c = s.google.carrier || {};
+    add(c.by); add(c.introducer);
+    for (const x of Array.isArray(c.chain) ? c.chain : []) add(x, { shared: false });
+    return out;
+  }
+  add(s?.by);
+  for (const x of Array.isArray(s?.chain) ? s.chain : []) add(x, { shared: false });
+  return out;
+}
+/**
+ * Why a Google sign-off may not be made (409), or null. `me` is { google: { sub, email, person, carrier: { by, chain,
+ * introducer } } }; `others` are the sign-offs already on record ({ by, chain, google }).
+ *  - its bound person carried it in, introduced it, or is in the carrying admin's minting chain;
+ *  - its bound person signed already (locally, or through another Google account), or is in that signer's lineage.
+ */
+export function googleSignOffConflict(me, others = []) {
+  const g = me?.google; if (!g?.sub) return null;
+  const acct = String(g.email || g.sub).slice(0, 80);
+  if (!g.person) return `the Google account ${acct} is not bound to a named person on this install (GOOGLE_OIDC_SIGNERS)`;
+  const p = canonicalPrincipal(g.person), name = String(g.person).slice(0, 60);
+  const c = g.carrier || {};
+  if (canonicalPrincipal(c.by) === p || canonicalPrincipal(c.introducer) === p) return `the Google account ${acct} is bound to ${name}, the admin who carried this sign-off in: a person cannot be their own second reviewer`;
+  if ((Array.isArray(c.chain) ? c.chain : []).some(x => canonicalPrincipal(x) === p)) return `the Google account ${acct} is bound to ${name}, who is in the lineage of ${String(c.by).slice(0, 60)}, the admin who carried this sign-off in (${name} minted that token, directly or through a person they created)`;
+  for (const o of others) {
+    if (!o) continue;
+    if (o.google?.sub) { if (o.google.person && canonicalPrincipal(o.google.person) === p) return `the Google account ${acct} is bound to ${name}, the same person as the Google account ${String(o.google.email || o.google.sub).slice(0, 80)} that already signed it`; continue; }
+    if (canonicalPrincipal(o.by) === p) return `the Google account ${acct} is bound to ${name}, who already signed it`;
+    if ((Array.isArray(o.chain) ? o.chain : []).some(x => canonicalPrincipal(x) === p)) return `the Google account ${acct} is bound to ${name}, who is in the lineage of ${String(o.by).slice(0, 60)}, who already signed it (${name} minted that token)`;
+  }
+  return null;
+}
+/** Why a local sign-off may not follow a Google one (409): the local signer is that account's bound person, or minted by them. */
+export function localAfterGoogleConflict(by, chain, others = []) {
+  const me = canonicalPrincipal(by), mine = (Array.isArray(chain) ? chain : []).map(canonicalPrincipal);
+  for (const o of others) {
+    const person = o?.google?.person; if (!person) continue;
+    const p = canonicalPrincipal(person);
+    if (p === me) return `${String(by).slice(0, 60)} is the person bound to the Google account ${String(o.google.email || o.google.sub).slice(0, 80)} that already signed it`;
+    if (mine.includes(p)) return `the token ${String(by).slice(0, 60)} signed with was minted by ${String(person).slice(0, 60)}, the person bound to the Google account that already signed it`;
+  }
+  return null;
 }

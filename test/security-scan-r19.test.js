@@ -20,6 +20,10 @@ import { scanRepo } from '../server/security/scan.js';
 import * as F from '../server/security/findings.js';
 import * as H from '../server/security/hipaa.js';
 import { cardSummary, hipaaStatusMeta } from '../client/src/panels/securityFindings.js';
+// round 29 (ruling 1): a Google sign-off counts only for an account the owner bound to a named person
+const prevSigners29 = process.env.GOOGLE_OIDC_SIGNERS;
+process.env.GOOGLE_OIDC_SIGNERS = 'g-carol=Bound Person g-carol';
+after(() => { if (prevSigners29 === undefined) delete process.env.GOOGLE_OIDC_SIGNERS; else process.env.GOOGLE_OIDC_SIGNERS = prevSigners29; });
 
 const SCRATCH = mkdtempSync(join(tmpdir(), 'sec-r19-'));
 after(() => rmSync(SCRATCH, { recursive: true, force: true }));

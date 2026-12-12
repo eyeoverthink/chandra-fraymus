@@ -12,7 +12,7 @@
 // PLAIN holds a plain-language explanation of every rule for people who are not engineers.
 import { randomUUID, randomBytes, createHash, sign as cryptoSign } from 'node:crypto';
 import { signingKey } from '../fleet/receipts.js';
-import { APPROVALS_SPEC, canonicalJson, findingKey } from './approvals-file.js';
+import { APPROVALS_SPEC, canonicalJson, findingKey, ciDecision } from './approvals-file.js';
 import { Worker } from 'node:worker_threads';
 import { resolve } from 'node:path';
 import { db } from '../db.js';
@@ -71,6 +71,13 @@ db.exec(`CREATE TABLE IF NOT EXISTS scan_signoff_nonces (nonce_hash TEXT PRIMARY
 // every confirmation made before this rule was two local people: one administrator lineage, so it no longer takes a
 // critical or high out of the count (it stays listed, labelled, until someone independent confirms)
 db.exec(`UPDATE scan_findings SET review_state = 'one-lineage', lineage_why = COALESCE(lineage_why, 'confirmed before round 28 by two people of this install: ${ONE_LINEAGE}') WHERE review_state = 'confirmed' AND confirmed_google IS NULL AND status_google IS NULL`);
+// round 29 (ruling 1): a confirmation made through a Google account with no bound person (before this rule) is one
+// lineage: it stays listed, labelled, and counted until a bound, independent person confirms
+db.exec(`UPDATE scan_findings SET review_state = 'one-lineage', lineage_why = COALESCE(lineage_why, '${ONE_LINEAGE}: confirmed before round 29 through a Google account that no named person was bound to') WHERE review_state = 'confirmed'
+  AND ((status_google IS NOT NULL AND status_google NOT LIKE '%"person":%') OR (confirmed_google IS NOT NULL AND confirmed_google NOT LIKE '%"person":%'))`);
+// round 29 (ruling 3): when each folder's approvals were last exported for CI (a decision made later is not in CI yet)
+db.exec('CREATE TABLE IF NOT EXISTS scan_approval_exports (root TEXT NOT NULL, at INTEGER NOT NULL, scan_id TEXT, by TEXT)');
+db.exec('CREATE INDEX IF NOT EXISTS scan_approval_exports_root ON scan_approval_exports (root, at)');
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -90,7 +97,8 @@ const NEEDS_REASON = new Set(['accepted_risk', 'false_positive']);
 const BURY = NEEDS_REASON;
 const SERIOUS = new Set(['critical', 'high']);
 
-import { IGNORABLE, nameSkeleton, canonicalPrincipal, isNamedPrincipal, signOffConflict, sameLineage, ONE_LINEAGE } from './principal.js';
+import { IGNORABLE, nameSkeleton, canonicalPrincipal, isNamedPrincipal, signOffConflict, sameLineage, ONE_LINEAGE, googleSignOffConflict, localAfterGoogleConflict } from './principal.js';
+import { googleOidcConfig, googlePersonOf, NO_SIGNERS_WHY } from './google-oidc.js';
 // round 27 (ruling 1): the minting chain of the token each sign-off was made with (JSON list of user ids)
 const chainText = (c) => (Array.isArray(c) && c.length ? JSON.stringify(c.slice(0, 16).map(x => String(x).slice(0, 120))) : null);
 const chainOf = (j) => { try { const a = JSON.parse(j || '[]'); return Array.isArray(a) ? a.map(String) : []; } catch { return []; } };
@@ -195,9 +203,34 @@ const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
 export function fingerprintOf(root, f, occurrence = 0) {
   return createHash('sha256').update(`${normRoot(root)}|${f.ruleId}|${f.file}|${String(f.snippet || '').replace(/\s+/g, ' ').trim()}${occurrence ? `|#${occurrence}` : ''}`).digest('hex').slice(0, 20);
 }
+/** Round 29 (ruling 3): when this folder's approvals were last exported for CI (memoised; updated by exportApprovals). */
+const exportedAt = new Map();
+function lastExportAt(root) {
+  const k = normRoot(root);
+  if (!exportedAt.has(k)) exportedAt.set(k, db.prepare('SELECT MAX(at) AS at FROM scan_approval_exports WHERE root = ?').get(k)?.at ?? null);
+  return exportedAt.get(k);
+}
+export const NOT_IN_CI = 'confirmed on dashboard; not applied in CI';
+/**
+ * Round 29 (ruling 3): does CI apply this triage decision? null for an open or fixed finding, or one still pending.
+ * Otherwise { applies, why }: the same rule the CLI uses (approvals-file.js ciDecision), and a decision made after the
+ * last export is not in CI until approvals are exported again.
+ */
+function ciStateOf(r) {
+  if (r.status !== 'accepted_risk' && r.status !== 'false_positive') return null;
+  if (r.review_state === 'pending' || r.review_state === 'one-lineage') return null;
+  const needsTwo = SERIOUS.has(r.severity) || SERIOUS.has(r.original_severity) || r.present === 2;
+  const cd = ciDecision({ kind: 'finding', needsTwo, independent: needsTwo ? r.review_state === 'confirmed' : null, signers: [r.status_by, ...(r.confirmed_by ? [r.confirmed_by] : [])] });
+  if (!cd.ok) return { applies: false, why: `${NOT_IN_CI}: ${cd.why}` };
+  const last = lastExportAt(r.root), decided = Math.max(r.status_at || 0, r.confirmed_at || 0);
+  if (last == null || last < decided) return { applies: false, why: `${NOT_IN_CI} until approvals are exported again (${last == null ? 'they were never exported for this folder' : 'the last export is older than this decision'})` };
+  return { applies: true, why: null };
+}
 function view(r) {
   if (!r) return null;
   const rule = RULE_BY_ID.get(r.rule_id);
+  const ci = ciStateOf(r);
+  const baseLabel = r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '';
   return {
     fingerprint: r.fingerprint, root: r.root, ruleId: r.rule_id, ruleName: rule?.name || r.rule_id, cwe: rule?.cwe || null, severity: r.severity,
     file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), tier: r.tier || 'primary', advisory: isAdvisory({ ruleId: r.rule_id, message: r.message, tier: r.tier }), likelySafeBecause: r.tier === LIKELY_SAFE ? r.tier_reason : null, originalSeverity: r.original_severity || r.severity, help: rule?.help || null, plain: plainOf(r.rule_id) || GENERIC,
@@ -207,14 +240,31 @@ function view(r) {
     statusGoogle: jsonOf(r.status_google), confirmedGoogle: jsonOf(r.confirmed_google),
     independent: r.review_state === 'confirmed' ? true : r.review_state === 'one-lineage' ? false : null,
     lineageLabel: r.review_state === 'one-lineage' ? ONE_LINEAGE : null, lineageWhy: r.review_state === 'one-lineage' ? (r.lineage_why || ONE_LINEAGE) : null,
-    reviewLabel: r.review_state === 'one-lineage' ? `${ONE_LINEAGE}: ${r.status_by || 'one admin'} and ${r.confirmed_by || 'a second admin'} signed it, but ${String(r.lineage_why || '').replace(`${ONE_LINEAGE}: `, '') || 'they are one administrator lineage'}. It stays in the open count until someone independent of that lineage (a Google-verified signer) confirms` : r.review_state === 'pending' ? (r.status === 'fixed' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} says it is fixed; it stays in the open count until a rescan that covers ${r.file} no longer finds it, or a different named admin confirms` : `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different named admin confirms`) : r.review_state === 'rescan-verified' ? `a rescan that covered ${r.file} no longer finds it` : r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '',
+    reviewLabel: r.review_state === 'one-lineage' ? `${ONE_LINEAGE}: ${r.status_by || 'one admin'} and ${r.confirmed_by || 'a second admin'} signed it, but ${String(r.lineage_why || '').replace(`${ONE_LINEAGE}: `, '') || 'they are one administrator lineage'}. It stays in the open count until someone independent of that lineage (a Google-verified signer) confirms` : r.review_state === 'pending' ? (r.status === 'fixed' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} says it is fixed; it stays in the open count until a rescan that covers ${r.file} no longer finds it, or a different named admin confirms` : `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different named admin confirms`) : r.review_state === 'rescan-verified' ? `a rescan that covered ${r.file} no longer finds it` : ci && !ci.applies ? `${baseLabel ? `${baseLabel}; ` : ''}${ci.why}` : baseLabel,
+    ciApplies: ci ? ci.applies : null, ciNote: ci && !ci.applies ? ci.why : null,
     counted: !!r.present && (r.status === 'open' || r.review_state === 'pending' || r.review_state === 'one-lineage'),
     gonePending: r.present === 2,
     goneLabel: r.present === 2 ? 'not present in the last scan only because a sanitizer now ranks the line likely safe: it stays counted until two different named admins close it' : '',
   };
 }
 const jsonOf = (t) => { if (!t) return null; try { return JSON.parse(t); } catch { return null; } };
-const googleText = (g) => (g && g.sub ? JSON.stringify({ sub: String(g.sub).slice(0, 255), email: g.email ? String(g.email).slice(0, 200) : null, name: g.name ? String(g.name).slice(0, 80) : null }) : null);
+const googleText = (g) => (g && g.sub ? JSON.stringify({ sub: String(g.sub).slice(0, 255), email: g.email ? String(g.email).slice(0, 200) : null, name: g.name ? String(g.name).slice(0, 80) : null,
+  ...(g.person ? { person: String(g.person).slice(0, 80) } : {}), ...(g.carrier ? { carrier: { by: g.carrier.by == null ? null : String(g.carrier.by).slice(0, 120), chain: (Array.isArray(g.carrier.chain) ? g.carrier.chain : []).slice(0, 16).map(x => String(x).slice(0, 120)), introducer: g.carrier.introducer == null ? null : String(g.carrier.introducer).slice(0, 120) } } : {}) }) : null);
+/**
+ * Round 29 (ruling 1): make a Google sign-off's identity whole before it counts. The person comes from the owner's
+ * GOOGLE_OIDC_SIGNERS binding (never from the caller), the carrier from the token that relayed the request, and the
+ * introducer from the admin the nonce was issued to. Refused (409) when no account is bound on this install, when this
+ * one is not, or when its person carried it in or is in the carrier's lineage.
+ */
+function googleIdentity(google, { carrier = null, introducer = null } = {}) {
+  if (!googleOidcConfig().signers.size) throw err(NO_SIGNERS_WHY, 409);
+  const person = googlePersonOf(google.sub);
+  const g = { sub: String(google.sub), email: google.email ?? null, name: google.name ?? null, person, carrier: { by: carrier?.by ?? null, chain: Array.isArray(carrier?.chain) ? carrier.chain : [], introducer: introducer ?? null } };
+  if (!person) throw err(`Google sign-off refused: the Google account ${g.email || g.sub} is not bound to a named person on this install (the owner binds accounts in GOOGLE_OIDC_SIGNERS="<sub>=<Name>")`, 409);
+  const why = googleSignOffConflict({ google: g });
+  if (why) throw err(`Google sign-off refused: ${why}`, 409);
+  return g;
+}
 const event = (fp, from, to, note, by, via, at) => db.prepare('INSERT INTO scan_finding_events (fingerprint, from_status, to_status, note, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?)')
   .run(fp, from, to, note == null ? null : String(note).slice(0, MAX_NOTE), String(by).slice(0, 120), via == null ? null : String(via).slice(0, 60), at);
 
@@ -352,7 +402,7 @@ export function getScanFinding(fp) {
  * review". The same status from a DIFFERENT admin confirms it; the same admin again is refused. The shared local
  * identity (local-operator) is one person, so it cannot confirm its own request. Every step is an event.
  */
-export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now(), mintChain = [], google = null, googleNonce = null } = {}) {
+export function setFindingStatus(fp, { status, note = null } = {}, { by, via = null, at = now(), mintChain = [], google = null, googleNonce = null, carrier = null } = {}) {
   const s = String(status || '');
   if (!STATUS_IDS.includes(s)) throw err(`status must be one of ${STATUS_IDS.join(', ')}`);
   if (note != null && String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
@@ -370,7 +420,8 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
   const needsSecond = (BURY.has(s) || s === 'fixed') && serious;
   db.transaction(() => {
     // round 28 (ruling 1): a Google sign-off spends the nonce the panel was issued for exactly this sign-off
-    if (google) consumeSignoffNonce(googleNonce, statusBinding(fp, s), at);
+    // round 29 (ruling 1): and needs a bound person who is not its carrier nor in the carrier's lineage
+    if (google) google = googleIdentity(google, { carrier, introducer: consumeSignoffNonce(googleNonce, statusBinding(fp, s), at) });
     if (needsSecond && cur.status === s && (cur.review_state === 'pending' || cur.review_state === 'one-lineage')) {
       const label = FINDING_STATUSES.find(x => x.id === s).label;
       const sev = cur.original_severity || cur.severity;
@@ -378,6 +429,10 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
       const first = { by: cur.status_by, chain: chainOf(cur.status_minted), google: jsonOf(cur.status_google) };
       const second = cur.review_state === 'one-lineage' ? { by: cur.confirmed_by, chain: chainOf(cur.confirmed_minted), google: jsonOf(cur.confirmed_google) } : null;
       const me = { by: who, chain: mintChain, google };
+      // round 29 (ruling 1): a Google account bound to a person who signed already (or is in that signer's lineage), or
+      // a local signer who is the person bound to a Google account that signed already, is the same person
+      const gWhy = google ? googleSignOffConflict(me, [first, second].filter(Boolean)) : localAfterGoogleConflict(who, mintChain, [first, second].filter(Boolean));
+      if (gWhy) throw err(`a ${sev} finding needs a second, independent person to confirm "${label}": ${gWhy}`, 409);
       for (const other of [first, second].filter(Boolean)) {
         if (other.google?.sub && google?.sub && String(other.google.sub) === String(google.sub)) throw err(`a ${sev} finding needs a second, independent person to confirm "${label}": this Google account (${google.email || google.sub}) already signed it`, 409);
         if (canonicalPrincipal(who) === canonicalPrincipal(other.by)) throw err(`a ${sev} finding needs a second, different named admin to confirm "${label}"; ${who} signed it already`, 409);
@@ -417,13 +472,14 @@ export function issueSignoffNonce(binding, { by = null, at = now() } = {}) {
 }
 /** Spend a nonce for `binding`; 401 when it is unknown, spent, expired or was issued for another sign-off. */
 export function consumeSignoffNonce(nonce, binding, at = now()) {
-  const row = nonce ? db.prepare('SELECT binding, expires_at, used_at FROM scan_signoff_nonces WHERE nonce_hash = ?').get(sha256(nonce)) : null;
+  const row = nonce ? db.prepare('SELECT binding, by, expires_at, used_at FROM scan_signoff_nonces WHERE nonce_hash = ?').get(sha256(nonce)) : null;
   const bad = (why) => err(`Google sign-off refused: ${why}. Sign in with Google again from the panel.`, 401);
   if (!row) throw bad('the sign-in nonce is unknown');
   if (row.used_at) throw bad('the sign-in nonce was already used (a replayed sign-in)');
   if (row.expires_at < at) throw bad('the sign-in nonce has expired');
   if (row.binding !== String(binding)) throw bad('the sign-in nonce was issued for a different sign-off');
   db.prepare('UPDATE scan_signoff_nonces SET used_at = ? WHERE nonce_hash = ? AND used_at IS NULL').run(at, sha256(nonce));
+  return row.by ?? null;   // round 29: the admin the nonce was issued to (who introduced this Google sign-off)
 }
 
 export function findingsSummary({ root = null } = {}) {
@@ -542,7 +598,7 @@ function resetStaleApprovals(rootN, cov, scanId, at) {
  * refused (409), and a reason of at least 20 real characters is required (400). The declaration must be in the last
  * scan (404 otherwise). Round 26 (ruling 2): the approval is for the code the last scan saw (its `bind`).
  */
-export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at = now(), mintChain = [], google = null, googleNonce = null } = {}) {
+export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at = now(), mintChain = [], google = null, googleNonce = null, carrier = null } = {}) {
   const rp = reasonProblem(note);
   if (rp) throw err(`approving a public entry ${rp}`);
   if (String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
@@ -564,7 +620,13 @@ export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at
   }
   const who = String(by).normalize('NFKC').trim().slice(0, 120);
   db.transaction(() => {
-    if (google) consumeSignoffNonce(googleNonce, publicEntryBinding(root, decl.id), at);
+    // round 29 (ruling 1): a Google approval needs a bound person who is not its carrier, nor in the carrier's lineage,
+    // nor a person (or in the lineage of a person) who approved already; a local approver is not the person bound to a
+    // Google account that approved already
+    const others = priors.map(r => ({ by: r.by, chain: chainOf(r.minted_chain), google: jsonOf(r.google) }));
+    if (google) google = googleIdentity(google, { carrier, introducer: consumeSignoffNonce(googleNonce, publicEntryBinding(root, decl.id), at) });
+    const gWhy = google ? googleSignOffConflict({ by: who, google }, others) : localAfterGoogleConflict(who, mintChain, others);
+    if (gWhy) throw err(`${decl.method} ${decl.path} needs a second, independent person: ${gWhy}`, 409);
     db.prepare('INSERT INTO scan_public_entry_approvals (root, entry_id, by, by_canon, via, note, at, bind, minted_chain, google) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(normRoot(root), decl.id, who, canon, via == null ? null : String(via).slice(0, 60), String(note).trim(), at, decl.bind, chainText(mintChain), googleText(google));
   })();
   return publicEntriesOf(root).find(d => d.id === decl.id);
@@ -727,7 +789,7 @@ export function exportApprovals(root, { by = 'local-operator', at = now() } = {}
     const needsTwo = SERIOUS.has(r.severity) || SERIOUS.has(r.original_severity) || r.present === 2;
     if (needsTwo && r.review_state !== 'confirmed' && r.review_state !== 'one-lineage') continue;
     const key = findingKey({ ruleId: r.rule_id, file: r.file, snippet: r.snippet });
-    const google = [jsonOf(r.status_google), jsonOf(r.confirmed_google)].filter(g => g?.sub).map(g => ({ sub: g.sub, email: g.email ?? null }));
+    const google = [jsonOf(r.status_google), jsonOf(r.confirmed_google)].filter(g => g?.sub).map(g => ({ sub: g.sub, email: g.email ?? null, ...(g.person ? { person: g.person } : {}) }));
     const independent = needsTwo ? r.review_state === 'confirmed' : null;
     entries.push({ kind: r.status === 'accepted_risk' ? 'accepted-risk' : 'false-positive', ruleId: r.rule_id, file: r.file, line: r.line, key, codeHash: r.bind_hash || key, needsTwo, independent, ...(independent === false ? { lineage: r.lineage_why || ONE_LINEAGE } : {}), signers: [r.status_by, ...(r.confirmed_by ? [r.confirmed_by] : [])], ...(google.length ? { google } : {}) });
   }
@@ -737,5 +799,8 @@ export function exportApprovals(root, { by = 'local-operator', at = now() } = {}
   const body = { spec: APPROVALS_SPEC, root: normRoot(root), repo: cov?.repo ?? null, scanId: run.id, exportedBy: String(by).slice(0, 120), exportedAt: new Date(at).toISOString(), entries };
   const kp = signingKey();
   const signature = cryptoSign(null, Buffer.from(canonicalJson(body)), kp.privateKey).toString('hex');
+  // round 29 (ruling 3): decisions made after this are not in CI until the next export, and the dashboard says so
+  db.prepare('INSERT INTO scan_approval_exports (root, at, scan_id, by) VALUES (?, ?, ?, ?)').run(normRoot(root), at, run.id, String(by).slice(0, 120));
+  exportedAt.set(normRoot(root), Math.max(at, exportedAt.get(normRoot(root)) ?? 0));
   return { body, signature, publicKeyHex: kp.publicKeyHex, alg: 'Ed25519', verify: `node scripts/security-scan.mjs <folder> --approvals <this file> --approvals-key ${kp.publicKeyHex}` };
 }

@@ -20,6 +20,14 @@
 //  - An ungated route whose view (or a helper it calls) reads or changes a data store is a gap with a py/missing-auth
 //    finding (HIGH); one that touches no data and calls only code the scanner can read is public; anything else is
 //    unknown.
+//  - Round 29 (ruling 2), the JavaScript authz-unknown rule ported: a GATED route whose view loads, changes or deletes a
+//    record by an id from its path (FastAPI {id}, Flask <int:id>, Django <int:pk> / (?P<pk>...)) is authz-unknown (high),
+//    not gated, unless something ties the row to the caller: a data call or an if/assert in the view that names the
+//    caller (current_user, request.user, g.user, get_jwt_identity(), the FastAPI dependency's own parameter, a
+//    session[...] value), or a role gate (permission_required, staff_member_required, user_passes_test, a roles
+//    decorator, PermissionRequiredMixin / UserPassesTestMixin, DRF IsAdminUser) or a role check in the body. A Django
+//    detail / update / delete class view with a model or queryset and no get_queryset that names request.user is
+//    authz-unknown too.
 // Pure text analysis: no target code runs.
 import { createHash } from 'node:crypto';
 import { buildPyIndex, bodyGates, isKnownGate, AUTHISH, blockEnd } from './py-model.js';
@@ -34,6 +42,52 @@ const SAFE_CALLS = new Set(['jsonify', 'JSONResponse', 'HTMLResponse', 'PlainTex
 const SAFE_OBJ = /^(?:logging|logger|log|time|datetime|json|math|uuid|re|os\.path|platform|sys|request\.(?:args|form|json|headers|values|get_json)|jsonify)\b/;
 const IGNORE_DECOR = /^@(?:[\w.]+\.(?:route|get|post|put|patch|delete|head|options|api_route|websocket)\b|wraps\b|functools\.wraps\b|staticmethod\b|classmethod\b|property\b|[\w.]*csrf\.exempt\b|[\w.]*(?:cache|cached|limiter|limit|swag_from|doc|expose|cross_origin|require_http_methods|require_GET|require_POST|require_safe|csrf_exempt|never_cache|vary_on\w*|api_view)\b)/;
 const lineOf = (text, idx) => text.slice(0, idx).split('\n').length;
+
+// ── round 29 (ruling 2): authorization of a gated route that names a record by id ──────────────────────────────────
+/** The parameters of a route path: FastAPI {id} / {id:int}, Flask and Django <id> / <int:id>, Django regex (?P<id>...). */
+export function pathParams(path) {
+  const p = String(path || ''), out = new Set();
+  for (const m of p.matchAll(/\{\s*([A-Za-z_]\w*)\s*(?::[^}]*)?\}/g)) out.add(m[1]);
+  for (const m of p.matchAll(/<\s*(?:[A-Za-z_]\w*\s*:\s*)?([A-Za-z_]\w*)\s*>/g)) out.add(m[1]);
+  for (const m of p.matchAll(/\(\?P<([A-Za-z_]\w*)>/g)) out.add(m[1]);
+  return [...out];
+}
+const ROLE_GATE = /\b(?:permission_required|staff_member_required|user_passes_test|roles?_(?:required|accepted)|admin_required|superuser_required|requires?_roles?|has_role|PermissionRequiredMixin|UserPassesTestMixin|StaffuserRequiredMixin|SuperuserRequiredMixin|GroupRequiredMixin|IsAdminUser)\b/;
+const ROLE_CHECK = /^\s*(?:if|elif|assert)\b[^\n]*\b(?:is_staff|is_superuser|is_admin|has_perms?|has_role|roles?|groups)\b/m;
+const ID_DATA = /\.query\.(?:get|filter|filter_by|get_or_404)\b|\bget_(?:object|list)_or_404\s*\(/;
+const CALLER_FIXED = ['current_user', 'request\\.user', 'self\\.request\\.user', 'g\\.user', 'g\\.current_user', 'get_jwt_identity', 'get_current_user', 'request\\.auth', 'current_identity'];
+/** The view's statements, a call that spans lines joined into one. */
+function statements(body) {
+  const out = []; let cur = '', depth = 0;
+  for (const line of String(body || '').split('\n')) {
+    cur = cur ? `${cur} ${line.trim()}` : line;
+    for (const ch of line.replace(/(['"])(?:\\.|(?!\1).)*\1/g, '')) { if ('([{'.includes(ch)) depth++; else if (')]}'.includes(ch)) depth = Math.max(0, depth - 1); }
+    if (depth === 0) { out.push(cur); cur = ''; }
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+/**
+ * Does a gated view load or change a record by a path id with nothing that ties it to the caller? Returns
+ * { param, call } or null. `sig` is the view's signature (FastAPI dependency parameters name the caller), `gates` the
+ * decorator and class texts (a role gate means a role decides, as in JavaScript).
+ */
+export function idorOf({ body, sig = '', params = [], gates = [] }) {
+  if (!params.length || !body) return null;
+  if (gates.some(g => ROLE_GATE.test(String(g))) || ROLE_CHECK.test(body)) return null;
+  const deps = [...String(sig).matchAll(/([A-Za-z_]\w*)\s*(?::[^=,()]+)?=\s*(?:Depends|Security)\s*\(/g)].map(m => m[1]).filter(x => !params.includes(x));
+  const caller = new RegExp(`(?<![\\w.])(?:${[...CALLER_FIXED, ...deps].join('|')})\\b|(?<![\\w.])session\\s*\\[|(?<![\\w.])session\\.get\\s*\\(\\s*['"]`);
+  const st = statements(body);
+  const isData = (x) => DATA.test(x) || ID_DATA.test(x);
+  if (st.some(x => caller.test(x) && (isData(x) || /^\s*(?:if|elif|assert|where|filter)\b/.test(x.trim()) || /\b(?:owner|tenant|clinic|user|patient)(?:_id)?\s*=/.test(x)))) return null;
+  for (const x of st) {
+    if (!isData(x)) continue;
+    const param = params.find(pm => new RegExp(`(?<![\\w.'"])${pm}(?![\\w'"])`).test(x));
+    if (param) return { param, call: (x.trim().match(/[\w.]*\b(?:execute|filter_by|filter|get_or_404|get_object_or_404|get|delete|update|find_one|query|raw)\s*\(/) || [x.trim().slice(0, 40)])[0].replace(/\s*\($/, '(...)') };
+  }
+  return null;
+}
+const authzWhy = (az, gateWhy) => `it loads or changes a record by an id from its path (${az.param} in ${az.call}) and the lookup is not scoped to the caller: no where-term ties the row to the caller's id or tenant (current_user, request.user or the dependency's user), and no ownership or role check refuses first, so whether one signed-in caller can reach another's records cannot be told (it is behind a gate: ${String(gateWhy).slice(0, 120)})`;
 const bindOf = (...parts) => createHash('sha256').update(['chandra-py-route-bind/1', ...parts].join('\u0000')).digest('hex').slice(0, 24);
 /** The body of the `def` at line index i (its indented lines): { name, sig, body, end } or null. */
 function defAt(lines, i) {
@@ -125,6 +179,12 @@ export function pythonRoutes(rel, text, { authEntries = null, authUnmodelled = n
     }
     return { data: false, unknown };
   }
+  // round 29 (ruling 2): a gated route is authz-unknown when it names a record by a path id and nothing ties it to the caller
+  const gatedOrAuthz = (e, where, gateWhy, def, gates = []) => {
+    const az = def ? idorOf({ body: def.body, sig: def.sig, params: pathParams(e.path), gates }) : null;
+    if (az) return push({ ...e, state: 'authz-unknown', why: `${where}: ${authzWhy(az, gateWhy)}` });
+    push({ ...e, state: 'gated', why: `${where}: ${gateWhy}` });
+  };
   const ungated = (line, method, path, where, def, bind, span, fakeWhy) => {
     if (!def) return push({ line, method, path, state: 'unmodelled', why: `${where}: its view function could not be found in this file, so access control was not assessed`, bind, span });
     const tch = touches(def.body);
@@ -172,14 +232,14 @@ export function pythonRoutes(rel, text, { authEntries = null, authUnmodelled = n
       for (const c of cands) {
         const j = judgeCallable(rel, c.nm);
         if (!j) continue;
-        if (j.gate === true) { clearLines.add(line); return push({ line, method, path, state: 'gated', why: `${where}: ${c.kind} ${j.why}`, bind, span }); }
+        if (j.gate === true) { clearLines.add(line); return gatedOrAuthz({ line, method, path, bind, span }, where, `${c.kind} ${j.why}`, def, decorators); }
         if (j.gate === 'unresolved') unresolved = unresolved || j.why; else reasons.push(j.why);
       }
       const name = def?.name;
       for (const h of hookJudged) {
         if (!(h.app || h.obj === obj)) continue;
         if (h.exempt.has(path) || (name && (h.exempt.has(name) || [...h.exempt].some(x => x.endsWith(`.${name}`))))) { reasons.push(`the before_request hook ${h.def.name}() exempts it`); continue; }
-        if (h.gate) { clearLines.add(line); return push({ line, method, path, state: 'gated', why: `${where}: the before_request hook ${h.def.name}()${h.file ? ` (${h.file})` : ''} ${h.why}`, bind, span }); }
+        if (h.gate) { clearLines.add(line); return gatedOrAuthz({ line, method, path, bind, span }, where, `the before_request hook ${h.def.name}()${h.file ? ` (${h.file})` : ''} ${h.why}`, def, decorators); }
         reasons.push(`the before_request hook ${h.def.name}() is no gate: ${h.why}`);
       }
       if (unresolved) return push({ line, method, path, state: 'unresolved-gate', why: `${where}: ${unresolved}`, bind, span });
@@ -246,6 +306,22 @@ export function pythonRoutes(rel, text, { authEntries = null, authUnmodelled = n
       }
       return null;
     };
+    // round 29 (ruling 2): a gated Django view that names a record by a path id with nothing tying it to the caller
+    const djGated = (e, where, gateWhy, vr) => {
+      const params = pathParams(e.path);
+      let az = null;
+      if (vr.kind === 'def') az = idorOf({ body: vr.item.body, sig: vr.item.sig, params, gates: [...vr.item.decorators, gateWhy] });
+      else if (vr.kind === 'class' && params.length) {
+        const c = vr.item;
+        const detail = c.bases.some(b => /(?:Detail|Update|Delete|Edit)View\b|Retrieve\w*APIView|Destroy\w*APIView|Update\w*APIView|ModelViewSet\b|GenericViewSet\b/.test(b));
+        const model = (c.body.match(/^\s*(model|queryset)\s*=\s*([^\n]+)/m) || []);
+        const scoped = /def\s+get_(?:queryset|object)\s*\([\s\S]*?(?:request\.user|self\.request\.user|current_user)/.test(c.body) || /request\.user/.test(model[2] || '');
+        const role = [...c.bases, ...c.decorators, c.body.match(/^\s*permission_classes\s*=\s*([^\n]+)/m)?.[1] || '', gateWhy].some(x => ROLE_GATE.test(String(x)));
+        if (detail && model[1] && !scoped && !role) az = { param: params[0], call: `${c.name} (${model[1]} = ${model[2].trim().slice(0, 40)})` };
+      }
+      if (az) return push({ ...e, state: 'authz-unknown', why: `${where}: ${authzWhy(az, gateWhy)}` });
+      push({ ...e, state: 'gated', why: `${where}: ${gateWhy}` });
+    };
     for (const m of t.matchAll(/(?<![\w.])(path|re_path|url)\s*\(\s*[rbu]*(['"])(.*?)\2\s*,\s*([^\n]+)/g)) {
       const line = lineOf(t, m.index);
       let view = m[4].trim().replace(/,\s*name\s*=.*$/, '').replace(/,\s*(?:kwargs\s*=)?\{.*$/, '').replace(/\),?\s*$/, ')').replace(/,\s*$/, '');
@@ -269,9 +345,9 @@ export function pythonRoutes(rel, text, { authEntries = null, authUnmodelled = n
       }
       const vbind = bindOf('ALL', m[3], view, vr.item.text || vr.item.body || '');
       const g = viewGate(vr);
-      if (g?.gate === true) { push({ line, method: 'ALL', path: m[3], state: 'gated', why: `${where}: ${g.why}`, bind: vbind, span }); continue; }
+      if (g?.gate === true) { djGated({ line, method: 'ALL', path: m[3], bind: vbind, span }, where, g.why, vr); continue; }
       if (g?.gate === 'unresolved') { push({ line, method: 'ALL', path: m[3], state: 'unresolved-gate', why: `${where}: ${g.why}`, bind: vbind, span }); continue; }
-      if (facts.loginMiddleware && !(g && g.gate === false)) { push({ line, method: 'ALL', path: m[3], state: 'gated', why: `${where}: MIDDLEWARE has django.contrib.auth.middleware.LoginRequiredMiddleware`, bind: vbind, span }); continue; }
+      if (facts.loginMiddleware && !(g && g.gate === false)) { djGated({ line, method: 'ALL', path: m[3], bind: vbind, span }, where, 'MIDDLEWARE has django.contrib.auth.middleware.LoginRequiredMiddleware', vr); continue; }
       const body = vr.kind === 'def' ? vr.item.body : vr.item.body;
       const data = DATA.test(body) || (vr.kind === 'class' && /^\s*(?:model|queryset)\s*=/m.test(body));
       if (data) {
