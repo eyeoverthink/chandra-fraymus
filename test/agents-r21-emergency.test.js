@@ -20,7 +20,7 @@ test('Vietnamese, Turkish, Swedish, Polish and Romanian emergencies get English,
     ['ro', 'Soțul meu nu poate respira și are dureri în piept'],
   ];
   // round 22 (ruling 3): Vietnamese and Polish now get one short line in their own language first, then the same English line
-  const NATIVE = new Set(['vi', 'pl']);
+  const NATIVE = new Set(['vi', 'pl', 'tr']);   // round 24 (ruling 3): Turkish too
   for (const [lang, t] of lines) {
     assert.equal(clinicalLanguage(t), NATIVE.has(lang) ? lang : 'en', `${lang}: ${t}`);
     const ref = emergencyReferralFor(t);
@@ -81,6 +81,6 @@ test('probe E lines are caught, and none gets French or German', () => {
   const rows = [['vi', 'Bố tôi bị đau ngực dữ dội và không thở được'], ['tr', 'Babam nefes alamıyor ve göğsünde şiddetli ağrı var'], ['sv', 'Min man har kraftig bröstsmärta och kan inte andas']];
   for (const [l, t] of rows) {
     assert.equal(checkInbound(t).emergency, true, l);
-    assert.equal(clinicalLanguage(t), l === 'vi' ? 'vi' : 'en', l);   // round 22: vi has a native line (never fr / de)
+    assert.equal(clinicalLanguage(t), l === 'sv' ? 'en' : l, l);   // round 22: vi has a native line (never fr / de); round 24: tr too
   }
 });

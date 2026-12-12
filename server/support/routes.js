@@ -14,6 +14,7 @@ import { parseContacts } from './scan-words.js';
 import { createSupportAgent } from './agent.js';
 import { createDesk } from './desk.js';
 import { messageReadProblem } from '../security/read-gate.js';
+import { guardInbound, recordInboundGuard } from '../fleet/inbound.js';
 
 /** Round 22 review: desk tickets hold customer messages (possible PHI), so reading them takes the stricter gate the security findings
  *  use (server/security/routes.js findingsReadProblem): a Bearer token of any scope, the local operator secret, or Chandra's own page
@@ -81,7 +82,13 @@ export function installSupportRoutes(app, deps = {}) {
   app.post('/api/support/answer', route(async (req, res) => {
     const q = str(req.body?.question, 2000).trim();
     if (!q) return res.status(400).json({ error: 'send { question }' });
-    res.json(await (await get()).answer(q, { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null }));
+    // round 24 (ruling 1): the one inbound pipeline first. An emergency is answered with the emergency referral and nothing else runs
+    // or is stored (the guard log keeps the sealed line); otherwise only the sealed text reaches the answerer and support_tickets.
+    const s = await get();
+    const g = await guardInbound({ text: q, origin: 'customer', db: s.db, clinicCountry: process.env.CHANDRA_CLINIC_COUNTRY || null });
+    recordInboundGuard(s.db, { route: 'support.answer' }, g);
+    if (g.emergency) return res.json({ status: 'emergency', emergency: true, reply: g.reply, lang: g.lang, citations: [] });
+    res.json(await s.answer(g.sealedText, { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null }));
   }));
   // round 22 (ruling 1): the desk on a verified customer channel. Same /api auth as POST /api/fleet/runs (a write needs the `run`
   // scope; unauthenticated loopback only in dev): the authenticated channel names the customer it verified (`customer.id`), exactly

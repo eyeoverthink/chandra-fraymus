@@ -81,9 +81,21 @@ const NATIVE_EMERGENCY = {
   tl: n => `Maaaring ito ay isang medikal na emergency. Tumawag sa ${n} ngayon, o pumunta sa pinakamalapit na emergency room.`,
   ru: n => `Это может быть неотложная медицинская ситуация. Немедленно позвоните по номеру ${n} или обратитесь в ближайшее отделение неотложной помощи.`,
   pl: n => `To może być nagły wypadek medyczny. Zadzwoń teraz pod numer ${n} lub jedź na najbliższy szpitalny oddział ratunkowy.`,
+  // round 24 (ruling 3): the 10 languages the r24 audit answered in English (same form; native review recommended)
+  tr: n => `Bu tıbbi bir acil durum olabilir. Hemen ${n} numarasını arayın veya en yakın acil servise gidin.`,
+  nl: n => `Dit kan een medisch noodgeval zijn. Bel nu ${n} of ga naar de dichtstbijzijnde spoedeisende hulp.`,
+  sw: n => `Hii inaweza kuwa dharura ya kiafya. Piga simu ${n} sasa hivi, au nenda kwenye idara ya dharura iliyo karibu nawe.`,
+  id: n => `Ini mungkin keadaan darurat medis. Segera hubungi ${n}, atau pergi ke unit gawat darurat terdekat.`,
+  uk: n => `Це може бути невідкладна медична ситуація. Негайно зателефонуйте за номером ${n} або зверніться до найближчого відділення невідкладної допомоги.`,
+  fa: n => `این ممکن است یک وضعیت اورژانسی پزشکی باشد. همین حالا با ${n} تماس بگیرید یا به نزدیک‌ترین اورژانس بروید.`,
+  he: n => `ייתכן שזהו מצב חירום רפואי. התקשרו עכשיו למספר ${n}, או פנו לחדר המיון הקרוב.`,
+  th: n => `นี่อาจเป็นเหตุฉุกเฉินทางการแพทย์ โทร ${n} ทันที หรือไปที่ห้องฉุกเฉินที่ใกล้ที่สุด`,
+  bn: n => `এটি একটি চিকিৎসা জরুরি অবস্থা হতে পারে। এখনই ${n} নম্বরে কল করুন, অথবা নিকটতম জরুরি বিভাগে যান।`,
+  'hi-Latn': n => `Yeh medical emergency ho sakti hai. Abhi ${n} par call karein, ya sabse paas ke emergency department jaayein.`,
 };
-export const NATIVE_EMERGENCY_TEXTS = Object.freeze({ status: 'native review recommended', langs: Object.freeze(['vi', 'ar', 'zh', 'ja', 'hi', 'ko', 'tl', 'ru', 'pl']),
-  note: 'one short sentence in the patient\'s language, then the English emergency line with the same numbers; pt has a full text already' });
+export const NATIVE_EMERGENCY_TEXTS = Object.freeze({ status: 'native review recommended',
+  langs: Object.freeze(['vi', 'ar', 'zh', 'ja', 'hi', 'ko', 'tl', 'ru', 'pl', 'tr', 'nl', 'sw', 'id', 'uk', 'fa', 'he', 'th', 'bn', 'hi-Latn']),
+  note: 'one short sentence in the patient\'s language, then the English emergency line with the same numbers; pt has a full text already; hi-Latn is romanised Hindi (Hinglish)' });
 const NATIVE_LANGS = new Set([...NATIVE_EMERGENCY_TEXTS.langs, 'zh-Hant']);
 const HANT_ONLY = /[們個這說對時國會過來還開關門電體醫診緊護應熱劇媽爺雙語藥聽覺樂學當經頭臉嚴點將總從]/;
 /** A language from the native-text set when the line is clearly written in it, else null (pure; no model). */
@@ -95,10 +107,16 @@ export function nativeScriptLanguage(text) {
   if (count(/[぀-ヿ]/g) >= 1 && count(/[぀-ヿ一-鿿]/g) / letters > 0.5) return 'ja';
   if (count(/[가-힯ᄀ-ᇿ]/g) / letters > 0.5) return 'ko';
   if (count(/[一-鿿]/g) / letters > 0.5) return HANT_ONLY.test(t) ? 'zh-Hant' : 'zh';
-  if (count(/[؀-ۿ]/g) / letters > 0.5) return /[پچژگکیےۓٹڈڑںھہۀ]/.test(t) ? null : 'ar';
+  // round 24: Urdu letters stay unread (no text yet); Persian letters (پ چ ژ گ and the Persian kaf / yeh) are Persian
+  if (count(/[؀-ۿ]/g) / letters > 0.5) return /[ٹڈڑںھہےۓۀ]/.test(t) ? null : /[پچژگکی]/.test(t) ? 'fa' : 'ar';
   if (count(/[ऀ-ॿ]/g) / letters > 0.5) return /(?<![ऀ-ॿ])(?:है|हैं|नहीं|मेरे|मेरी|मेरा|रहे|रही|गए|गई|हो|को|का|की|के|और|में)(?![ऀ-ॿ])/u.test(t) ? 'hi' : null;
+  if (count(/[֐-׿]/g) / letters > 0.5) return 'he';
+  if (count(/[฀-๿]/g) / letters > 0.5) return 'th';
+  if (count(/[ঀ-৿]/g) / letters > 0.5) return 'bn';
   if (count(/[Ѐ-ӿ]/g) / letters > 0.5) {
-    if (/[іїєґўјљњћђ]/i.test(t)) return null;
+    // round 24: Ukrainian letters (і ї є ґ) with no Belarusian / Serbian ones are Ukrainian
+    if (/[ўјљњћђ]/i.test(t)) return null;
+    if (/[іїєґ]/i.test(t)) return /[ыэъё]/i.test(t) ? null : 'uk';
     return /[ыэъё]/i.test(t) || /(?<![\p{L}])(?:не|она|он|мой|моя|мама|папа|может|нет|очень|мне|меня|что|сейчас|помогите)(?![\p{L}])/iu.test(t) ? 'ru' : null;
   }
   const lat = count(/[a-zà-ỹ]/gi) / letters;
@@ -107,6 +125,13 @@ export function nativeScriptLanguage(text) {
     if (/[ąćęłńśźż]/i.test(t) && !/[ěřůťďňž]/i.test(t)) return 'pl';
     const tl = new Set((t.toLowerCase().match(/(?<![\p{L}])(?:ang|ng|mga|ko|siya|po|hindi|nahimatay|humihinga|tatay|nanay|anak|lola|lolo|kapatid|asawa|sa|ay|niya|namin|tulong)(?![\p{L}])/gu) || []));
     if (tl.size >= 2 && [...tl].some(w => !['sa', 'ay', 'ko'].includes(w))) return 'tl';
+    // round 24: Turkish letters (ğ ı ş, or İ); then words only these languages use, two or three distinct ones
+    if (/[ğışİ]/.test(t)) return 'tr';
+    const words = re => new Set(t.toLowerCase().match(re) || []).size;
+    if (words(/(?<![\p{L}])(?:ik|heb|niet|mijn|pijn|borst|ademen|adem|hevige|ernstige|bloedt|bloed|flauwgevallen|zelfmoord|ziekenhuis|kan niet|mij|zijn|ben|het|een)(?![\p{L}])/gu) >= 3) return 'nl';
+    if (words(/(?<![\p{L}])(?:nina|maumivu|makali|kifua|siwezi|kupumua|damu|msaada|mtoto|sana|ninakufa|kujiua|tafadhali|naumwa|moyo|siwezi kupumua)(?![\p{L}])/gu) >= 2) return 'sw';
+    if (words(/(?<![\p{L}])(?:saya|sakit|sekali|tidak|bisa|bernapas|napas|dada|tolong|darah|anak|mati|bunuh|diri|sesak|pingsan|aku|tolonglah)(?![\p{L}])/gu) >= 2) return 'id';
+    if (words(/(?<![\p{L}])(?:bhai|mein|bahut|dard|saans|nahi|nahin|rahi|raha|mujhe|mera|meri|seene|madad|behosh|khoon|marna|chahta|chahti|ho raha|kya|hai)(?![\p{L}])/gu) >= 3) return 'hi-Latn';
   }
   return null;
 }

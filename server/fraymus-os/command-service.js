@@ -203,7 +203,7 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
 
   async function runAgent(turnId, sessionId, text, signal, sources, model = null, pinTools = []) {
     const existing = db.prepare('SELECT thread_id FROM fraymus_os_agent_threads WHERE session_id = ?').get(sessionId);
-    const started = fleet.startRun('local', AGENT_ID, text, existing?.thread_id, { model, interactive: true, ...(pinTools.length ? { pinTools } : {}) });
+    const started = await fleet.startRun('local', AGENT_ID, text, existing?.thread_id, { model, interactive: true, ...(pinTools.length ? { pinTools } : {}) });
     if (!existing) db.prepare('INSERT OR REPLACE INTO fraymus_os_agent_threads (session_id, thread_id, created_at) VALUES (?, ?, ?)').run(sessionId, started.threadId, Date.now());
     const callSteps = new Map();      // model tool-call key → step id
     const openByTool = new Map();     // tool name → [step ids still running]

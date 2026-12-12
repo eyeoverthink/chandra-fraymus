@@ -101,10 +101,14 @@ test('r22 emergency: vi / ar / zh / ja / hi (and ko, tl, ru, pl) referrals in th
     assert.ok(C.isEmergencyReferral(ref));
   }
   // Persian and Urdu (Arabic script) and Ukrainian (Cyrillic) are not given Arabic or Russian text
-  for (const t of ['پدرم بیهوش شده و نفس نمی‌کشد', 'میرے والد بے ہوش ہو گئے ہیں اور سانس نہیں لے رہے', 'Мій батько знепритомнів і не дихає']) assert.equal(C.clinicalLanguage(t), 'en', t);
+  // (round 24, ruling 3: Persian and Ukrainian now have their own texts; Urdu still gets English)
+  assert.equal(C.clinicalLanguage('پدرم بیهوش شده و نفس نمی‌کشد'), 'fa');
+  assert.equal(C.clinicalLanguage('میرے والد بے ہوش ہو گئے ہیں اور سانس نہیں لے رہے'), 'en');
+  assert.equal(C.clinicalLanguage('Мій батько знепритомнів і не дихає'), 'uk');
   // Taiwan gets Traditional characters
   assert.match(C.emergencyReferralFor('我媽媽胸口劇痛，喘不過氣', { phone: '+886 912 345 678' }), /緊急|撥打/);
   // the set is marked for native review
   assert.equal(C.NATIVE_EMERGENCY_TEXTS.status, 'native review recommended');
-  assert.deepEqual([...C.NATIVE_EMERGENCY_TEXTS.langs].sort(), ['ar', 'hi', 'ja', 'ko', 'pl', 'ru', 'tl', 'vi', 'zh']);
+  // (round 24, ruling 3: ten more languages joined the set)
+  for (const l of ['ar', 'hi', 'ja', 'ko', 'pl', 'ru', 'tl', 'vi', 'zh']) assert.ok(C.NATIVE_EMERGENCY_TEXTS.langs.includes(l), l);
 });

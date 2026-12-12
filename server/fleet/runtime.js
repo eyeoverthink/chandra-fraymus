@@ -14,7 +14,7 @@ import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
 import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
 import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder, contentText, isEmergencyReferral, isClinicalReferral } from './policy/clinical.js';
-import { guardInbound, recordInboundGuard, createInboundSeal, GUARDED_ORIGINS } from './inbound.js';
+import { guardInbound, recordInboundGuard, createInboundSeal, GUARDED_ORIGINS, isGuardResult, storedText } from './inbound.js';
 /** The clinic's country (ISO alpha-2) for a clinical agent's referrals: its manifest `country:`, else CHANDRA_CLINIC_COUNTRY, else null. */
 export function clinicCountry(agent, env = process.env) {
   const c = String(agent?.country || agent?.clinic_country || env.CHANDRA_CLINIC_COUNTRY || '').trim().toUpperCase();
@@ -923,7 +923,17 @@ export function unsealRunText(runId, text) {
   const s = runId ? (runSeals.get(runId) || readSeals.get(runId)) : null;
   return s && typeof text === 'string' && text.includes('⟦') ? s.unsealText(text) : text;
 }
-function addMsg(threadId, runId, msg0) {
+/**
+ * THE writer of messages rows. Round 24 (ruling 1): a user-role row (a customer's, a patient's, an operator's or a delegating agent's
+ * words) is written only from a guardInbound result (msg.guard): its sealed text, with the guard's origin. Anything else asking to
+ * store a user line is refused, so no caller can put a person's words in the store without the pipeline.
+ */
+function addMsg(threadId, runId, msg1) {
+  let msg0 = msg1;
+  if (msg1.role === 'user') {
+    if (!isGuardResult(msg1.guard)) throw new Error('a user message is stored only through the inbound guard (guardInbound)');
+    msg0 = { role: 'user', content: storedText(msg1.guard, contentText), origin: msg1.guard.origin };
+  }
   const msg = sealForStore(runId, msg0);
   if (msg.origin && ensureMessageOriginColumn()) {
     db.prepare(`INSERT INTO messages (thread_id, run_id, role, content, tool_calls, tool_call_id, name, created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
@@ -968,12 +978,17 @@ function setRun(runId, updates0) {
 }
 
 function getHistory(threadId, limit = MAX_HISTORY) {
-  const raw = db.prepare('SELECT role, content, tool_calls, tool_call_id, name FROM messages WHERE thread_id = ? ORDER BY id DESC LIMIT ?')
+  // round 24: an operator's or a delegating agent's line on a non-private agent is stored sealed but read restored for its model
+  // (memory only); a customer's or a relayed line never is
+  const clear = modelClearSeals.get(threadId) || null;
+  const withOrigin = clear && ensureMessageOriginColumn();
+  const restore = m => (clear && m.role === 'user' && withOrigin && !GUARDED_ORIGINS.has(m.origin) && typeof m.content === 'string' && m.content.includes('⟦') ? clear.unsealText(m.content) : m.content);
+  const raw = db.prepare(`SELECT role, content, tool_calls, tool_call_id, name${withOrigin ? ', origin' : ''} FROM messages WHERE thread_id = ? ORDER BY id DESC LIMIT ?`)
     .all(threadId, limit)
     .reverse()
     .map(m => ({
       role: m.role,
-      content: m.content || '',
+      content: restore(m) || '',
       ...(m.tool_calls ? { tool_calls: JSON.parse(m.tool_calls) } : {}),
       ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
       ...(m.name ? { name: m.name } : {}),
@@ -1632,42 +1647,66 @@ let queueProcessing = false;
  * are not customer words (an operator's, on a non-clinical agent) go straight to startRun. POST /api/fleet/runs and the phone use it.
  * opts as startRun, plus attachments / images. → startRun's result plus `guard` (no text).
  */
-export async function startGuardedRun(userId, agentId, message, threadId, opts = {}) {
-  const agent = getManifest(agentId);
-  if (!agent) throw new Error(`Unknown agent: ${agentId}`);
-  const subj = opts.subject != null && typeof opts.subject === 'object' ? opts.subject : null;
-  const origin = opts.untrustedInput ? 'relayed' : (subj && subj.id != null ? 'customer' : 'operator');
-  if (!GUARDED_ORIGINS.has(origin) && !isClinical(agent)) return startRun(userId, agentId, message, threadId, opts);
-  const seal = createInboundSeal({ subject: isPrivate(agent) ? (opts.subject ?? null) : null, clinical: agent.phiTerms || [] });
-  const g = await guardInbound({ text: typeof message === 'string' ? message : contentText(message), attachments: opts.attachments || [], images: opts.images || [], origin, db,
-    threadId: threadId || null, seal, contact: { customerCountry: subj?.country ?? null, phone: subj?.phone ?? null, address: subj?.address ?? null },
-    clinicCountry: clinicCountry(agent), clinical: isClinical(agent) });
-  const { attachments: _a, images: _i, ...rest } = opts;
-  const r = startRun(userId, agentId, message, threadId, { ...rest, guard: g });
-  recordInboundGuard(db, { route: opts.route || 'fleet', threadId: r.threadId, runId: r.runId }, g);
-  return { ...r, guard: { origin: g.origin, emergency: g.emergency, lang: g.lang, moneyAllowed: g.moneyAllowed, attachments: g.attachmentCount, attachmentsFailed: g.attachmentsFailed } };
-}
+/** Round 24: the name startGuardedRun is kept for its callers; every run start is guarded now (startRun). */
+export const startGuardedRun = (...a) => startRun(...a);
 
-export function startRun(userId, agentId, message, threadId, opts = {}) {
+// One seal per thread (memory only), so a value keeps one placeholder across the runs of a conversation.
+const threadSeals = new Map();
+function threadSealFor(threadId, agent, subject) {
+  let s = threadId ? threadSeals.get(threadId) : null;
+  if (!s) s = createInboundSeal({ subject: subject ?? null, clinical: agent.phiTerms || [] });
+  return s;
+}
+// Round 24: the threads whose operator / agent lines the model may read restored (a non-private agent's own operator asked it, so
+// its model sees the words as written; at rest they stay sealed). A customer's or a relayed line is never restored for the model.
+const modelClearSeals = new Map();   // threadId -> seal
+
+/**
+ * Round 24 (ruling 1): THE run start. Every run, on every agent (clinical or not) and every subject shape (an object, plain text or
+ * none), goes through the one inbound pipeline here (./inbound.js guardInbound: origin, emergency triage on the raw words, PHI sealing
+ * of the text and attachments, language) before anything is stored or any model is asked. POST /api/fleet/runs, MCP run_agent
+ * (runAgentAndWait), the phone relay, the scheduler, the home screen and every fan-out all reach the runtime through here; beginRun
+ * (the half that writes) is private and takes only a guard result. Origins: 'relayed' (outside text: never authorises money),
+ * 'customer' (a run about a subject: an object or a plain-text name), 'agent' (opts.origin, a model-written task), else 'operator'.
+ * opts as before, plus attachments / images / route / origin. → { runId, threadId, guard } (the guard carries no text).
+ */
+export async function startRun(userId, agentId, message, threadId, opts = {}) {
   const agent = getManifest(agentId);
   if (!agent) throw new Error(`Unknown agent: ${agentId}`);
   const model = opts.model == null || opts.model === '' ? null : String(opts.model).trim();
   if (model && !/^[\w.\-/]+(:[\w.\-]+)?$/.test(model)) throw new Error(`Not a model name: ${model.slice(0, 80)}`);
+  // a later run on a thread keeps the thread's subject (its contact details choose the emergency numbers)
+  const subject = opts.subject ?? (threadId && threadSubjectName.has(threadId) ? threadSubjectName.get(threadId) : null);
+  const subj = subject != null && typeof subject === 'object' ? subject : null;
+  const hasSubject = (subj && (subj.id != null || subj.name != null)) || (typeof subject === 'string' && subject.trim() !== '');
+  const origin = opts.untrustedInput ? 'relayed' : hasSubject ? 'customer' : opts.origin === 'agent' ? 'agent' : 'operator';
+  const seal = threadSealFor(threadId, agent, subject);
+  const g = await guardInbound({ text: typeof message === 'string' ? message : contentText(message), attachments: opts.attachments || [], images: opts.images || [], origin, db,
+    threadId: threadId || null, seal, contact: { customerCountry: subj?.country ?? null, phone: subj?.phone ?? null, address: subj?.address ?? null },
+    clinicCountry: clinicCountry(agent), clinical: isClinical(agent) });
+  const { attachments: _a, images: _i, ...rest } = opts;
+  const r = beginRun(userId, agentId, message, threadId, { ...rest, model }, g);
+  recordInboundGuard(db, { route: opts.route || 'fleet', threadId: r.threadId, runId: r.runId }, g);
+  return { ...r, guard: { origin: g.origin, emergency: g.emergency, lang: g.lang, moneyAllowed: g.moneyAllowed, attachments: g.attachmentCount, attachmentsFailed: g.attachmentsFailed } };
+}
 
+/** The writing half of a run start: called only by startRun, with its guard result (never exported). */
+function beginRun(userId, agentId, message, threadId, opts, g) {
+  if (!isGuardResult(g)) throw new Error('a run starts only through startRun (the inbound guard)');
+  const agent = getManifest(agentId);
+  const model = opts.model || null;
   const tid = threadId || randomUUID();
-  // round 23 (ruling 1): a message that went through the inbound pipeline (startGuardedRun) is stored SEALED: the customer's words and
-  // the text of their attachments as placeholders, never in clear
-  const g = opts.guard || null;
-  const stored = g && typeof message === 'string'
-    ? [g.sealedText, ...(g.attachments?.length ? [`[${g.attachmentCount} attachment(s), sealed]`, contentText(g.attachments)] : []), ...(g.attachmentsFailed ? [`[${g.attachmentsFailed} attachment(s) could not be processed and were not kept]`] : [])].filter(Boolean).join('\n')
-    : message;
+  if (g.seal) { threadSeals.set(tid, g.seal); trimMap(threadSeals, 2000); }
+  const clearForModel = !isPrivate(agent) && !GUARDED_ORIGINS.has(g.origin);
+  if (clearForModel && g.seal) { modelClearSeals.set(tid, g.seal); trimMap(modelClearSeals, 2000); }
   if (!threadId) {
-    // a private agent's thread is not titled with the person's own words (the title is listed everywhere); nor is a customer's
+    // the title is listed everywhere: a private agent's, a customer's or a relayed thread gets a fixed name; an operator's its sealed words
     db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(tid, userId || 'local', agentId, isPrivate(agent) || g ? `${agent.name || agentId} conversation` : message.slice(0, 100), now(), now());
+      .run(tid, userId || 'local', agentId, isPrivate(agent) || !clearForModel ? `${agent.name || agentId} conversation` : (String(g.sealedText || '').slice(0, 100) || `${agent.name || agentId} conversation`), now(), now());
   }
 
-  addMsg(tid, null, { role: 'user', content: stored, origin: g ? g.origin : opts.untrustedInput ? 'relayed' : (opts.subject != null && typeof opts.subject === 'object' && opts.subject.id != null ? 'customer' : 'operator') });
+  // round 23 (ruling 1) / round 24: the message is stored SEALED (the customer's words and their attachments' text as placeholders)
+  addMsg(tid, null, { role: 'user', guard: g });
 
   const runId = randomUUID();
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -1786,14 +1825,23 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   if (!getManifest(agentId)) return `[Not delegated: there is no agent called ${agentId}. List agents with fleet tools, or do the work yourself.]`;
   recordDelegation(allowed);
   const tid = randomUUID();
+  const agent = getManifest(agentId);
+  // round 24 (ruling 1): a delegated task is a user line too (the parent's model may have copied the customer's words into it): it
+  // goes through the inbound pipeline (origin 'agent': never authorises money) and is stored sealed; an emergency in it is answered
+  // with the referral at the child's first step
+  const seal = threadSealFor(null, agent, parentRunId ? runSubjectName.get(parentRunId) ?? null : null);
+  const g = await guardInbound({ text: String(task ?? ''), origin: 'agent', db, threadId: null, seal, clinicCountry: clinicCountry(agent), clinical: isClinical(agent) });
   db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(tid, userId, agentId, `Delegated: ${task.slice(0, 80)}`, now(), now());
-  addMsg(tid, null, { role: 'user', content: task, origin: 'agent' });   // model-written: never the customer's words
+    .run(tid, userId, agentId, `Delegated: ${String(g.sealedText || '').slice(0, 80)}`, now(), now());
+  threadSeals.set(tid, seal); trimMap(threadSeals, 2000);
+  if (!isPrivate(agent)) { modelClearSeals.set(tid, seal); trimMap(modelClearSeals, 2000); }
+  addMsg(tid, null, { role: 'user', guard: g });   // model-written: never the customer's words
 
   const runId = randomUUID();
-  const agent = getManifest(agentId);
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(runId, tid, userId, 'running', `${agentId}:${agent?.model || 'default'}`, now(), now());
+  runGuards.set(runId, { emergency: g.emergency, advice: g.advice, rule: g.rule, reply: g.reply, lang: g.lang, origin: g.origin }); trimMap(runGuards, 500);
+  recordInboundGuard(db, { route: 'delegate', threadId: tid, runId }, g);
 
   delegationRoot.set(runId, allowed.root);
   while (delegationRoot.size > 2000) delegationRoot.delete(delegationRoot.keys().next().value);
@@ -1809,6 +1857,7 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
       const mode = privacyMode(parentAgent);
       if (mode) {
         inheritedPrivacy.set(runId, mode === 'phi' || privacyMode(agent) === 'phi' ? 'phi' : 'pii');
+        modelClearSeals.delete(tid);   // round 24: a private parent's child never reads its task restored
         db.prepare('UPDATE threads SET title = ? WHERE id = ?').run(`Delegated by ${parentAgent?.name || 'a private agent'}`, tid);
       }
       trimMap(inheritedPrivacy);
@@ -1849,7 +1898,8 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
 }
 
 export async function runAgentAndWait(userId, agentId, message, threadId, timeoutMs = 120_000, opts = {}) {
-  const { runId, threadId: tid } = startRun(userId, agentId, message, threadId, opts.subject != null ? { subject: opts.subject } : {});
+  // round 24: MCP run_agent, fan-outs and the goal executor start through the guarded startRun like every other caller
+  const { runId, threadId: tid } = await startRun(userId, agentId, message, threadId, { ...(opts.subject != null ? { subject: opts.subject } : {}), route: opts.route || 'run_agent' });
   if (opts.fanout) { fanoutRuns.add(runId); while (fanoutRuns.size > 2000) fanoutRuns.delete(fanoutRuns.values().next().value); }
   const deadline = Date.now() + timeoutMs;
 
@@ -2208,6 +2258,11 @@ export function openDeskThread({ userId = 'local', title = 'Support desk ticket'
 /** A line on a desk thread: the customer's (origin 'customer') or the desk's reply (role 'assistant'). */
 export function addDeskMessage(threadId, runId, role, content, origin = null) {
   addMsg(threadId, runId, { role, content: String(content ?? ''), ...(origin ? { origin } : {}) });
+  try { db.prepare('UPDATE threads SET updated_at = ? WHERE id = ?').run(now(), threadId); } catch (_) {}
+}
+/** Round 24: the customer's line on a desk thread, written only from its guardInbound result (the sealed text, the guard's origin). */
+export function addDeskUserMessage(threadId, runId, g) {
+  addMsg(threadId, runId, { role: 'user', guard: g });
   try { db.prepare('UPDATE threads SET updated_at = ? WHERE id = ?').run(now(), threadId); } catch (_) {}
 }
 /** Queue a desk card as an approval: { approvalId } | { refused, scope, message } (cap reached, or the queue could not be read). */
