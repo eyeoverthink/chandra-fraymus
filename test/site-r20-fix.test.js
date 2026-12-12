@@ -328,7 +328,7 @@ test('the CMS review list and the publish refusal show the owner plain words; th
     assert.doesNotMatch(e.message, DEV_WORDS, e.message);
     assert.ok(Array.isArray(e.messages) && e.messages.length > 0);
     for (const m of e.messages) assert.doesNotMatch(m, DEV_WORDS, m);
-    assert.ok(Array.isArray(e.details) && e.details.length === e.messages.length);
+    assert.ok(Array.isArray(e.detail) && e.detail.length === e.messages.length);
     return true;
   });
 });

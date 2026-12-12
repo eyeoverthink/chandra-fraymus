@@ -52,7 +52,10 @@ const slugOf = s => trimDashes(String(s || '').toLowerCase().replace(/[^a-z0-9-]
 const idOf = s => trimDashes(String(s || '').toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '').replace(/[^a-z0-9-]+/g, '-')).slice(0, 60);
 const first = v => (typeof v === 'string' ? v : v && typeof v === 'object' ? cellText(Object.values(v)[0]) : '');
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
-const err = (m, s = 400) => new DeployError(m, s);
+// round 20 review: m is what the site owner reads (plain words); detail, when given, is the developer's line (field paths,
+// collection names, API routes), returned beside it and never shown by the Site CMS panel
+const err = (m, s = 400, detail = null) => Object.assign(new DeployError(m, s), detail != null ? { detail } : {});
+const SLUG_MSG = 'Give the site a short web name (letters, digits and dashes).';
 export const siteDir = slug => join(CMS_ROOT, slugOf(slug));
 
 function siteRow(slug) {
@@ -76,8 +79,8 @@ function ensureSectionIds(page) {
 /** Split a full site spec into the base spec + page and collection rows (replaces what the site had). */
 export function importSite(slug, spec, { baseDir, by = 'import', fromBrief = false } = {}) {
   slug = slugOf(slug);
-  if (!slug) throw err('slug is required');
-  if (!spec?.pages?.length) throw err('spec.pages is required');
+  if (!slug) throw err(SLUG_MSG, 400, 'slug is required');
+  if (!spec?.pages?.length) throw err('The site has no pages to import.', 400, 'spec.pages is required');
   const base = JSON.parse(JSON.stringify(spec));
   // round 18 review: the emergency-number record (with its owner override) and machineTranslationLater are the owner's
   // word, given in a brief; a raw imported spec cannot bring its own (they would waive publish checks)
@@ -120,10 +123,15 @@ export async function createClinicSite(slug, { name, city, region, requestUrl, b
 /** A site from a short brief (server/media/site-spec.js): starter per vertical, the model fills copy when one answers. */
 export async function createSiteFromBrief(slug, brief, { by = 'brief', chat = null, useModel = 'auto', strictTranslations = false } = {}) {
   slug = slugOf(slug);
-  if (!slug) throw err('slug is required');
+  if (!slug) throw err(SLUG_MSG, 400, 'slug is required');
   const { briefToSpec } = await import('../media/site-spec.js');
   const media = join(siteDir(slug), 'media');
-  const { spec, report } = await briefToSpec(brief, { imageDir: media, chat, useModel, strictTranslations });
+  let made;
+  // round 20 review: a refused brief reaches the owner as plain sentences (SiteBuildError.messages); the developer lines
+  // ("brief: brand.name is required") stay in detail
+  try { made = await briefToSpec(brief, { imageDir: media, chat, useModel, strictTranslations }); }
+  catch (e) { if (e?.name === 'SiteBuildError' && Array.isArray(e.messages)) { const x = err(`The site could not be created: ${e.messages.join(' ')}`, 400, e.problems); x.messages = e.messages; throw x; } throw e; }
+  const { spec, report } = made;
   return { ...importSite(slug, spec, { baseDir: media, by, fromBrief: true }), brief: report };
 }
 
@@ -278,8 +286,8 @@ export function listConfirmations(slug, limit = 200) {
 export function confirmPlaceholder(slug, { collection, id, path = '', field = null, items: many = null } = {}, { by = 'local' } = {}) {
   // round 19: "Confirm all" on a grouped review line confirms one field on every listed item (each recorded on its own)
   if (Array.isArray(many)) {
-    if (!many.length || many.length > 500) throw err('items must list 1 to 500 { collection, id, path } entries');
-    if (!field) throw err('a grouped confirm names the field (e.g. "hours")');
+    if (!many.length || many.length > 500) throw err('Choose between 1 and 500 items to confirm at once.', 400, 'items must list 1 to 500 { collection, id, path } entries');
+    if (!field) throw err('Say which detail to confirm for these items (for example the opening hours).', 400, 'a grouped confirm names the field (e.g. "hours")');
     // all or nothing (round 19 review): one item that cannot be confirmed rolls every other back
     const done = db.transaction(() => many.map(x => confirmPlaceholder(slug, { collection: x?.collection, id: x?.id, path: x?.path || '', field }, { by }).confirmed))();
     return { confirmed: done, field, by: String(by || 'local').slice(0, 120) };
@@ -289,7 +297,7 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
   const record = item => db.prepare('INSERT INTO site_cms_confirmations (site, collection, item, path, field, confirmed_by, confirmed_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(r.slug, String(collection), item ?? null, path ? String(path).slice(0, 300) : null, field ? String(field).slice(0, 120) : null, by, Date.now());
   const drop = node => {
-    if (!isObj(node) || node.placeholder == null) throw err(`nothing to confirm at ${collection}/${id} ${path || '(item)'}`, 404);
+    if (!isObj(node) || node.placeholder == null) throw err('nothing to confirm here: this is not a sample we filled in.', 404, `nothing to confirm at ${collection}/${id} ${path || '(item)'}`);
     // round 8: what a person confirmed is remembered (node.confirmed), so a confirmed sample's claims (a spa, a
     // service) count as the business's own and claimProblems no longer refuses them
     const was = node.placeholder;
@@ -302,7 +310,7 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
   // round 20: the owner confirms that a native speaker has read the builder-written wording of one locale (path native.<code>)
   const native = collection === 'site' ? /^native\.([a-z]{2,3})$/.exec(String(path || '')) : null;
   if (native) {
-    if (!BUILDER_WRITTEN_LOCALES.includes(native[1])) throw err(`nothing to confirm at ${path}`, 404);
+    if (!BUILDER_WRITTEN_LOCALES.includes(native[1])) throw err('nothing to confirm here: this is not a sample we filled in.', 404, `nothing to confirm at ${path}`);
     const base = JSON.parse(r.spec);
     base.nativeReviewConfirmed = [...new Set([...(Array.isArray(base.nativeReviewConfirmed) ? base.nativeReviewConfirmed : []), native[1]])];
     db.prepare('UPDATE site_cms_sites SET spec = ?, updated_at = ? WHERE slug = ?').run(JSON.stringify(base), Date.now(), r.slug);
@@ -316,9 +324,9 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
     record(id ? String(id).slice(0, 120) : null);
     return { confirmed: { collection, id, path, field }, by };
   }
-  if (!COLLECTIONS.includes(collection)) throw err(`collection must be site or one of ${COLLECTIONS.join(', ')}`);
+  if (!COLLECTIONS.includes(collection)) throw err('That kind of item cannot be confirmed here.', 400, `collection must be site or one of ${COLLECTIONS.join(', ')}`);
   const row = db.prepare('SELECT data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, idOf(id));
-  if (!row) throw err(`no ${collection} item ${id}`, 404);
+  if (!row) throw err('That item no longer exists.', 404, `no ${collection} item ${id}`);
   const data = JSON.parse(row.data);
   drop(path ? nodeAt(data, path) : data);
   db.prepare('UPDATE site_cms_items SET data = ?, updated_at = ?, updated_by = ? WHERE site = ? AND collection = ? AND id = ?').run(JSON.stringify(data), Date.now(), String(by).slice(0, 120), r.slug, collection, idOf(id));
@@ -349,10 +357,10 @@ export function assembleSpec(slug) {
 
 function validateItem(collection, data) {
   const p = [];
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return ['data must be an object'];
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return ['nothing to save was sent'];
   if (collection === 'clinics') {
     if (!first(data.name)) p.push('a clinic needs a name');
-    if (!data.address?.street || !data.address?.city) p.push('a clinic needs address.street and address.city');
+    if (!data.address?.street || !data.address?.city) p.push('a clinic needs a street address and a city');
   }
   if ((collection === 'providers' || collection === 'properties') && !first(data.name)) p.push(`a ${collection === 'providers' ? 'provider' : 'property'} needs a name`);
   if (collection === 'pages') {
@@ -360,7 +368,7 @@ function validateItem(collection, data) {
     if (!Array.isArray(data.sections) || !data.sections.length) p.push('a page needs sections');
     else if (data.sections[0]?.type !== 'hero') p.push('the first section of a page must be its hero');
   }
-  if (JSON.stringify(data).length > 200_000) p.push('item is too large (200 KB max)');
+  if (JSON.stringify(data).length > 200_000) p.push('this item is too large (200 KB at most)');
   // round 20: a hidden text-direction character in a name or title (R20: U+202E reversed the brand on every page)
   for (const f of bidiFields(data)) p.push(bidiMessage(f));
   return p;
@@ -369,9 +377,9 @@ function validateItem(collection, data) {
 /** Create or replace one item. The id in the URL wins over data.id. */
 export function saveItem(slug, collection, id, data, { by = 'staff', position = null } = {}) {
   const r = siteRow(slug);
-  if (!COLLECTIONS.includes(collection)) throw err(`collection must be one of ${COLLECTIONS.join(', ')}`);
+  if (!COLLECTIONS.includes(collection)) throw err('That kind of item cannot be edited here.', 400, `collection must be one of ${COLLECTIONS.join(', ')}`);
   id = idOf(id || data?.id || first(data?.name) || first(data?.title));
-  if (!id) throw err('an id is required');
+  if (!id) throw err('Give the item a name.', 400, 'an id is required');
   const problems = validateItem(collection, data);
   if (problems.length) throw err(problems.join('; '));
   const row = { ...data, id };
@@ -435,23 +443,23 @@ export function updateSection(slug, pageId, sectionId, set, { by = 'staff' } = {
   const locales = new Set(localesOf(r));
   const s = page.sections[sectionOf(page, sectionId)];
   const f = SECTION_FIELDS[s.type];
-  if (!f) throw err(`section type ${s.type} cannot be edited here`);
-  if (!isObj(set) || !Object.keys(set).length) throw err('send { set: { "<field path>": value } }');
+  if (!f) throw err('This part of the page cannot be edited here.', 400, `section type ${s.type} cannot be edited here`);
+  if (!isObj(set) || !Object.keys(set).length) throw err('Nothing to change was sent.', 400, 'send { set: { "<field path>": value } }');
   if (Object.keys(set).length > 200) throw err('too many edits in one request (200 max)');
   for (const [path, value] of Object.entries(set)) {
     const seg = String(path).replace(/\[(\d+)\]/g, '.$1').split('.').filter(Boolean);
     let node = s, spec = f, i = 0;
     if (seg[0] === 'items') {
-      if (f.source) throw err(`${s.type} lists the ${f.source} collection: edit it in the ${f.source} tab`);
-      if (!f.items || !/^\d+$/.test(seg[1] || '')) throw err(`${path}: this section has no items to edit`);
+      if (f.source) throw err(`This list is edited in the ${f.source} tab.`, 400, `${s.type} lists the ${f.source} collection: edit it in the ${f.source} tab`);
+      if (!f.items || !/^\d+$/.test(seg[1] || '')) throw err('This part of the page has no items to edit.', 400, `${path}: this section has no items to edit`);
       node = (s.items || [])[Number(seg[1])];
-      if (!node) throw err(`${path}: no item ${seg[1]}`);
+      if (!node) throw err('That item is not on this page.', 400, `${path}: no item ${seg[1]}`);
       spec = f.items; i = 2;
     }
     const rest = seg.slice(i), key = rest.join('.');
     const setLocale = (obj, k, loc, v) => {
-      if (!locales.has(loc)) throw err(`${path}: ${loc} is not one of this site's locales (${[...locales].join(', ')})`);
-      if (typeof v !== 'string' || v.length > TEXT_MAX) throw err(`${path}: text must be a string of at most ${TEXT_MAX} characters`);
+      if (!locales.has(loc)) throw err(`${loc} is not one of this site's locales (${[...locales].join(', ')}).`, 400, `${path}: ${loc} is not one of this site's locales`);
+      if (typeof v !== 'string' || v.length > TEXT_MAX) throw err(`The text must be plain text of at most ${TEXT_MAX} characters.`, 400, `${path}: text must be a string of at most ${TEXT_MAX} characters`);
       const cur = obj[k];
       obj[k] = { ...(isObj(cur) && !('text' in cur) ? cur : typeof cur === 'string' && cur ? Object.fromEntries([...locales].map(l => [l, cur])) : {}), [loc]: v };
     };
@@ -460,12 +468,12 @@ export function updateSection(slug, pageId, sectionId, set, { by = 'staff' } = {
     else if (rest.length === 3 && rest[0] === 'image' && rest[1] === 'alt' && spec.image && node.image) setLocale(node.image, 'alt', rest[2], value);
     else if (spec.numbers?.includes(key)) {
       const n = Number(value);
-      if (!Number.isFinite(n) || n < 0 || n > 1e7) throw err(`${path}: must be a number ≥ 0`);
+      if (!Number.isFinite(n) || n < 0 || n > 1e7) throw err('Enter a number of 0 or more.', 400, `${path}: must be a number ≥ 0`);
       if (key === 'price.from') node.price = { ...(node.price || {}), from: n }; else node[key] = n;
     } else if (key === 'image' && spec.image) {
       if (value === null) { delete node.image; continue; }
       node.image = imageRef(r, value, locales);
-    } else throw err(`${path}: not an editable field of a ${s.type} section (text: ${(spec.text || []).join(', ') || 'none'}${spec.numbers ? `; numbers: ${spec.numbers.join(', ')}` : ''}${spec.image ? '; image' : ''}${spec.cta ? '; cta.label' : ''})`);
+    } else throw err('That is not an editable field of this part of the page.', 400, `${path}: not an editable field of a ${s.type} section (text: ${(spec.text || []).join(', ') || 'none'}${spec.numbers ? `; numbers: ${spec.numbers.join(', ')}` : ''}${spec.image ? '; image' : ''}${spec.cta ? '; cta.label' : ''})`);
   }
   return savePage(r, page, by);
 }
@@ -478,7 +486,7 @@ function savePage(r, page, by) {
 /** A new section from the typed set, inserted after `after` (default: the end). Text starts empty in every locale. */
 export function addSection(slug, pageId, { type, after = null, data = {} } = {}, { by = 'staff' } = {}) {
   const { r, page } = pageRow(slug, pageId);
-  if (!ADDABLE_SECTIONS.includes(type)) throw err(`type must be one of ${ADDABLE_SECTIONS.join(', ')}`);
+  if (!ADDABLE_SECTIONS.includes(type)) throw err('That kind of section cannot be added.', 400, `type must be one of ${ADDABLE_SECTIONS.join(', ')}`);
   const locales = localesOf(r);
   const blank = () => Object.fromEntries(locales.map(l => [l, '']));
   const s = { type, title: blank() };
@@ -505,7 +513,7 @@ export function removeSection(slug, pageId, sectionId, { by = 'staff' } = {}) {
 export function reorderSections(slug, pageId, order, { by = 'staff' } = {}) {
   const { r, page } = pageRow(slug, pageId);
   const ids = (Array.isArray(order) ? order : []).map(idOf);
-  if (ids.length !== page.sections.length || new Set(ids).size !== ids.length || !ids.every(id => page.sections.some(s => s.id === id))) throw err(`order must list each section id once: ${page.sections.map(s => s.id).join(', ')}`);
+  if (ids.length !== page.sections.length || new Set(ids).size !== ids.length || !ids.every(id => page.sections.some(s => s.id === id))) throw err('Put every section of the page in the new order exactly once.', 400, `order must list each section id once: ${page.sections.map(s => s.id).join(', ')}`);
   if (ids[0] !== page.sections[0].id) throw err('the hero stays first');
   page.sections = ids.map(id => page.sections.find(s => s.id === id));
   return savePage(r, page, by);
@@ -515,13 +523,14 @@ export function reorderSections(slug, pageId, order, { by = 'staff' } = {}) {
 const IMAGE_MIME = { 'image/jpeg': '.jpg', 'image/png': '.png' };
 function altFor(alt, locales) {
   const a = typeof alt === 'string' && locales.size === 1 ? { [[...locales][0]]: alt } : alt;
-  if (!isObj(a)) throw err(`alt text is required for every locale (${[...locales].join(', ')}): { ${[...locales].map(l => `${l}: "…"`).join(', ')} }`);
+  const names = ls => ls.map(l => { try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(l) || l; } catch { return l; } }).join(', ');
+  if (!isObj(a)) throw err(`alt text is required: describe the picture in every language of the site (${names([...locales])}).`, 400, `alt text is required for every locale (${[...locales].join(', ')}): { ${[...locales].map(l => `${l}: "…"`).join(', ')} }`);
   const missing = [...locales].filter(l => !(typeof a[l] === 'string' && a[l].trim()));
-  if (missing.length) throw err(`alt text is missing for ${missing.join(', ')} (describe the image in each language; mark decorative images in the spec instead)`);
+  if (missing.length) throw err(`alt text is missing for ${missing.join(', ')}: describe the picture in ${names(missing)} too.`, 400, `alt text is missing for ${missing.join(', ')} (describe the image in each language; mark decorative images in the spec instead)`);
   return Object.fromEntries([...locales].map(l => [l, a[l].trim().slice(0, 300)]));
 }
 function imageRef(r, value, locales) {
-  if (!isObj(value) || typeof value.src !== 'string') throw err('image must be { src, alt } with src an uploaded image file');
+  if (!isObj(value) || typeof value.src !== 'string') throw err('Choose one of the pictures you uploaded.', 400, 'image must be { src, alt } with src an uploaded image file');
   const file = value.src.replace(/^.*[\\/]/, '');
   const known = db.prepare('SELECT alt FROM site_cms_images WHERE site = ? AND file = ?').get(r.slug, file);
   if (!known && !existsSync(join(r.base_dir, file))) throw err(`image ${file} is not in this site's media folder: upload it first`);
@@ -532,11 +541,11 @@ function imageRef(r, value, locales) {
 export async function uploadImage(slug, { name = 'image', mime, data, alt, attach = null } = {}, { by = 'staff' } = {}) {
   const r = siteRow(slug);
   const locales = new Set(localesOf(r));
-  if (!IMAGE_MIME[mime]) throw err('mime must be image/jpeg or image/png');
+  if (!IMAGE_MIME[mime]) throw err('Upload a JPEG or PNG picture (image/jpeg or image/png).', 400, 'mime must be image/jpeg or image/png');
   const a = altFor(alt, locales);
   if (attach != null) photoSlot(r.slug, attach);   // a bad slot fails before any bytes are written
   const buf = Buffer.isBuffer(data) ? data : typeof data === 'string' && /^[A-Za-z0-9+/=\s]+$/.test(data) ? Buffer.from(data, 'base64') : null;
-  if (!buf?.length) throw err('data must be the image bytes, base64-encoded');
+  if (!buf?.length) throw err('The picture did not arrive. Try uploading it again.', 400, 'data must be the image bytes, base64-encoded');
   try { validateImage(buf, mime); } catch (e) { throw err(`image refused: ${e.message}`); }
   let width = null, height = null;
   try { const sharp = (await import('sharp')).default; const m = await sharp(buf).metadata(); width = m.width; height = m.height; } catch (e) { if (!/Cannot find (package|module)/.test(e.message)) throw err(`image does not decode: ${e.message}`); }
@@ -544,7 +553,7 @@ export async function uploadImage(slug, { name = 'image', mime, data, alt, attac
   const file = `${stem}-${createHash('sha256').update(buf).digest('hex').slice(0, 10)}${IMAGE_MIME[mime]}`;
   mkdirSync(r.base_dir, { recursive: true });
   const to = resolve(r.base_dir, file);
-  if (relative(resolve(r.base_dir), to).startsWith('..')) throw err('bad file name');
+  if (relative(resolve(r.base_dir), to).startsWith('..')) throw err('That file name cannot be used.', 400, 'bad file name');
   writeFileSync(to, buf);
   db.prepare(`INSERT INTO site_cms_images (site, file, alt, mime, bytes, width, height, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(site, file) DO UPDATE SET alt = excluded.alt, uploaded_by = excluded.uploaded_by`).run(r.slug, file, JSON.stringify(a), mime, buf.length, width, height, String(by).slice(0, 120), Date.now());
@@ -635,7 +644,7 @@ export const SHARE_MAX_HOURS = 24 * 30;
 export function createShare(slug, { hours = 72, by = 'staff' } = {}) {
   const r = siteRow(slug);
   const pv = join(siteDir(r.slug), 'preview');
-  if (!existsSync(join(pv, 'index.html'))) throw err('build the preview first (POST /api/sites/cms/<slug>/preview)', 409);
+  if (!existsSync(join(pv, 'index.html'))) throw err('Build the preview first (press "Rebuild preview"), then create the share link.', 409, 'build the preview first (POST /api/sites/cms/<slug>/preview)');
   const h = Number(hours);
   if (!Number.isFinite(h) || h < 0.05 || h > SHARE_MAX_HOURS) throw err(`hours must be between 0.05 and ${SHARE_MAX_HOURS}`);
   const id = randomUUID().replace(/-/g, '').slice(0, 16), exp = Date.now() + Math.round(h * 3600_000);
@@ -684,7 +693,7 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
   // sample facts nobody confirmed and strings still in another language never go live (the preview shows both)
   // round 20: the owner reads plain sentences (messages); the developer lines stay in details (and problems, as before)
   const blocked = ownerProblems(assembleSpec(r.slug));
-  if (blocked.length) { const e = err(`publish blocked: ${blocked.length === 1 ? 'one thing needs' : `${blocked.length} things need`} you before this site can go live. The first: ${blocked[0].message}`, 409); e.messages = blocked.map(x => x.message); e.details = blocked.map(x => x.detail); e.problems = e.details; throw e; }
+  if (blocked.length) { const e = err(`publish blocked: ${blocked.length === 1 ? 'one thing needs' : `${blocked.length} things need`} you before this site can go live. The first: ${blocked[0].message}`, 409); e.messages = blocked.map(x => x.message); e.problems = e.messages; e.detail = blocked.map(x => x.detail); throw e; }
   const outDir = join(rel, String(Date.now()));
   let build, gateResult;
   try {
@@ -759,7 +768,7 @@ function serveFrom(root, sub, res, { csp, frame }) {
 }
 
 export function installSiteCmsRoutes(app) {
-  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message, ...(e.gate ? { gate: { failures: e.gate.failures, axe: e.gate.axe && { violations: e.gate.axe.violations }, lighthouseMin: e.gate.lighthouse?.min } } : {}), ...(e.messages ? { messages: e.messages } : {}), ...(e.problems ? { problems: e.problems } : {}) }) : e.name === 'SiteBuildError' ? res.status(422).json({ error: 'the site does not build', problems: e.problems }) : next(e)));
+  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message, ...(e.gate ? { gate: { failures: e.gate.failures, axe: e.gate.axe && { violations: e.gate.axe.violations }, lighthouseMin: e.gate.lighthouse?.min } } : {}), ...(e.messages ? { messages: e.messages } : {}), ...(e.problems ? { problems: e.problems } : {}), ...(e.detail != null ? { detail: e.detail } : {}) }) : e.name === 'SiteBuildError' ? res.status(422).json({ error: 'the site does not build', problems: e.problems }) : next(e)));
   // Share links live outside /api: whoever holds a valid, unexpired, unrevoked signed link may read the snapshot, and
   // nothing else. Read-only: forms post nowhere, scripts run in an opaque-origin sandbox, search engines are told no.
   app.get(/^\/site-share\/([A-Za-z0-9._-]+)(\/.*)?$/, (req, res) => {
