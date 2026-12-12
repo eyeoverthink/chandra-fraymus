@@ -629,7 +629,9 @@ export function personProblem(person) {
   if (exact.length < 2 || exact.length > 80 || /[\u0000-\u001f\u007f]/.test(exact)) return { status: 400, error: 'person must be a name of 2 to 80 characters' };
   if (!isNamedPrincipal(exact)) return { status: 400, error: `"${exact.slice(0, 40)}" is a shared identity, not a person: name the person this token is for` };
   const sk = nameSkeleton(exact);
-  const clash = knownPeople().find(p => p.normalize('NFKC').trim() !== exact && nameSkeleton(p) === sk);
+  const people = knownPeople();
+  if (people.some(p => p.normalize('NFKC').trim() === exact)) return null;   // this exact person already has tokens
+  const clash = people.find(p => p.normalize('NFKC').trim() !== exact && nameSkeleton(p) === sk);
   if (clash) return { status: 409, error: `"${exact.slice(0, 40)}" reads the same as the existing person "${clash.slice(0, 40)}" (same letters once case and look-alike characters are folded): use that exact name for the same person, or a clearly different name for someone else` };
   return null;
 }
