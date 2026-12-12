@@ -92,7 +92,8 @@ function buildToolHandlers(principal) {
     get_agent: { ...schemas.get_agent, handler: guard('read', ({ id }) => getAgent(uid, id) || (() => { throw new Error('unknown agent'); })()) },
     upsert_agent: { ...schemas.upsert_agent, handler: guard('admin', a => saveAgentManifest(a)) },
     reset_agent: { ...schemas.reset_agent, handler: guard('admin', ({ id }) => ({ removed: resetAgentManifest(id) })) },
-    run_agent: { ...schemas.run_agent, handler: guard('run', a => runAgentAndWait(uid, a.agentId, a.message, a.threadId, (a.waitSeconds || 120) * 1000)) },
+    // round 26: route 'mcp': an outside client's words, so the clinical judge reads every line (fleet/runtime.js startRun)
+    run_agent: { ...schemas.run_agent, handler: guard('run', a => runAgentAndWait(uid, a.agentId, a.message, a.threadId, (a.waitSeconds || 120) * 1000, { route: 'mcp' })) },
     list_threads: { ...schemas.list_threads, handler: guard('read', () => listThreads(uid)) },
     get_thread: { ...schemas.get_thread, handler: guard('read', ({ id }) => { const t = getThread(uid, id); if (!t) throw new Error('thread not found'); return t; }) },
     decide_approval: { ...schemas.decide_approval, handler: guard('admin', ({ approvalId, approve, confirmAmount, confirmCurrency }) => decideApproval(uid, approvalId, approve, { via: principal.via, tokenId: principal.tokenId || null }, { confirmAmount: confirmAmount ?? null, confirmCurrency: confirmCurrency ?? null })) },

@@ -1247,6 +1247,20 @@ async function driveRun(runId, depth = 0) {
   // emergency referral and raised to staff, and nothing else runs). Other runs on a clinical agent keep the triage below.
   const guard = !(run.steps > 0) ? runGuards.get(runId) : null;
   if (guard) runGuards.delete(runId);
+  // round 26: a turn that failed safe (judge down, a language no word list reads) gets the safety line and a person, and nothing else
+  // runs (no model, no tool, no money), as on the desk and /api/support/answer; a check-in (a judge "yes" with nothing to back it) is
+  // said first and the run goes on as usual
+  if (guard && !guard.emergency && !guard.advice && guard.failSafe && GUARDED_ORIGINS.has(guard.origin)) {
+    noteRunEvent(runId, 'policy.inbound.fail_safe', { rule: guard.rule }, agent?.id);
+    addMsg(run.thread_id, runId, { role: 'assistant', content: guard.reply });
+    setRun(runId, { status: 'done', steps: 1 });
+    broadcastFn('fleet', { type: 'done', runId, status: 'done', policy: 'inbound.fail_safe' });
+    return;
+  }
+  if (guard && !guard.emergency && guard.checkIn && guard.reply) {
+    noteRunEvent(runId, 'policy.inbound.check_in', { rule: guard.rule }, agent?.id);
+    addMsg(run.thread_id, runId, { role: 'assistant', content: guard.reply });
+  }
   if ((guard && (guard.emergency || (clinical && guard.advice))) || (!guard && clinical && !(run.steps > 0) && lastUserMsg?.content)) {
     // rules first; a local model judge when they are silent on a clinical-flavoured line (policy/clinical.js), sealed text only
     // round 11: the earlier turns of the thread are read too (the last three user turns, and each patient turn of a pasted transcript),
@@ -1683,11 +1697,14 @@ export async function startRun(userId, agentId, message, threadId, opts = {}) {
   const seal = threadSealFor(threadId, agent, subject);
   const g = await guardInbound({ text: typeof message === 'string' ? message : contentText(message), attachments: opts.attachments || [], images: opts.images || [], origin, db,
     threadId: threadId || null, seal, contact: { customerCountry: subj?.country ?? null, phone: subj?.phone ?? null, address: subj?.address ?? null },
-    clinicCountry: clinicCountry(agent), clinical: isClinical(agent) });
+    clinicCountry: clinicCountry(agent), clinical: isClinical(agent),
+    // round 26 (ruling 1): the clinical judge reads every customer or relayed line, and every line from an outside MCP client; an
+    // operator's own runs (the home screen, the scheduler, a learned route) keep the round-25 gate, so a routed run asks no model
+    askAll: GUARDED_ORIGINS.has(origin) || opts.route === 'mcp' });
   const { attachments: _a, images: _i, ...rest } = opts;
   const r = beginRun(userId, agentId, message, threadId, { ...rest, model }, g);
   recordInboundGuard(db, { route: opts.route || 'fleet', threadId: r.threadId, runId: r.runId }, g);
-  return { ...r, guard: { origin: g.origin, emergency: g.emergency, lang: g.lang, moneyAllowed: g.moneyAllowed, attachments: g.attachmentCount, attachmentsFailed: g.attachmentsFailed } };
+  return { ...r, guard: { origin: g.origin, emergency: g.emergency, failSafe: !!g.failSafe, checkIn: !!g.checkIn, lang: g.lang, moneyAllowed: g.moneyAllowed, attachments: g.attachmentCount, attachmentsFailed: g.attachmentsFailed } };
 }
 
 /** The writing half of a run start: called only by startRun, with its guard result (never exported). */
@@ -1726,7 +1743,7 @@ function beginRun(userId, agentId, message, threadId, opts, g) {
   if (sKey) { try { db.prepare('UPDATE runs SET subject = ? WHERE id = ?').run(sKey, runId); } catch (e) { console.error('fleet: run subject:', e.message); } }
   if (subject != null) { runSubjectName.set(runId, subject); threadSubjectName.set(tid, subject); trimMap(runSubjectName); trimMap(threadSubjectName); }
   if (g) {
-    runGuards.set(runId, { emergency: g.emergency, advice: g.advice, rule: g.rule, reply: g.reply, lang: g.lang, origin: g.origin }); trimMap(runGuards, 500);
+    runGuards.set(runId, { emergency: g.emergency, advice: g.advice, failSafe: !!g.failSafe, checkIn: !!g.checkIn, rule: g.rule, reply: g.reply, lang: g.lang, origin: g.origin }); trimMap(runGuards, 500);
     // a private agent's model calls use the same seal, so the placeholders the store holds are the ones the model sees
     if (isPrivate(agent) && g.seal) { runSeals.set(runId, g.seal); trimMap(runSeals, 500); }
   }
@@ -1840,7 +1857,7 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   const runId = randomUUID();
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(runId, tid, userId, 'running', `${agentId}:${agent?.model || 'default'}`, now(), now());
-  runGuards.set(runId, { emergency: g.emergency, advice: g.advice, rule: g.rule, reply: g.reply, lang: g.lang, origin: g.origin }); trimMap(runGuards, 500);
+  runGuards.set(runId, { emergency: g.emergency, advice: g.advice, failSafe: !!g.failSafe, checkIn: !!g.checkIn, rule: g.rule, reply: g.reply, lang: g.lang, origin: g.origin }); trimMap(runGuards, 500);
   recordInboundGuard(db, { route: 'delegate', threadId: tid, runId }, g);
 
   delegationRoot.set(runId, allowed.root);

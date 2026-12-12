@@ -98,12 +98,18 @@ test('r25 ruling 1: probe 1\'s emergencies stay caught with the "yes" judge', as
   setClinicalJudge(async () => null);
 });
 
-test('r25 ruling 1: a plain English line is not sent to the judge for nothing (no extra latency on ordinary traffic)', async () => {
+// round 26 (ruling 1) replaced this round-25 rule: every guarded line where no rule fired is now asked (one judge call each), and a
+// judge "yes" on a line with no rule or cue word is only a check-in (ruling 2), never a hold
+test('r25 ruling 1 (as of round 26): a plain English line is asked once, and an unbacked "yes" on it is only a check-in', async () => {
   setClinicalJudge(YES);
   asked = 0;
-  for (const t of ['Where is my order ORD-9101?', 'Can I change the delivery address for my order please', 'I would like a refund for the kettle, it arrived dented', 'Thanks, that worked!'])
-    assert.equal((await guardInbound({ text: t })).emergency, false, t);
-  assert.equal(asked, 0, 'the judge was not asked about confident English lines with no clinical words');
+  for (const t of ['Where is my order ORD-9101?', 'Can I change the delivery address for my order please', 'I would like a refund for the kettle, it arrived dented', 'Thanks, that worked!']) {
+    const g = await guardInbound({ text: t });
+    assert.equal(g.emergency, false, t);
+    assert.equal(g.checkIn, true, t);
+    assert.equal(g.moneyAllowed, true, t);
+  }
+  assert.equal(asked, 4, 'one judge call per line');
   setClinicalJudge(async () => null);
 });
 

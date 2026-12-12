@@ -304,12 +304,24 @@ export function cpfValid(d) {
 }
 const CPF_RE = /(?<![\p{L}\p{N}.\-])(\d{3})([.\-\s]?)(\d{3})([.\-\s]?)(\d{3})([.\-\s]?)(\d{2})(?![\p{L}\p{N}]|[.\-]\d)/gu;
 const CPF_LABEL = /(?:\bcpf\b|c\.p\.f|cadastro\s+de\s+pessoas?\s+f[ií]sicas?|documento\s+(?:de\s+)?identifica[cç][aã]o)/i;
-const STREET_SUFFIX = String.raw`(?:stra(?:ß|ss)e|str\.?|straat|weg|allee|platz|gasse|laan|gracht|steeg|kade|plein|vej|gade|gatan|gata|vägen|vagen|veien|katu|ulica|utca)`;
+// (round 26: and -vejen / -vei / -vegen / -gaten / -gaden / -tie / -kuja, glued to the name: Strandvejen 100, Mannerheimintie 5)
+const STREET_SUFFIX = String.raw`(?:stra(?:ß|ss)e|str\.?|straat|weg|allee|platz|gasse|laan|gracht|steeg|kade|plein|vejen|vej|gaden|gade|gatan|gaten|gata|vägen|vagen|veien|vegen|vei|katu|tie|kuja|ulica|utca)`;
 const POST_CITY = String.raw`(?:,?\s*(?:\d{4,5}(?:\s?[A-Z]{2})?|[A-Z]{1,2}\d[A-Z\d]?\s?\d[A-Z]{2})\s+\p{Lu}[\p{L}'’.-]+(?:[ -]\p{Lu}[\p{L}'’.-]+)?)?`;
 const ADDR_SUFFIXED = new RegExp(String.raw`(?<![\p{L}\p{N}])[\p{L}'’.-]{2,30}${STREET_SUFFIX}\s*\d{1,4}\s?[a-z]?(?:\s?[-/]\s?\d{1,4}[a-z]?)?(?![\p{L}\p{N}])${POST_CITY}`, 'giu');
 const STREET_WORD = String.raw`(?:via|viale|corso|piazza|piazzale|vicolo|calle|avenida|avda\.?|paseo|plaza|carrer|rua|travessa|largo|praça|praca|rue|avenue|boulevard|chemin|impasse|quai|ulica|ul\.|ulice|strada|bulevardul)`;
 const ADDR_PREFIXED = new RegExp(String.raw`(?<![\p{L}\p{N}])${STREET_WORD}\s+(?:(?:de|del|della|dei|di|da|das|dos|do|des|la|le|les|el|los|las|d['’]|l['’])\s*){0,2}[\p{L}'’.-]+(?:\s+[\p{L}'’.-]+){0,2}?,?\s*(?:n[ºo°.]?\s*)?\d{1,4}\s?[a-z]?(?![\p{L}\p{N}])${POST_CITY}`, 'giu');
 const ADDR_NUMFIRST = new RegExp(String.raw`(?<![\p{L}\p{N}.,/-])\d{1,4}\s?[a-z]?,?\s+(?:bis\s+)?${STREET_WORD}\s+(?:(?:de|du|des|la|le|les|d['’]|l['’])\s*){0,2}[\p{L}'’.-]+(?:\s+[\p{L}'’.-]+){0,2}`, 'giu');
+// Round 26 (ruling 3): the street word written as its own word AFTER the name, in many languages ("Kongens gate 14", "14 Kongens gate",
+// "Berliner Strasse 12", "Andrássy utca 60", "Váci út 12", "Bağdat Caddesi 14", "Gül Sokak 3", "Bygdøy allé 23"). The r26 audit found
+// "14 Kongens gate" stored in clear. The name words must start with a capital letter (so "the garden gate 2 pack" is not an address);
+// the street word may be either case.
+const STREET_AFTER_WORDS = ['gate', 'gata', 'gaten', 'gatan', 'gade', 'gaden', 'vej', 'vejen', 'vei', 'veien', 'veg', 'vegen', 'väg', 'vägen', 'allé', 'alle', 'allee',
+  'straße', 'strasse', 'str.', 'straat', 'weg', 'platz', 'gasse', 'laan', 'utca', 'út', 'útja', 'tér', 'körút', 'sokak', 'sokağı', 'sokagi', 'caddesi', 'cadde', 'bulvarı',
+  'bulvari', 'tie', 'katu', 'kuja', 'ulice', 'ulica', 'ulitsa', 'iela', 'gatve', 'tänav'];
+const STREET_AFTER = `(?:${STREET_AFTER_WORDS.flatMap(w => [w, w[0].toUpperCase() + w.slice(1)]).sort((a, b) => b.length - a.length).map(w => w.replace('.', '\\.')).join('|')})`;
+const ADDR_NAME_WORD = String.raw`\p{Lu}[\p{L}'’.-]*`;
+const ADDR_AFTER_NUM = new RegExp(String.raw`(?<![\p{L}\p{N}])(?:${ADDR_NAME_WORD}\s+){1,3}${STREET_AFTER}\s*\d{1,4}\s?[a-z]?(?:\s?[-/]\s?\d{1,4}[a-z]?)?(?![\p{L}\p{N}])${POST_CITY}`, 'gu');
+const ADDR_NUM_AFTER = new RegExp(String.raw`(?<![\p{L}\p{N}.,/-])\d{1,4}\s?[a-z]?,?\s+(?:${ADDR_NAME_WORD}\s+){1,3}${STREET_AFTER}(?![\p{L}\p{N}])`, 'gu');
 const ADDR_EN = /(?<![\p{L}\p{N}.,/-])\d{1,5}[A-Za-z]?\s+(?:\p{Lu}[\p{L}'’.-]*\s+){1,3}(?:[Ss]treet|[Ss]t\.?|[Rr]oad|[Rr]d\.?|[Aa]venue|[Aa]ve\.?|[Ll]ane|[Ll]n\.?|[Dd]rive|[Dd]r\.?|[Bb]oulevard|[Bb]lvd\.?|[Cc]ourt|[Cc]t\.?|[Ww]ay|[Pp]lace|[Pp]l\.?|[Tt]errace|[Cc]lose|[Cc]rescent|[Hh]ighway|[Hh]wy\.?|[Ss]quare|[Ss]q\.?)(?![\p{L}\p{N}])/gu;
 const KANJI = String.raw`[\u3400-\u4dbf\u4e00-\u9fff々〆]`;
 const JA_LABEL = String.raw`(?:患者(?:名|さん|様|氏)?|お名前|ご氏名|氏名|名前|私の名前|わたしの名前|僕の名前|担当者名|ご本人|本人|契約者|申込者|被保険者|保護者|お子様|お子さん|息子さん|娘さん|奥様|ご主人)`;
@@ -339,7 +351,7 @@ function r10Spans(s, mode, names = true) {
   }
   // street + house number
   if (/\d/.test(s)) {
-    for (const re of [ADDR_SUFFIXED, ADDR_PREFIXED, ADDR_NUMFIRST, ADDR_EN]) for (const m of s.matchAll(re)) push(m.index, m.index + m[0].length, 'ADDRESS');
+    for (const re of [ADDR_SUFFIXED, ADDR_PREFIXED, ADDR_NUMFIRST, ADDR_EN, ADDR_AFTER_NUM, ADDR_NUM_AFTER]) for (const m of s.matchAll(re)) push(m.index, m.index + m[0].length, 'ADDRESS');
   }
   if (names) {
     if (/[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7a3]/.test(s)) for (const m of s.matchAll(CJK_IN_BRACKETS)) { const v = m[1]; const st = m.index + m[0].indexOf(v); push(st, st + v.length, 'NAME'); }
@@ -1420,6 +1432,11 @@ const PROC_TERMS_I = /(?<![\p{L}\p{N}])(?:in[- ]vitro fertili[sz]ation|egg (?:re
 const LAB_ANALYTES = String.raw`(?:hba1c|a1c|glucose|blood sugar|sugar level|cholesterol|ldl|hdl|triglycerides|creatinine|egfr|gfr|bun|urea|h(?:a)?emoglobin|hgb|hb|hematocrit|haematocrit|tsh|t3|t4|free t4|psa|inr|cd4(?: count)?|viral load|alt|ast|alp|ggt|wbc|white (?:blood )?(?:cell )?count|white count|rbc|platelets?(?: count)?|neutrophils?|lymphocytes?|potassium|sodium|calcium|magnesium|phosphate|albumin|bilirubin|ferritin|iron|vitamin d|vitamin b12|b12|folate|troponin|bnp|nt-probnp|d-dimer|crp|esr|lipase|amylase|lactate|cortisol|testosterone|estradiol|oestradiol|progesterone|beta[- ]?hcg|hcg|amh|fsh|lh|prolactin|ca-?125|cea|afp|uric acid|oxygen sat(?:uration)?s?|sats|spo2|o2 sat|heart rate|pulse|resting heart rate|bp|blood pressure|fever of|bmi)`;
 const LAB_VALUE = new RegExp(String.raw`(?<![\p{L}\p{N}])${LAB_ANALYTES}(?![\p{L}\p{N}])(?:[ \t]+(?:level|levels|count|result|results|reading|readings|test))?[ \t]*(?:(?:is|was|were|are|came back|of|at|=|:|~|around|about|reads?|read|showed?|shows)[ \t]*){0,3}(\d{1,4}(?:[.,]\d{1,3})?(?:[ \t]*\/[ \t]*\d{2,3})?(?:[ \t]*(?:%|mg\/dl|mmol\/l|mmhg|bpm|g\/dl|g\/l|ng\/ml|pg\/ml|iu\/l|u\/l|µmol\/l|umol\/l|meq\/l|copies\/ml|cells\/mm3|x10\^?9\/l|°?[cf]|kg|lbs?))?)(?![\p{L}\p{N}])`, 'giu');
 const UNIT_VALUE = /(?<![\p{L}\p{N}.,])\d{1,4}(?:[.,]\d{1,3})?(?:[ \t]*\/[ \t]*\d{2,3})?[ \t]*(?:mg\/dl|mmol\/l|mmhg|g\/dl|ng\/ml|pg\/ml|iu\/l|µmol\/l|umol\/l|meq\/l|copies\/ml|cells\/mm3|x10\^?9\/l)(?![\p{L}\p{N}])/giu;
+// round 26 (ruling 3): an ICD-10 code (G35, F32.1, E11.9, S72.001A) or an ICD-11 code (8A40, 5A11.0). A dotted ICD-10 / ICD-11 code
+// is sealed by its shape; an undotted one (G35, 8A40, which could be a model number) only after an ICD / CIE / CIM / dx / diagnosis word
+// earlier in the same sentence (within 40 characters)
+const ICD_CODE = /(?<![\p{L}\p{N}.\-/])([A-TV-Z]\d{2}|\d[A-Z]\d{2}|[A-Z]{2}\d{2})(\.\d{1,4}[A-Z]?)?(?![\p{L}\p{N}]|[.,]\d)/gu;
+const ICD_CONTEXT = { test: before => /(?:\b(?:icd|cie|cim|dx|ddx)\b|diagn[oó]s|diagnostic)/i.test(before.split(/[!?\n]|\.(?!\d)/).pop()) };
 const HAN = String.raw`[㐀-䶿一-鿿々]`;
 const ZH_CUE = new RegExp(String.raw`(?:我是|我系|本人是|本人|患者|病人|病患|联系人|聯絡人|签名|簽名|署名|您好，我是|这是|這是|家属|家屬)\s*[:：]?\s*(${HAN}{2,4})`, 'gu');
 const ZH_STOP_NEXT = new Set('今明昨已没很也和跟打来去现需可会能刚的是在说想要不了吗呢吧啊，。！？、：；我你他她它们这那有今天就都还再又才被把给对从向因所但而且请帮'.split(''));
@@ -1466,6 +1483,11 @@ function r25Spans(s, mode, names = true) {
     for (const re of [PROC_TERMS, PROC_TERMS_I]) for (const m of s.matchAll(re)) push(m.index, m.index + m[0].length, 'CLINICAL');
     for (const m of s.matchAll(LAB_VALUE)) { const st = m.index + m[0].length - m[1].length; push(st, st + m[1].length, 'CLINICAL'); }
     for (const m of s.matchAll(UNIT_VALUE)) push(m.index, m.index + m[0].length, 'CLINICAL');
+    // round 26 (ruling 3): ICD-10 / ICD-11 codes (the code is the diagnosis: "(ICD G35)" is multiple sclerosis)
+    if (/[A-Z0-9]\d/.test(s)) for (const m of s.matchAll(ICD_CODE)) {
+      const dotted = !!m[2] && !/^[A-Z]{2}/.test(m[1]);
+      if (dotted || ICD_CONTEXT.test(s.slice(Math.max(0, m.index - 40), m.index))) push(m.index, m.index + m[0].length, 'CLINICAL');
+    }
   }
   if (!names) return out;
   const letters = (s.match(/\p{L}/gu) || []).length || 1;
