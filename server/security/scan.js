@@ -523,7 +523,8 @@ export function scanRepo(root, opts = {}) {
   const frameworks = [];
   for (const f of files) {
     if (!f.config || !f.text || !/(?:^|\/)package\.json$/.test(f.rel)) continue;
-    try { const j = JSON.parse(f.text); for (const dep of UNMODELLED_FW) if (['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].some(k => j[k] && typeof j[k] === 'object' && dep in j[k])) frameworks.push({ file: f.rel, name: dep, why: `${dep} is a dependency: this scanner has no model of its routes, so access control there is not assessed` }); } catch { /* not JSON */ }
+    // round 30 (ruling 2): Fastify is modelled once the scan found a Fastify app (fastify-model.js)
+    try { const j = JSON.parse(f.text); for (const dep of UNMODELLED_FW) if (!(dep === 'fastify' && authModel.fastify?.apps > 0) && ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'].some(k => j[k] && typeof j[k] === 'object' && dep in j[k])) frameworks.push({ file: f.rel, name: dep, why: `${dep} is a dependency: this scanner has no model of its routes, so access control there is not assessed` }); } catch { /* not JSON */ }
   }
   // round 21b (ruling 3): a handler in its own file that a known route uses is part of that route (judged there from
   // its body), never a separate "unmodelled serverless export" entry

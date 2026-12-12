@@ -175,7 +175,7 @@ test('js-quill: Fastify is modelled (J1 gated, J2 authz-unknown), J6 is SQL inje
   assert.deepEqual(r.coverage.auth.frameworks || [], []);
   const hono = main(r).filter(f => f.file === 'src/hono/edge.js');
   assert.deepEqual(hono.filter(f => /missing-auth/.test(f.ruleId)), [], JSON.stringify(hono));
-  assert.ok(hono.some(f => f.ruleId === 'js/sql-injection' && f.line === 5), JSON.stringify(hono));
+  assert.ok(hono.some(f => f.ruleId === 'js/sql-injection' && f.line === lineIn(root, 'src/hono/edge.js', "c.req.param('id')).all()")), JSON.stringify(hono));
   assert.equal(stateOf(r, 'GET', '/api/me/visits/:id', 'src/hono/edge.js'), 'gated', dump(r));
   // nothing else is a high or critical finding (J3-J5, J8-J10, J13, J14 are clean)
   const serious = main(r).filter(f => ['high', 'critical'].includes(f.severity) && !(f.file === 'src/hono/edge.js' && f.ruleId === 'js/sql-injection'));

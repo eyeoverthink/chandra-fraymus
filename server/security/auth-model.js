@@ -15,6 +15,7 @@
 import { prepare, matching, splitArgs, statementEnd, own } from './lexer.js';
 import { posix } from 'node:path';
 import { buildRouterGraph } from './router-graph.js';
+import { buildFastifyModel } from './fastify-model.js';
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
 export const CRED_READ = /(?:cookies\??\.(?:token|session|sid|jwt|auth\w*)|cookies\[['"](?:token|session|sid|jwt|auth\w*)['"]\]|headers\??\.authorization\b|headers\[['"]authorization['"]\]|headers\[['"]x-api-key['"]\]|\.get\s*\(\s*['"](?:authorization|x-api-key)['"]\s*\)|\.header\s*\(\s*['"](?:authorization|x-api-key)['"]\s*\)|req\.(?:user|principal)\b|req\.session\??\.(?:user\w*|staff\w*|account\w*|member\w*|uid|principal)\b|ctx\.state\.user\b|request\.user\b)/i;
@@ -368,7 +369,8 @@ export function gateBehaviour(body0) {
       const cOpen = close + 1 + c[0].length - 1; const cClose = matching(flat, cOpen);
       if (cClose < 0) continue;
       const catchText = body.slice(cOpen, cClose + 1);
-      const verifies = VERIFY_CALL.test(tryText) && (CRED_READ.test(tryText) || /\b(?:token|bearer|jwt|session|cookie|apiKey|authorization)\b/i.test(tryText) || CRED_READ.test(body));
+      // round 30 (ruling 2): Fastify's request.jwtVerify() (@fastify/jwt) reads and verifies the Authorization header itself
+      const verifies = VERIFY_CALL.test(tryText) && (CRED_READ.test(tryText) || /\b(?:token|bearer|jwt|session|cookie|apiKey|authorization)\b/i.test(tryText) || CRED_READ.test(body) || /\b(?:req|request)\s*\.\s*jwtVerify\s*\(/.test(tryText));
       // round 24 (ruling 1): an async verifier that is not awaited rejects later, outside this try: nothing is caught
       if (verifies && REJECTS_CATCH.test(catchText) && asyncVerifiersAwaited(tryText)) return 'verifies the caller\'s credential inside try and rejects in catch';
     }
@@ -545,7 +547,8 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
   function delegated(body, fromFile, depth) {
     if (depth > 3) return null;
     const { flat } = prepare(body);
-    const re = /\(\s*req\w*\s*,\s*res\w*\s*,\s*next\w*\s*\)/g;
+    // round 30 (ruling 2): a Hono / Koa-style wrapper hands (c, next) on: `(c, next) => jwt({ ... })(c, next)`
+    const re = /\(\s*req\w*\s*,\s*res\w*\s*,\s*next\w*\s*\)|\(\s*(?:c|ctx|context)\s*,\s*next\w*\s*\)/g;
     const bi = braceIndex(flat); const memo = new Map();
     let m, bypassedVia = null;
     while ((m = re.exec(flat))) {
@@ -705,5 +708,8 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
   }
 
   const graph = buildRouterGraph({ texts, imports, files, packages, resolveModule, gateOf, deadline, late });
-  return { incomplete: [...late], defs, imports, resolveName, resolveMember, sinkModule, gateOf, returnsRequestInput, graph };
+  // round 30 (ruling 2): Fastify apps, plugins, hooks and routes (fastify-model.js)
+  let fastify = null;
+  try { fastify = buildFastifyModel({ texts, defs, files, packages, resolveName, resolveMember, resolveModule, gateOf }); } catch { fastify = null; }
+  return { incomplete: [...late], defs, imports, resolveName, resolveMember, sinkModule, gateOf, returnsRequestInput, graph, fastify };
 }
