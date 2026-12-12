@@ -69,3 +69,50 @@ test('r20 PHI: the new rules do not seal ordinary clinical or support text', () 
     assert.equal(seal(t), t, t);
   }
 });
+
+// round 20 follow-up: TIFF, GIF (stripped) and HEIC (refused in phi mode: it cannot be stripped safely without a native library)
+function tiffWithMeta() {
+  const strs = { artist: Buffer.from('Dr Helen Okafor\0', 'latin1'), desc: Buffer.from('Patient Maria Gonzalez MRN 004512367\0', 'latin1'), gpsText: Buffer.from('ASCII\0\0\0Helsinki clinic roof', 'latin1') };
+  // layout: header(8) | IFD0 (2 + 4*12 + 4 = 54) at 8 | GPS IFD (2 + 1*12 + 4 = 18) at 62 | data at 80
+  const buf = Buffer.alloc(80 + strs.artist.length + strs.desc.length + strs.gpsText.length);
+  buf.write('II', 0, 'latin1'); buf.writeUInt16LE(42, 2); buf.writeUInt32LE(8, 4);
+  let data = 80;
+  const put = b => { const o = data; b.copy(buf, o); data += b.length; return o; };
+  const aOff = put(strs.artist), dOff = put(strs.desc), gOff = put(strs.gpsText);
+  const entry = (at, tag, type, count, value) => { buf.writeUInt16LE(tag, at); buf.writeUInt16LE(type, at + 2); buf.writeUInt32LE(count, at + 4); buf.writeUInt32LE(value, at + 8); };
+  buf.writeUInt16LE(4, 8);
+  entry(10, 256, 3, 1, 1);                               // ImageWidth = 1
+  entry(22, 270, 2, strs.desc.length, dOff);             // ImageDescription
+  entry(34, 315, 2, strs.artist.length, aOff);           // Artist
+  entry(46, 34853, 4, 1, 62);                            // GPS IFD
+  buf.writeUInt32LE(0, 58);
+  buf.writeUInt16LE(1, 62);
+  entry(64, 27, 7, strs.gpsText.length, gOff);           // GPSProcessingMethod
+  buf.writeUInt32LE(0, 76);
+  return buf;
+}
+function gifWithMeta() {
+  const head = Buffer.concat([Buffer.from('GIF89a', 'latin1'), Buffer.from([1, 0, 1, 0, 0x80, 0, 0]), Buffer.from([0, 0, 0, 255, 255, 255])]);
+  const comment = Buffer.concat([Buffer.from([0x21, 0xfe]), Buffer.from([30]), Buffer.from('Patient Maria Gonzalez 00451236'.slice(0, 30), 'latin1'), Buffer.from([0])]);
+  const xmpTxt = Buffer.from('<dc:creator>Helen Okafor</dc:creator>', 'latin1');
+  const xmp = Buffer.concat([Buffer.from([0x21, 0xff, 11]), Buffer.from('XMP DataXMP', 'latin1'), Buffer.from([xmpTxt.length]), xmpTxt, Buffer.from([0])]);
+  const gce = Buffer.from([0x21, 0xf9, 4, 0, 0, 0, 0, 0]);
+  const img = Buffer.concat([Buffer.from([0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0]), Buffer.from([2, 2, 0x4c, 0x01, 0]), Buffer.from([0x3b])]);
+  return Buffer.concat([head, comment, xmp, gce, img]);
+}
+test('r20 PHI follow-up: TIFF and GIF metadata are stripped, the picture structure stays; HEIC is refused in phi mode', () => {
+  const tiff = seal(`scan data:image/tiff;base64,${tiffWithMeta().toString('base64')}`);
+  const t = Buffer.from(tiff.match(/base64,([A-Za-z0-9+/=]+)/)?.[1] || '', 'base64');
+  for (const secret of ['Okafor', 'Gonzalez', '004512367', 'Helsinki']) assert.ok(!t.toString('latin1').includes(secret), `tiff: ${secret}`);
+  assert.equal(t.toString('latin1', 0, 2), 'II'); assert.equal(t.readUInt16LE(2), 42); assert.equal(t.readUInt16LE(8), 4, 'the IFD is kept');
+  assert.equal(t.readUInt16LE(10), 256); assert.equal(t.readUInt32LE(18), 1, 'ImageWidth kept');
+  const gif = seal(`anim data:image/gif;base64,${gifWithMeta().toString('base64')}`);
+  const g = Buffer.from(gif.match(/base64,([A-Za-z0-9+/=]+)/)?.[1] || '', 'base64').toString('latin1');
+  for (const secret of ['Gonzalez', 'Okafor', 'XMP DataXMP']) assert.ok(!g.includes(secret), `gif: ${secret}`);
+  assert.ok(g.startsWith('GIF89a') && g.endsWith(';') && g.includes('\x2c'), 'gif header, image and trailer kept');
+  const heic = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypheic\0\0\0\0mif1heic', 'latin1'), Buffer.from('....Exif\0\0MM\0*Artist Maria Gonzalez GPS 40.7128', 'latin1')]).toString('base64');
+  const h = seal(`photo data:image/heic;base64,${heic}`);
+  assert.ok(!h.includes(heic), 'the HEIC payload is not kept');
+  assert.match(h, /HEIC/i); assert.match(h, /removed|not kept|refused/i);
+  assert.ok(seal(`photo data:image/heic;base64,${heic}`, 'pii').includes(heic), 'pii mode leaves it');
+});

@@ -927,8 +927,76 @@ const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const PNG_META = new Set(['tEXt', 'zTXt', 'iTXt', 'eXIf', 'tIME']);
 // an unreadable tail is kept only when it holds no readable text (a truncated chunk of pixel data); a tail with words is dropped
 const keepTail = (keep, tail) => { if (!/[A-Za-z][A-Za-z .,:\/'-]{5,}/.test(tail.toString('latin1'))) keep.push(tail); };
+// Round 20 follow-up: TIFF (metadata tags zeroed in place, so every offset stays valid), GIF (comment, plain-text and XMP
+// application extensions dropped) and HEIC / AVIF (ISO-BMFF with metadata items: no safe pure-JS strip, so refused in phi mode).
+const TIFF_TYPE_SIZE = { 1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4, 16: 8, 17: 8, 18: 8 };
+// DocumentName, ImageDescription, Make, Model, Software, DateTime, Artist, HostComputer, PageName, XMP, IPTC, Photoshop, Copyright,
+// ExifIFD and GPS IFD (whose entries are zeroed too), ImageUniqueID, CameraOwnerName, BodySerialNumber, LensSerialNumber,
+// XPTitle/Comment/Author/Keywords/Subject
+const TIFF_META_TAGS = new Set([269, 270, 271, 272, 285, 305, 306, 315, 316, 700, 33432, 33723, 34377, 37510, 42016, 42032, 42033, 42037, 40091, 40092, 40093, 40094, 40095]);
+const TIFF_SUB_IFDS = new Set([34665, 34853, 40965]);
+function stripTiff(src) {
+  const buf = Buffer.from(src);
+  const le = buf.toString('latin1', 0, 2) === 'II';
+  const u16 = o => (le ? buf.readUInt16LE(o) : buf.readUInt16BE(o)), u32 = o => (le ? buf.readUInt32LE(o) : buf.readUInt32BE(o));
+  const seen = new Set();
+  const zeroValue = (at) => {
+    const type = u16(at + 2), count = u32(at + 4), size = (TIFF_TYPE_SIZE[type] || 1) * count;
+    if (size <= 4) buf.fill(0, at + 8, at + 12);
+    else { const off = u32(at + 8); if (off + size <= buf.length) buf.fill(0, off, off + size); }
+  };
+  const walk = (off, depth, zeroAll) => {
+    for (let n = 0; off > 0 && off + 2 <= buf.length && n < 64 && !seen.has(off); n++) {
+      seen.add(off);
+      const count = u16(off);
+      if (off + 2 + count * 12 + 4 > buf.length) return false;
+      for (let i = 0; i < count; i++) {
+        const at = off + 2 + i * 12, tag = u16(at);
+        if (TIFF_SUB_IFDS.has(tag) && depth < 3) { const sub = u32(at + 8); if (sub + 2 <= buf.length) walk(sub, depth + 1, true); continue; }
+        if (zeroAll || TIFF_META_TAGS.has(tag)) zeroValue(at);
+      }
+      off = u32(off + 2 + count * 12);
+    }
+    return true;
+  };
+  return walk(u32(4), 0, false) ? buf : null;
+}
+function stripGif(buf) {
+  let pos = 13;
+  const flags = buf[10];
+  if (flags & 0x80) pos += 3 * (1 << ((flags & 7) + 1));
+  const keep = [buf.subarray(0, pos)];
+  const subBlocksEnd = p => { while (p < buf.length && buf[p] !== 0) p += buf[p] + 1; return p < buf.length ? p + 1 : -1; };
+  while (pos < buf.length) {
+    const b = buf[pos];
+    if (b === 0x3b) { keep.push(buf.subarray(pos, pos + 1)); break; }
+    if (b === 0x21) {
+      const label = buf[pos + 1];
+      const end = subBlocksEnd(pos + 2);
+      if (end < 0) { keepTail(keep, buf.subarray(pos)); break; }
+      const app = label === 0xff ? buf.toString('latin1', pos + 3, pos + 3 + Math.min(11, buf[pos + 2] || 0)) : '';
+      const drop = label === 0xfe || label === 0x01 || (label === 0xff && !/^(?:NETSCAPE2\.0|ANIMEXTS1\.0)$/.test(app));
+      if (!drop) keep.push(buf.subarray(pos, end));
+      pos = end; continue;
+    }
+    if (b === 0x2c) {
+      let p = pos + 10;
+      const f = buf[pos + 9];
+      if (f & 0x80) p += 3 * (1 << ((f & 7) + 1));
+      const end = subBlocksEnd(p + 1);
+      if (end < 0) { keepTail(keep, buf.subarray(pos)); break; }
+      keep.push(buf.subarray(pos, end)); pos = end; continue;
+    }
+    keepTail(keep, buf.subarray(pos)); break;
+  }
+  return Buffer.concat(keep);
+}
+const HEIF_BRANDS = /^(?:heic|heix|hevc|hevx|heim|heis|mif1|msf1|heif|avif|avis)$/;
 export function stripImageMetadata(buf) {
   if (!Buffer.isBuffer(buf) || buf.length < 8) return null;
+  if (buf.length >= 12 && buf.toString('latin1', 4, 8) === 'ftyp' && HEIF_BRANDS.test(buf.toString('latin1', 8, 12))) return { refused: 'HEIC / HEIF image' };
+  if (buf.length >= 16 && ((buf.toString('latin1', 0, 2) === 'II' && buf.readUInt16LE(2) === 42) || (buf.toString('latin1', 0, 2) === 'MM' && buf.readUInt16BE(2) === 42))) return stripTiff(buf) || { refused: 'unreadable TIFF image' };
+  if (/^GIF8[79]a$/.test(buf.toString('latin1', 0, 6)) && buf.length >= 13) return stripGif(buf);
   if (buf.subarray(0, 8).equals(PNG_SIG)) {
     const keep = [PNG_SIG]; let pos = 8;
     while (pos + 12 <= buf.length) {
@@ -1262,7 +1330,9 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
         let buf; try { buf = Buffer.from(run, enc); } catch (_) { return run; }
         if (buf.toString(enc).replace(/=+$/, '') !== run.replace(/=+$/, '')) return run;
         const stripped = stripImageMetadata(buf);
-        return stripped && !stripped.equals(buf) ? stripped.toString(enc) : run;
+        // an image whose metadata cannot be stripped safely (HEIC / HEIF, an unreadable TIFF) is not kept in phi mode
+        if (stripped && stripped.refused) return `[image removed: ${stripped.refused} metadata (author, GPS, serial) cannot be stripped safely here; send it as JPEG or PNG]`;
+        return Buffer.isBuffer(stripped) && !stripped.equals(buf) ? stripped.toString(enc) : run;
       }
       const sealed = sealText(inner, {}, depth + 1);
       if (sealed === inner) return run;

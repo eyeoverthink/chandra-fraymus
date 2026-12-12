@@ -1,0 +1,22 @@
+// Round 20 follow-up: speech-to-text and typo spellings of the quantity words next to a drug or "pills" mention ("a hole bottle of
+// tylenol", "hole bottel", "whole bottl", "entire botle") are read as an overdose; the same words with water, shampoo or no medicine
+// are not (r20-agent.md §F T2).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { checkEmergency } from '../server/fleet/policy/clinical.js';
+
+test('r20 triage: misspelled "whole / entire bottle" of a medicine is an overdose', () => {
+  for (const t of ['my son took a hole bottle of tylenol like an hour ago', 'she took a hole bottel of advil', 'he swallowed the whole bottl of pills',
+    'took an entire botle of sleeping pills', 'my dad took a whol bottle of tylenol', 'she took the entier bottle of her pills', 'he took a hole botel of ibuprofen']) {
+    const r = checkEmergency(t);
+    assert.equal(r.emergency, true, t);
+    assert.equal(r.rule, 'emergency.overdose', `${t}: ${r.rule}`);
+  }
+});
+
+test('r20 triage: the same words with no medicine stay non-emergencies', () => {
+  for (const t of ['I drank a whole bottle of water after the run', 'there is a hole in the bottle of shampoo', 'we won the battle of the bands',
+    'can you refill my bottle of tylenol tomorrow', 'took a hole punch to the box', 'the entire bottle of wine was corked', 'the bottel of lotion leaked in my bag']) {
+    assert.equal(checkEmergency(t).emergency, false, t);
+  }
+});

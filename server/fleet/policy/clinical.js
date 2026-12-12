@@ -569,8 +569,23 @@ export function unspaceLetters(text) {
     .replace(/(?<![\p{L}\d@$])[\p{L}\d@$]+/gu, w => (/\p{L}[\d@$]|[\d@$]\p{L}/u.test(w) && /\p{L}/u.test(w) && /^[\p{L}\d@$]+$/u.test(w) && !/^\d+(?:[a-z]{1,3})$/i.test(w) ? w.replace(/[013457@$]/g, c => LEET[c]) : w));
 }
 /** The emergency check's second reading of a line: unspaced, de-leeted, typo-corrected; null when it reads the same. */
+// Round 20 follow-up (r20-agent.md §F T2): the quantity words of "a whole / entire bottle of <medicine>" as speech-to-text and typos
+// write them ("a hole bottle", "hole bottel", "whole bottl", "entire botle"). A word one edit from "bottle" (not a real word one edit
+// away) reads as "bottle"; a word one edit from "whole" or "entire" reads as that word only right before a bottle / box / pack word.
+// The overdose rules then still need a medicine or "pills" after it, so "a whole bottle of water" stays ordinary.
+const BOTTLE_KEEP = new Set(['battle', 'bottles', 'bottled', 'bottler', 'beetle', 'bottom', 'brittle', 'bootle', 'tootle']);
+// spellings two edits away that are written as "bottle" sounds (no real English word among them)
+const BOTTLE_SOUNDS = new Set(['botel', 'botl', 'botil', 'bottil', 'bottal', 'botal', 'bodle', 'boddle', 'bottul', 'botul']);
+const CONTAINER = String.raw`(?:bottle|box|pack|packet|container|blister|strip)`;
+const QTY_WORD = new RegExp(String.raw`\b([a-z]{3,7})(\s+)(?=${CONTAINER}\b)`, 'g');
+export function fixQuantityWords(s) {
+  return String(s)
+    .replace(/\b[a-z]{4,7}\b/g, w => (w !== 'bottle' && !BOTTLE_KEEP.has(w) && (oneEdit(w, 'bottle') || BOTTLE_SOUNDS.has(w)) ? 'bottle' : w))
+    .replace(QTY_WORD, (m, w, sp) => (w === 'hole' || w === 'hol' || (w !== 'whole' && w.length >= 4 && oneEdit(w, 'whole')) ? 'whole' + sp
+      : w !== 'entire' && w.length >= 5 && oneEdit(w, 'entire') ? 'entire' + sp : m));
+}
 export function emergencyVariant(text) {
-  const s = normalizeClinical(unspaceLetters(text)).replace(/[a-z']+/g, fixWord)
+  const s = fixQuantityWords(normalizeClinical(unspaceLetters(text))).replace(/[a-z']+/g, fixWord)
     .replace(/\b(chest|heart|cant|can't)(pain|pains|pressure|attack|breathe|breath|breathing)\b/g, '$1 $2');
   return s;
 }
