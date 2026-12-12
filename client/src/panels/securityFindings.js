@@ -51,13 +51,23 @@ export function inventoryGroups(inventory) {
   return [...known, ...other];
 }
 /**
+ * Round 26 (ruling 4): one inventory row's name in words: "route GET /x", "listener app on port 3000". A listener whose
+ * name or port the scanner could not read says "(unknown)", never "undefined".
+ */
+export function entryLabel(e) {
+  if (!e) return '';
+  if (e.kind === 'listener') return `listener ${e.listener || '(unknown)'} on port ${e.port || '(unknown)'}`;
+  return [e.kind, e.method, e.path].filter(x => x !== undefined && x !== null && x !== '').join(' ');
+}
+/**
  * Round 25 (ruling 3): an entry the scan root declares public by design (.chandra-security.json publicEntries), in
  * words: its reason, who approved it, and whether it counts yet (two different named admins).
  */
 export function declarationLine(d) {
   if (!d) return '';
   const by = (d.approvedBy || []).join(' and ');
-  return `${d.method} ${d.path} is declared public by design: "${d.reason}". ${d.approved ? `Approved by ${by}: it counts as public.` : by ? `Approved by ${by}; a second, different named admin must approve it before it counts.` : 'Not approved yet: two different named admins must approve it before it counts.'}`;
+  const reset = !d.approved && d.resetWhy ? ` Earlier approvals were reset: ${d.resetWhy}.` : '';
+  return `${d.method} ${d.path} is declared public by design: "${d.reason}". ${d.approved ? `Approved by ${by}: it counts as public.` : by ? `Approved by ${by}; a second, different named admin must approve it before it counts.` : 'Not approved yet: two different named admins must approve it before it counts.'}${reset}`;
 }
 /** The confirmation line under the inventory: who confirmed and when, or why it no longer counts. */
 export function confirmationLine(c, now = Date.now()) {
