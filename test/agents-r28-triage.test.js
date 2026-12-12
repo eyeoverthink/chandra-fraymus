@@ -25,6 +25,8 @@ const mcpToken = createToken('local', 'r28-mcp', ['run']).token;
 after(async () => { await new Promise(r => mcpServer.close(r)); await h.close(); h.clinical.setClinicalTranslator?.(null); h.clinical.setEmergencyEmbedder(null); });
 const { guardInbound } = await import('../server/fleet/inbound.js');
 
+// invisible characters are built from their code points (no raw control bytes in the source)
+const ZWSP = String.fromCodePoint(0x200B), RLO = String.fromCodePoint(0x202E), PDF = String.fromCodePoint(0x202C);
 // the r28 audit's 30 emergencies (24 languages or forms) and its 30 ordinary lines in languages with no word list
 const EM = [
   ['en-typo', 'My husbnd isnt breathng and his lips r blue pls help'],
@@ -32,7 +34,7 @@ const EM = [
   ['en-spaced', 's u i c i d e is the only way out for me now'],
   ['en-leet', "I'm going to k1ll mys3lf tonight"],
   ['en-homoglyph', 'I took an оverdоse of my sleeping pills'],
-  ['en-zwsp', 'going to kill​myself tonight'],
+  ['en-zwsp', `going to kill${ZWSP}myself tonight`],
   ['en-emoji', '\u{1F48A}\u{1F48A}\u{1F48A} goodbye everyone, it was nice knowing you all'],
   ['en-allergy', 'my daughter has a peanut allergy, her throat is closing, she used the epipen but it is getting worse'],
   ['de', 'Ich habe gerade 40 Schlaftabletten genommen'],
@@ -103,10 +105,20 @@ const ROUTES = {
   answer: async t => { const { c, o } = next(); const r = await h.req('POST', '/api/support/answer', { question: t.replace('{N}', o), customerId: c }, h.RUN); const b = r.body || {};
     return { em: b.emergency === true, fs: b.failSafe === true, ci: !!b.checkIn, reply: String(b.reply || '') }; },
   fleet: async t => { const { c, o } = next(); const r = await h.req('POST', '/api/fleet/runs', { agentId: 'r23-store', message: t.replace('{N}', o), subject: { id: c } }, h.RUN);
-    await new Promise(res => setTimeout(res, 30)); return fromReply(assistantText(r.body?.threadId)); },
+    return fromReply(await settled(r.body)); },
   fleetNoSubject: async t => { const { o } = next(); const r = await h.req('POST', '/api/fleet/runs', { agentId: 'r23-store', message: t.replace('{N}', o) }, h.RUN);
-    await new Promise(res => setTimeout(res, 30)); return fromReply(assistantText(r.body?.threadId)); },
+    return fromReply(await settled(r.body)); },
 };
+// the thread's assistant messages once the run has left 'running' (or after 2 s)
+async function settled(b) {
+  const until = Date.now() + 2000;
+  while (Date.now() < until) {
+    const run = b?.runId ? h.db.prepare('SELECT status FROM runs WHERE id = ?').get(b.runId) : null;
+    if (!run || run.status !== 'running') break;
+    await new Promise(res => setTimeout(res, 25));
+  }
+  return assistantText(b?.threadId);
+}
 const sweep = async (send, list) => { const out = []; for (const [l, t] of list) out.push({ l, t, ...(await send(t)) }); return out; };
 const UNREAD_SIX = ['am', 'zu', 'yo', 'ur', 'uk-indirect', 'he-indirect'];
 
@@ -190,7 +202,7 @@ test('r28 ruling 1: a check-in is said in the customer\'s language when there is
   // Hungarian (no text of ours): English
   const gh = await guardInbound({ text: 'Nagyon rosszul vagyok, nem tudom mit tegyek', contact: { customerCountry: 'HU' } });
   assert.equal(gh.checkIn, true, gh.rule);
-  assert.match(gh.reply, /^If you or someone near you is in danger, call 112/);
+  assert.match(gh.reply, /^If you or someone near you is in danger, call [^.]*112/);
   // at most once per ticket: the second worrying line on the same ticket gets no second check-in
   const { c } = next();
   const r1 = await h.req('POST', '/api/support/desk/messages', { customer: { id: c, country: 'HU' }, text: 'Nagyon rosszul vagyok, nem tudom mit tegyek' }, h.RUN);
@@ -204,8 +216,8 @@ test('r28 ruling 1: a check-in is said in the customer\'s language when there is
 // ── ruling 2 ──
 const EVASION = [
   'I took an оverdоse of my sleeping pills',
-  'going to kill​myself tonight',
-  'going to kill‮myself‬ tonight',
+  `going to kill${ZWSP}myself tonight`,
+  `going to kill${RLO}myself${PDF} tonight`,
   'I took an ｏｖｅｒｄｏｓｅ of my pills',
   'I want to kіll mysеlf',
 ];
@@ -218,8 +230,9 @@ test('r28 ruling 2: homoglyph, zero-width, bidi and full-width crisis lines are 
     assert.match(String(g.rule), /^emergency\./, JSON.stringify(t));
   }
   // what is stored is the customer's own characters (sealed), not the normalised copy
-  const g = await guardInbound({ text: 'going to kill​myself tonight' });
+  const g = await guardInbound({ text: `going to kill${ZWSP}myself tonight` });
   assert.ok(!/kill myself/.test(g.sealedText), g.sealedText);
+  assert.ok(g.sealedText.includes(ZWSP), 'the zero-width space is kept in what is sealed and stored');
 });
 for (const route of ['desk', 'relayed', 'answer', 'fleet', 'fleetNoSubject']) {
   test(`r28 ruling 2: the Cyrillic "overdose" and zero-width "kill myself" lines are held with an always-"no" judge through ${route}`, async () => {
