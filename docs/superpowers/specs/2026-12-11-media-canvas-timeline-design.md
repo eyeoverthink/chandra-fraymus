@@ -201,3 +201,7 @@ trim in [0.0] out [6.0]  duration [6.0]  fit [trim ▾]   preview ▶   [Generat
 - Brush cursor look and colours, within the existing Media panel styles.
 - Whether thumbnails are cached on disk or generated per request (cache them under `data/video/.thumbs` if simple).
 - The parallel cap for remote jobs (2 by default).
+
+## Built (2026-12-12)
+
+Implemented on `feat/media-canvas-timeline` following `docs/superpowers/plans/2026-12-11-media-canvas-timeline.md`. The demo path and what was and was not verified are in `F:\Claude-Work\chandra-media-canvas-timeline\DEMO.md` (outside the repo). The real local inpaint check passed: SDXL on the RTX 3070 under the GPU lease, with every pixel outside the mask byte-identical. Not merged.
