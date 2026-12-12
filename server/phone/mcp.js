@@ -126,7 +126,7 @@ async function defaultStartRun(...a) { return (await import('../fleet/runtime.js
 // the card ledger's origin (server/intelligence/card-ledger.js, as server/runtime.js uses it for API requests)
 async function defaultWithOrigin(o, fn) { return (await import('../intelligence/card-ledger.js')).withOrigin(o, fn); }
 
-function defaultReadRun(runId) {
+export function defaultReadRun(runId) {
   const run = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
   if (!run) return { status: 'unknown', reply: '' };
   if (!TERMINAL.has(run.status)) return { status: run.status, reply: '' };
