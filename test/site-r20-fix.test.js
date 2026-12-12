@@ -211,7 +211,7 @@ test('a clinic name that already carries the brand is not prefixed again', async
   assert.ok(ilNames.includes('Meridian Israel Tel Aviv'), ilNames.join(' | '));
 });
 
-test('a finder without a postal table lists every clinic in its picker, grouped by city (no cap)', async () => {
+test('a finder without a postal table lists every clinic in its picker, grouped by city (no cap, none dropped)', async () => {
   // Nigeria has no postcode table: the picker is the area list. 120 clinics, half with coordinates, in 20 cities.
   const b = clone(BRIEFS.india);
   b.brand = { name: 'Meridian Nigeria' }; b.locales = ['en']; b.emergencyNumber = '112';
@@ -225,10 +225,10 @@ test('a finder without a postal table lists every clinic in its picker, grouped 
   assert.equal((form.match(/<option /g) || []).length, 120, 'every clinic in the picker');
   assert.ok((form.match(/<optgroup /g) || []).length >= 10, 'grouped by city');
   assert.equal((html.match(/data-clinic[\s>]/g) || []).length, 120);
-  // a clinic without geo is placed at the centre of its city's clinics with geo; one whose city has none is still in the
-  // picker, marked so that choosing it brings it to the top (it is never left out)
+  // a clinic without geo cannot be placed (no table, no geocoder), but it is still in the picker, marked so that choosing
+  // it brings it to the top of the list (it is never left out); the ones with geo sort by distance
   const lat = (html.match(/data-lat="/g) || []).length, only = (form.match(/data-only="/g) || []).length;
-  assert.ok(lat > 60, `more than the 60 clinics with geo are placed (${lat})`);
+  assert.equal(lat, 60, 'the 60 clinics with geo are placed');
   assert.equal(lat + only, 120);
 });
 

@@ -89,21 +89,15 @@ function finderPlan(s) {
     const more = [...new Set(items.map(cc).filter(Boolean))].filter(k => k !== String(tbl.cc).toUpperCase()).map(nationalTable).filter(Boolean);
     if (more.length) tbl = { ...tbl, more };
   }
-  // round 20: a clinic with neither geo nor a postcode the table knows is placed at the centre of the clinics with geo in
-  // the same city and country (R20: 60 of 120 India clinics had geo, so the picker listed 60 and Madurai never appeared)
-  const cityOf = c => { const v = c.address?.city; return `${cc(c)}|${String(isObj(v) ? Object.values(v)[0] ?? '' : v ?? '').trim().toLowerCase()}`; };
-  const cityGeo = new Map();
-  for (const c of items) if (hasGeo(c)) { const k = cityOf(c), g = cityGeo.get(k) || [0, 0, 0]; cityGeo.set(k, [g[0] + Number(c.geo.lat), g[1] + Number(c.geo.lng), g[2] + 1]); }
-  const cityPos = c => { const g = cityGeo.get(cityOf(c)); return g ? [Math.round(g[0] / g[2] * 1e4) / 1e4, Math.round(g[1] / g[2] * 1e4) / 1e4] : null; };
   const posIn = c => {
     if (hasGeo(c)) return [Number(c.geo.lat), Number(c.geo.lng)];
-    if (!tbl) return cityPos(c);
+    if (!tbl) return null;
     if (inTable(tbl, c)) return zipLookup(tbl, c.address?.postalCode);
     const own = (tbl.more || []).find(t => String(t.cc).toUpperCase() === cc(c));
-    return (own ? zipLookup(own, c.address?.postalCode) : null) || cityPos(c);
+    return own ? zipLookup(own, c.address?.postalCode) : null;
   };
   if (tbl?.more) { const p = items.filter(c => posIn(c)); placed = () => p; }
-  const sortable = tbl ? [...new Set([...placed(tbl), ...items.filter(c => posIn(c))])].filter(c => items.includes(c)).sort((a, b) => items.indexOf(a) - items.indexOf(b)) : items.filter(c => posIn(c));
+  const sortable = tbl ? placed(tbl) : items.filter(hasGeo);
   const areas = !tbl && sortable.length > 1;
   const on = !!s.nearby && (tbl ? sortable.length >= Math.min(2, items.length) && sortable.length > 0 : areas);
   return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)), pos: posIn };
