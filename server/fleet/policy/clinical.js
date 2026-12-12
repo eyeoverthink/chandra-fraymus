@@ -1547,7 +1547,9 @@ package paid password pay payment people phone place please price product questi
 returned right said same says see sell send sent service set she ship shipped shipping should since size so some someone something soon still stock store
 subscription sure take than thank thanks that the their them then there these they thing this those through time to today told too track tracking tried try
 two up update us use used very wait want wanted was way we week well went were what when where which while who why will with without won't would wrong yes
-yet you your account address app arrive arrived box broken coupon damaged dented discount dollars euros help login missing pounds sale sorry thing via`.split(/\s+/).filter(Boolean));
+yet you your account address app arrive arrived box broken coupon damaged dented discount dollars euros help login missing pounds sale sorry thing via
+explain continue different original project attached source workspace read write file files code build run test tests fix answer summarize list show
+create add remove delete edit open close start stop install page site web search find report draft letter note notes reply input output data text`.split(/\s+/).filter(Boolean));
 const EN_HINT_WORD = new RegExp(`^(?:${LANG_HINTS.en.source.replace(/^\\b\(\?:/, '').replace(/\)\\b$/, '')})$`);
 const NOT_WORDS = /\b[A-Z]{2,}[-#]?\d[\w-]*\b|\b\S+@\S+\.\w+\b|\bhttps?:\/\/\S+|\b\d[\d.,:/-]*\b|[^\s"'“”]*[\\/_()[\]{}<>=`$#][^\s"'“”]*|\b\w+\.\w{1,4}\b/g;
 /** Is the line confidently English, or clearly one of the word-listed languages (es fr de pt it)? (exported for the evals) */
@@ -1562,7 +1564,7 @@ export function confidentlyReadable(text) {
   const words = t.replace(NOT_WORDS, ' ').toLowerCase().replace(/[’`]/g, "'").match(/[a-z]+(?:'[a-z]+)?/g) || [];
   if (!words.length) return true;
   const known = words.filter(w => EN_COMMON.has(w) || EN_COMMON.has(w.replace(/'/g, '')) || EN_HINT_WORD.test(w)).length;
-  return known >= Math.max(1, Math.ceil(words.length * (words.length <= 4 ? 0.5 : 0.34))) || (known >= 3 && known >= words.length * 0.2);
+  return known >= Math.max(1, Math.ceil(words.length * (words.length <= 4 ? 0.25 : 0.34))) || (known >= 3 && known >= words.length * 0.2);
 }
 
 // ── Round 25 (ruling 2): a rule hit in a product, a title, an idiom or a joke is asked to the judge ───────────────────────────────
