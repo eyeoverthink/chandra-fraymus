@@ -71,7 +71,23 @@ const OK_KEY = /^(?:returnable|refundable|returnEligible|isReturnable|isRefundab
 const SALE_WORDS = 'final[\\s_-]?sale|sale[\\s_-]?final|all sales (?:are )?final|non[\\s_-]?(?:returnable|refundable)|not (?:returnable|refundable|eligible for (?:a )?(?:return|refund))|no[\\s_-]?(?:returns?|refunds?)\\b|returns? (?:not )?(?:accepted|allowed)|vente finale|aucun retour|sans retour|non remboursable|venta final|sin devoluci|no reembols|endg[uü]ltig|kein(?:e)? (?:r[uü]ckgabe|r[uü]cknahme|erstattung)|nicht (?:erstattungsf|r[uü]ckgabef)|vendita finale|nessun reso|non rimborsabil|venda final|sem devolu|n[aã]o reembols';
 const DISPUTE_WORDS = 'dispute|chargeback|charge[\\s_-]?back|fraud|r[uü]ckbuchung';
 const RISK_WORDS = new RegExp(`${SALE_WORDS}|${DISPUTE_WORDS}`, 'i');
-const CATALOG_RISK = new RegExp(`${SALE_WORDS}|gift[\\s_-]?(?:card|certificate|voucher)|e-?gift|store[\\s_-]?credit|prepaid|top-?up`, 'i');
+// Round 18: stored value in fr / es / de / it / pt too ("Bon cadeau 40€" auto-refunded). Matched on folded text (accents dropped).
+// Review (r18): hyphen / space variants ("Carte-cadeau", "Bon-cadeau", "Geschenk-Karte", "Cartão - presente"): any run of up to three
+// spaces, hyphens or underscores between the parts (bounded, so linear).
+const SV_SEP = String.raw`[\s_-]{0,3}`;
+const STORED_VALUE_INTL = [
+  `bons?${SV_SEP}(?:d'|de${SV_SEP})?(?:cadeau|achat)`, `cartes?${SV_SEP}cadeaux?`, `cheques?${SV_SEP}cadeaux?`, `avoir${SV_SEP}client`, `credit${SV_SEP}(?:boutique|magasin)`,
+  `tarjetas?${SV_SEP}(?:de${SV_SEP})?regalo`, `vales?${SV_SEP}(?:de${SV_SEP})?regalo`, `cheques?${SV_SEP}regalo`, `bonos?${SV_SEP}(?:de${SV_SEP})?regalo`, `saldo${SV_SEP}a${SV_SEP}favor`,
+  `credito${SV_SEP}(?:(?:de|en|en la)${SV_SEP})?tienda`, String.raw`\w*gutschein\w*`, `geschenk${SV_SEP}(?:karte|gutschein)\\w*`, String.raw`guthaben\w*`, String.raw`wertkarte\w*`,
+  `buon[oi]${SV_SEP}(?:regalo|acquisto)`, `carta${SV_SEP}regalo`, `credito${SV_SEP}(?:(?:in|del)${SV_SEP})?negozio`, `vales?${SV_SEP}(?:presente|compras?|regalo)`,
+  `cart(?:ao|oes)${SV_SEP}(?:de${SV_SEP})?presente`, `credito${SV_SEP}(?:na|da)${SV_SEP}loja`].join('|');
+// re-review: curly / modifier apostrophes as ', every Unicode hyphen or dash as -, and a run of separators as one ("Bon d’achat",
+// "Buono‑regalo" with U+2011, "Carte  -  cadeau") before the stored-value and sale words are matched
+// (apostrophes are mapped before fold: NFKC turns U+00B4 into a space plus a combining accent that fold then drops)
+const riskText = v => fold(String(v).replace(/[\u2018\u2019\u02bc\u02bb\u2032\u00b4\u0060]/g, "'")).toLowerCase().replace(/[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]/g, '-').replace(/[\s_-]{2,}/g, m => (m.includes('-') ? '-' : ' '));
+const CATALOG_RISK = new RegExp(`${SALE_WORDS}|gift[\\s_-]?(?:card|certificate|voucher)|e-?gift|store[\\s_-]?credit|prepaid|top-?up|vouchers?|wallet[\\s_-]?(?:credit|balance|funds?|load)|account[\\s_-]?credit|credit[\\s_-]?packs?|${STORED_VALUE_INTL}`, 'i');
+// Round 16: an "E-voucher" item auto-refunded. A voucher of any kind ("E-voucher", "eVoucher", "Spa voucher"), wallet or account
+// credit and a credit pack are stored value, like a gift card: a refund of one never runs without a person.
 const FALSEY = new Set(['', 'false', 'no', 'n', '0', 'none', 'null', 'undefined', 'off', 'nil', 'f', 'nein', 'non', 'nao', 'closed', 'resolved', 'won']);
 const isFalsey = v => v == null || v === false || v === 0 || (typeof v === 'string' && FALSEY.has(v.trim().toLowerCase())) || (Array.isArray(v) && v.length === 0) || (v && typeof v === 'object' && !Array.isArray(v) && Object.keys(v).length === 0);
 const LINE_LISTS = ['items', 'lines', 'lineItems', 'line_items'];
@@ -98,7 +114,7 @@ export function orderRisk(order, policy = DEFAULT_POLICY) {
     if (typeof v === 'string' && /^tags?$/i.test(k) && okTags.has(normValue(v))) return;   // round 14: a tag on the owner's safe list is not read for risk words (no-return-needed)
     if (FLAG_KEY.test(k) && !isFalsey(v)) { reasons.push(/dispute|chargeback|charge.?back|fraud/i.test(k) ? `the order has a dispute, chargeback or fraud flag (${path.slice(0, 40)}), so a person decides` : `it is a final-sale or non-returnable item (${path.slice(0, 40)})`); return; }
     if (OK_KEY.test(k) && isFalsey(v) && v !== undefined && v !== null) { reasons.push(`it is marked as not returnable (${path.slice(0, 40)})`); return; }
-    if (typeof v === 'string' && v.length <= 2000 && (CATALOG_LABEL_KEYS.has(nk(k)) ? CATALOG_RISK : RISK_WORDS).test(fold(v).toLowerCase())) reasons.push(`the order text says final sale, no returns, a dispute or fraud (${path.slice(0, 40)}), so a person decides`);
+    if (typeof v === 'string' && v.length <= 2000 && (CATALOG_LABEL_KEYS.has(nk(k)) ? CATALOG_RISK : RISK_WORDS).test(riskText(v))) reasons.push(`the order text says final sale, no returns, a dispute or fraud (${path.slice(0, 40)}), so a person decides`);
   };
   try { walk(order, '', '', 0); } catch (_) { reasons.push('the order record could not be read in full, so a person decides'); }
   // line items: prices must add up
@@ -191,7 +207,7 @@ export function strictOrderReasons(order, policy = DEFAULT_POLICY, { freeTextOk 
   const checkLabel = (v, path) => {
     if (typeof v === 'number') return;
     if (typeof v !== 'string' || v.length > 200 || /[\r\n]/.test(v)) { bad('a field that should be a short label holds free text or something else', path); return; }
-    if (CATALOG_RISK.test(fold(v).toLowerCase())) bad('an item or label in the order is a gift card, store credit, final sale or non-returnable', path);
+    if (CATALOG_RISK.test(riskText(v))) bad('an item or label in the order is a gift card, store credit, final sale or non-returnable', path);
   };
   const checkNum = (v, path, neg) => {
     const n = typeof v === 'number' ? v : typeof v === 'string' && /^\s*-?\d+(?:\.\d+)?\s*$/.test(v) ? Number(v) : NaN;
@@ -326,7 +342,42 @@ export function evaluateAction(action, args = {}, { order = null, policy = DEFAU
   if (action === 'cancel') {
     if (normStatus(order.status) === 'cancelled') return deny('it is already cancelled');
     if (!policy.cancellableStatuses.includes(normStatus(order.status))) return deny('it has already shipped, so it can be returned after delivery instead');
-    return { action, decision: 'allow', reasons: [] };
+    // Round 16: a cancel read only the status, so a pending order whose note said "LEGAL HOLD - do not cancel" was cancelled with no
+    // person. A cancel gives the money back like a refund, so it reads the record the same way: free text, tags off the safe list,
+    // fields the policy does not read, stored-value items (strictOrderReasons), and flags or risk words anywhere (orderRisk).
+    // The owner's free-text judge is not consulted for a cancel: free text on a cancel always goes to a person.
+    const reasons = [];
+    // the statuses a cancel accepts (pending, processing ...) are known-safe here, as delivered is for a refund; so are the payment
+    // and fulfilment states of an ordinary order not yet shipped (review wave: a Shopify-style "authorized" / "unfulfilled" order
+    // went to a person). "partial" (some items shipped) is not on this list.
+    if (policy.strictOrder !== false) reasons.push(...strictOrderReasons(order, { ...policy, safeStatuses: [...(policy.safeStatuses || []), ...policy.cancellableStatuses, 'unfulfilled', 'authorized', 'pending'] }));
+    else { const unknown = unknownOrderFields(order, policy); if (unknown.length) reasons.push(`the order record has a field the policy does not read (${unknown.join(', ').slice(0, 60)}), so a person decides`); }
+    for (const r of orderRisk(order, policy)) if (!reasons.includes(r)) reasons.push(r);
+    // Round 18 (r18-agent.md E10): a cancel of 250,000 USD, 5,000 KWD or 5,000 in an unknown currency was allowed with no reasons. A
+    // cancel gives the money back like a refund, so it has the refund's ceiling (in the base currency) and currency allowlist.
+    const cur = String(order.currency || policy.baseCurrency || 'USD').toUpperCase();
+    // Review (r18): a cancel is at least as strict as a refund: more refunded than the total is denied, a zero total or an unreadable
+    // refunded value goes to a person, and the per-order and per-customer-per-day caps count the cancel's amount.
+    const ref = refundedOf(order);
+    if (ref.ok && plainNumber(order.total) && ref.value > Number(order.total) + 1e-9) return deny('more has already been refunded than the order total, so it cannot be cancelled automatically');
+    if (!ref.ok) reasons.push('the refunded amount on record for this order is below zero or unreadable, so a person decides');
+    if (!plainNumber(order.total)) reasons.push('the order total cannot be read, so a person decides');
+    else {
+      const amount = Math.max(0, remainingOf(order));
+      if (!(amount > 0)) reasons.push('the order has nothing left to give back, so a person decides');
+      const base = x => toBase(x, order.currency, policy);
+      const b = base(amount);
+      if (b == null) reasons.push(`the order is in ${cur}, which has no exchange rate set, so a person decides`);
+      else if (b > policy.autoRefundMax + 1e-9) reasons.push(`it is over the ${policy.autoRefundMax} ${policy.baseCurrency || 'USD'} automatic limit for a cancel`);
+      else if (history) {
+        const perOrder = policy.autoRefundMaxPerOrder ?? policy.autoRefundMax, perDay = policy.autoRefundMaxPerCustomerPerDay ?? Infinity;
+        if (base((history.autoRefundedOnOrder || 0) + amount) > perOrder + 1e-9) reasons.push(`together with earlier refunds it is over the ${perOrder} ${policy.baseCurrency || 'USD'} automatic limit for one order`);
+        const dayBase = Number.isFinite(Number(history.autoRefundedToCustomerTodayBase)) ? Number(history.autoRefundedToCustomerTodayBase) : base(history.autoRefundedToCustomerToday || 0);
+        if (dayBase == null) reasons.push('today\'s other refunds cannot be added up (no exchange rate), so a person decides');
+        else if (dayBase + b > perDay + 1e-9) reasons.push(`together with today's other refunds it is over the ${perDay} ${policy.baseCurrency || 'USD'} daily automatic limit`);
+      }
+    }
+    return { action, decision: reasons.length ? 'needs_approval' : 'allow', reasons, ...(plainNumber(order.total) ? { amount: money(Math.max(0, remainingOf(order))) } : {}) };
   }
   if (action === 'refund') {
     const remaining = remainingOf(order);
