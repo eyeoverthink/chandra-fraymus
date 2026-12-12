@@ -56,6 +56,17 @@ export const RULES = [
     'Serve files by exact name from a public folder only; remove directory indexes.', ['exposure']),
   R('express/missing-auth', 'high', 'CWE-306', 'MissingAuth', 'An Express route that writes data has no authentication middleware in its chain.',
     'Put an authentication middleware in the route chain or mount the router behind one, and check the caller owns the object.', ['auth']),
+  // round 25 (ruling 1 and 3): authorization by tenant, CSRF, uploads, weak tokens, secret compares
+  R('express/tenant-from-request', 'high', 'CWE-639', 'TenantFromRequest', 'A signed-in route takes the tenant (clinic, organisation, account) id from the request instead of the verified caller.',
+    'Take the tenant from the signed-in caller (req.user.clinicId) and put it in every query; never trust a tenant id from the query, path or body.', ['auth']),
+  R('express/csrf', 'high', 'CWE-352', 'CrossSiteRequestForgery', 'A route that changes data recognises its caller by a cookie session and checks no CSRF token (and the cookie is not SameSite=strict).',
+    'Check a CSRF token on every state-changing request (csrf-csrf, csrf-sync, lusca) or set the session cookie to SameSite=strict; prefer bearer tokens for APIs.', ['auth']),
+  R('js/unsafe-upload', 'high', 'CWE-434', 'UnsafeFileUpload', 'A file upload has no type or size limit, keeps the caller’s file name, or stores files in a folder the web server serves.',
+    'Store uploads outside the web root (or in memory / object storage), name them with a random id, allow-list types with fileFilter and set limits.fileSize.', ['filesystem']),
+  R('js/weak-random', 'high', 'CWE-338', 'WeakRandomToken', 'A token, secret, reset or invite code is made with Math.random(), which is predictable.',
+    'Use crypto.randomBytes(32).toString("hex") or crypto.randomUUID() for anything a caller must not guess.', ['crypto']),
+  R('js/insecure-secret-compare', 'high', 'CWE-697', 'InsecureSecretCompare', 'A request value is compared with a secret from the environment with == / != (passes when the variable is unset) or a timing-unsafe ===.',
+    'Refuse to start when the secret is unset, and compare with crypto.timingSafeEqual on equal-length buffers.', ['auth']),
   R('deps/vulnerable-dependency', 'high', 'CWE-1104', 'VulnerableDependency', 'A locked dependency version matches an entry in the bundled advisory snapshot.',
     'Upgrade to the fixed version listed in the finding. The snapshot is partial and offline: also run npm audit.', ['dependencies']),
   // round 19: TLS facts, IaC, templates, git history
