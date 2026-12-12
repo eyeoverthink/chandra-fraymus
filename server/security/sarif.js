@@ -3,9 +3,18 @@ import { RULES, RULE_BY_ID, SEVERITY_SCORE, SEVERITY_LEVEL } from './rules.js';
 
 export const SARIF_SCHEMA = 'https://json.schemastore.org/sarif-2.1.0.json';
 
-export function toSarif(findings, { root = '', version = '1.0.0', startedAt, endedAt, notes = [], extraRuns = [], skipped = [] } = {}) {
-  const ruleIndex = new Map(RULES.map((r, i) => [r.id, i]));
-  const rules = RULES.map(r => ({
+// Round 26 (ruling 3): entry points that are not cleared (scan.js entryResultsOf), each a result with its HIPAA tags
+const HIPAA_TAGS = ['HIPAA-164.312(a)(1)', 'HIPAA-164.312(d)'];
+export const ENTRY_RULES = [
+  { id: 'chandra/entry-gap', severity: 'high', cwe: 'CWE-862', name: 'EntryPointGap', short: 'An entry point reaches protected data with no gate that always runs, or with a role, tenant or identity problem.', help: 'Put an authentication gate on its path that always runs, and take roles and tenants from the verified caller.' },
+  { id: 'chandra/entry-authz-unknown', severity: 'high', cwe: 'CWE-639', name: 'EntryPointAuthzUnknown', short: 'A signed-in caller names a record by id and nothing ties that record to the caller: authorization not assessed.', help: 'Scope the lookup to the caller (a where-term on its id or tenant) or refuse first with an ownership or role check.' },
+  { id: 'chandra/entry-unassessed', severity: 'medium', cwe: 'CWE-862', name: 'EntryPointUnassessed', short: 'An entry point the scanner could not assess (unknown or unmodelled): access control there is not assessed.', help: 'Check this entry point by hand, or restructure it so the gate on its path can be read.' },
+].map(r => ({ ...r, tags: ['security', r.cwe, 'auth', ...HIPAA_TAGS] }));
+
+export function toSarif(findings, { root = '', version = '1.0.0', startedAt, endedAt, notes = [], extraRuns = [], skipped = [], entries = [] } = {}) {
+  const ALL = [...RULES, ...ENTRY_RULES];
+  const ruleIndex = new Map(ALL.map((r, i) => [r.id, i]));
+  const rules = ALL.map(r => ({
     id: r.id,
     name: r.name,
     shortDescription: { text: r.short },
@@ -35,6 +44,16 @@ export function toSarif(findings, { root = '', version = '1.0.0', startedAt, end
       properties: { severity: sev, 'security-severity': String(SEVERITY_SCORE[sev]), ...(f.tier ? { tier: f.tier, likelySafeBecause: f.likelySafeBecause, originalSeverity: f.originalSeverity } : {}), ...(f.downgradedBecause ? { downgradedBecause: f.downgradedBecause } : {}), ...(f.properties || {}) },
     };
   });
+  for (const e of entries) {
+    const rule = ENTRY_RULES.find(r => r.id === e.ruleId); if (!rule) continue;
+    const sev = e.severity || rule.severity;
+    results.push({
+      ruleId: e.ruleId, ruleIndex: ruleIndex.get(e.ruleId), level: SEVERITY_LEVEL[sev], message: { text: e.message },
+      locations: [{ physicalLocation: { artifactLocation: { uri: e.file, uriBaseId: '%SRCROOT%' }, region: { startLine: Math.max(1, Number(e.line) || 1), startColumn: 1 } } }],
+      partialFingerprints: { primaryLocationLineHash: fingerprint({ ruleId: e.ruleId, file: e.file, snippet: `${e.state}:${e.message.split(':')[0]}` }) },
+      properties: { severity: sev, 'security-severity': String(SEVERITY_SCORE[sev]), entryState: e.state, tags: rule.tags, hipaa: ['164.312(a)(1)', '164.312(d)'] },
+    });
+  }
   const run = {
     tool: { driver: { name: 'chandra-security-scan', version, informationUri: 'https://github.com/eyeoverthink/chandra-fraymus', rules } },
     originalUriBaseIds: { '%SRCROOT%': { uri: root ? `file:///${String(root).replace(/\\/g, '/').replace(/^\/+/, '')}/` : 'file:///' } },
