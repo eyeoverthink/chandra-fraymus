@@ -71,7 +71,7 @@ test('el / cs site with no English: the preview builds, and publish lists each l
   const s = await spec({ ...NAFPLIO, locales: ['el', 'cs'] });
   const b = await buildSite(clone(s), { outDir: join(ROOT, 'elcs', 'site'), baseDir: join(ROOT, `img-${n - 1}`) });
   assert.ok(b.pages.length >= 4);
-  assert.match(readFileSync(join(ROOT, 'elcs', 'site', 'el', 'index.html'), 'utf8'), /<span lang="en" dir="ltr">\[EN\] /, 'English starter text is marked, never silent');
+  assert.match(readFileSync(join(ROOT, 'elcs', 'site', 'el', 'index.html'), 'utf8'), /<span lang="en" dir="ltr">[^<\[]/, 'English starter text is marked (lang="en", round 21: no "[EN]"), never silent');
   const probs = publishProblems(s);
   for (const l of ['el', 'cs']) {
     const p = probs.find(x => x.startsWith(`locale "${l}": `) && /untranslated starter string/.test(x));

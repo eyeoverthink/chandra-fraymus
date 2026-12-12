@@ -178,7 +178,7 @@ test('3 brief text is filed under the language it is written in: the English tag
   const en = read(out, 'en/index.html');
   assert.match(en, /<h1 id="h-top">Hot springs, cedar baths and kaiseki in Hakone\.<\/h1>/);
   assert.doesNotMatch(en, /\[JA\]/);
-  assert.match(read(out, 'ja/index.html'), /<span lang="en" dir="ltr">\[EN\] Hot springs/, 'the Japanese page marks the English run as English');
+  assert.match(read(out, 'ja/index.html'), /<span lang="en" dir="ltr">Hot springs/, 'the Japanese page marks the English run as English');
   // the tatami room is kept
   assert.match(read(out, 'en/rooms/index.html'), /Tatami room/);
 });

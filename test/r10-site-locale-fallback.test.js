@@ -27,7 +27,9 @@ const htmlLang = h => /<html lang="([^"]+)"/.exec(h)?.[1];
 
 test('R10: the German page holding French stand-in text says so (marked spans + data-locale-fallback), and is not the site default', () => {
   const de = read('da/index.html');
-  assert.match(de, /\[FR\]/, 'the probe: the Danish page does hold French text (no model ran)');
+  // round 21: the stand-in text carries no "[FR]" marker; its lang="fr" span is how the page says it is French
+  assert.match(de, /<span lang="fr" dir="ltr">/, 'the probe: the Danish page does hold French text (no model ran)');
+  assert.doesNotMatch(de, /\[FR\]/);
   assert.equal(htmlLang(de), 'da', 'the page keeps its locale; the French stand-in text is marked in place');
   assert.match(de, /lang="fr"/, 'the stand-in text carries lang="fr"');
   assert.match(de, /<meta name="fraymus-locale-fallback" content="da:fr">/);
@@ -65,6 +67,6 @@ test('R17: with German starter copy the German page is German (no French stand-i
   const out3 = join(ROOT, 'site3'); await buildSite(s3, { outDir: out3, baseDir: join(ROOT, 'img3') });
   const de = readFileSync(join(out3, 'de/index.html'), 'utf8');
   assert.equal(htmlLang(de), 'de');
-  assert.ok(!/fraymus-locale-fallback/.test(de) && !/\[FR\]/.test(de));
+  assert.ok(!/fraymus-locale-fallback/.test(de) && !/\[FR\]/.test(de) && !/<span lang="fr"/.test(de));
   assert.match(de, /Versorgung in Ihrer Nähe/);
 });

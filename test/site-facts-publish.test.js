@@ -69,7 +69,7 @@ test('1 CMS: review list shows sample facts; publish refuses (409); an edit or a
   const review = getSite(slug).review;
   const ph = review.filter(r => r.kind === 'placeholder');
   assert.ok(ph.some(r => r.collection === 'clinics' && r.fields.includes('hours')), JSON.stringify(ph));
-  await assert.rejects(publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && /publish blocked/.test(e.message) && e.problems.length === ph.length);
+  await assert.rejects(publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && /publish blocked/i.test(e.message) && e.problems.length === ph.length);
   // a person edits Downtown's hours: that field stops being a sample (saveItem compares with what was stored)
   const site = getSite(slug);
   const dt = site.collections.clinics.find(c => c.id === 'downtown').data;
@@ -132,7 +132,9 @@ test('4 no model: the preview builds with untranslated strings marked [EN]; only
   assert.deepEqual(aur.spec.brand.tagline.fr, { text: 'Three houses on the Mediterranean, kept like homes.', needsTranslation: true, from: 'en' });
   assert.equal(aBuild.translations.needsTranslation, aur.report.needsTranslation);
   const fr = read(AOUT, 'fr/index.html');
-  assert.match(fr, /<h1[^>]*><span lang="en" dir="ltr">\[EN\] Three houses on the Mediterranean/);
+  // round 21: the fallback is the English text itself (lang="en"), with no "[EN]" marker in built output
+  assert.match(fr, /<h1[^>]*><span lang="en" dir="ltr">Three houses on the Mediterranean/);
+  assert.doesNotMatch(fr, /\[EN\]/);
   assert.match(fr, /class="wrap preview-banner"[^>]*>.*texte\(s\) de cette page sont affichés en anglais/s);
   const pp = publishProblems(aur.spec);
   assert.ok(pp.some(p => /have no "fr" text yet and are shown in "en".*Fix: type the fr text for each in the Site CMS.*or start the model pool/.test(p)), pp.join('\n'));
