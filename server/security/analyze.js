@@ -1334,6 +1334,22 @@ export function analyzeSource(relPath, text, opts = {}) {
     if (!secret && /checksum|\.md5\b|etag|fingerprint|cache[-_ ]?key|dedup/i.test(`${lineCode} ${relPath.split('/').pop()} ${fnName}`)) suppress('js/weak-hash', m.index, `${label} is a weak hash.`, `${label} is used as a file checksum or cache key on this line, not to protect a secret`);
     else push('js/weak-hash', m.index, secret ? `${label} hashes a secret, credential or patient value here; it is fast to brute-force (use bcrypt/scrypt/argon2 for secrets, SHA-256 or HMAC for integrity).` : `${label} is a weak hash.`, secret ? { severity: 'medium' } : {});
   });
+  // round 24 (ruling 4): the literal behind a secret expression: `'lit'`, `process.env.K || 'lit'` (or ??), or a name
+  // this file declares as one of those. { value, fallback, name, at } or null. An empty fallback is not a secret.
+  const secretLiteral = (t) => { const x = String(t).trim().match(/^(['"`])((?:(?!\1).)*)\1$/s); return x && !/\$\{/.test(x[2]) ? x[2] : null; };
+  const secretFallback = (t) => { const x = String(t).trim().match(/^(?:process\s*\.\s*env(?:\s*\.\s*[\w$]+|\s*\[[^\]]+\])|[A-Za-z_$][\w$.]*)\s*(?:\|\||\?\?)\s*(['"`])((?:(?!\1).)*)\1$/s); return x && !/\$\{/.test(x[2]) && x[2].length ? x[2] : null; };
+  const secretValue = (t0) => {
+    const t = String(t0).trim();
+    const fb = secretFallback(t); if (fb != null) return { value: fb, fallback: true, name: null, at: null };
+    if (!/^[A-Za-z_$][\w$]*$/.test(t)) return null;
+    for (const d of code.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+${t.replace(/\$/g, '\\$')}\s*(?::[^=;\n]+)?=\s*([^;\n]+)`, 'g'))) {
+      if (mask[d.index]) continue;
+      const lit = secretLiteral(d[1]); if (lit) return { value: lit, fallback: false, name: t, at: d.index };
+      const f = secretFallback(d[1]); if (f != null) return { value: f, fallback: true, name: t, at: d.index };
+      return null;
+    }
+    return null;
+  };
   // JWT
   { const re = /algorithms?\s*:\s*\[?[^\]\n;]*['"]none['"]/gi; let m;
     while ((m = re.exec(code))) push('jwt/none-algorithm', m.index, 'The "none" algorithm is accepted.'); }
@@ -1347,6 +1363,13 @@ export function analyzeSource(relPath, text, opts = {}) {
       if (lit && !/\$\{/.test(lit[2])) {
         if (lit[2].length < 32) push('jwt/weak-secret', m.index, `JWT secret is a ${lit[2].length}-character literal.`);
         else push('js/hardcoded-secret', m.index, 'JWT secret is a string literal.');
+      } else {
+        // round 24 (ruling 4): `process.env.K || 'secret'`, or a constant that holds a literal or a literal fallback
+        const s = secretValue(code.slice(secretArg.start, secretArg.end));
+        if (s) {
+          const what = `JWT ${isVerify ? 'verification' : 'signing'} secret${s.name ? ` ${s.name}` : ''} ${s.fallback ? `falls back to a ${s.value.length}-character string literal when the environment variable is unset` : `is a ${s.value.length}-character string literal`}`;
+          push(s.value.length < 32 ? 'jwt/weak-secret' : 'js/hardcoded-secret', s.at ?? m.index, `${what}.`);
+        }
       }
     }
     if (/^jws\./.test(m[0]) && isVerify) push('jwt/no-algorithm-pin', m.index, 'jws.verify reads the algorithm from the token header.');
@@ -1379,7 +1402,11 @@ export function analyzeSource(relPath, text, opts = {}) {
     const a = c.args[0]; if (!a) return;
     const t = code.slice(a.start, a.end).trim();
     const lit = t.match(/^(['"`])((?:(?!\1).)*)\1$/s) || t.match(/secret\s*:\s*(['"`])((?:(?!\1).)*)\1/s);
-    if (lit && lit[2].length >= 3 && !/\$\{/.test(lit[2])) push('js/hardcoded-secret', m.index, 'Cookie/session signing secret is a string literal.');
+    if (lit && lit[2].length >= 3 && !/\$\{/.test(lit[2])) { push('js/hardcoded-secret', m.index, 'Cookie/session signing secret is a string literal.'); return; }
+    // round 24 (ruling 4): a secret that falls back to a literal, or a constant holding a literal or a literal fallback
+    const sec = t.match(/^\{[\s\S]*?\bsecret\s*:\s*([^,}\n]+)/) || (/^\{/.test(t) ? null : [null, t]);
+    const s = sec ? secretValue(sec[1]) : null;
+    if (s && s.value.length >= 3) push('js/hardcoded-secret', s.at ?? m.index, `Cookie/session signing secret ${s.fallback ? 'falls back to a string literal when the environment variable is unset' : 'is a string literal'}${s.name ? ` (${s.name})` : ''}.`);
   });
 
   // round 19 (mono M6): request input passed to a function in ANOTHER scanned file (a workspace package, a helper module)
