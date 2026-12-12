@@ -12,6 +12,9 @@
 //  3. bindings: every decision binds to the enclosing route's code hash (handler, helpers, middleware), never one line;
 //     the approvals export records the repository's identity and the CLI refuses it for another repository (exit 2);
 //     a scan that analysed 0 files exits 2.
+// Round 29 (ruling 1) changed how a Google sign-off counts: its account must be bound to a named person
+// (GOOGLE_OIDC_SIGNERS), and two Google sign-offs carried in by one admin are one lineage. These tests bind every sub
+// they use, and carry each Google account in through a token of its own (test/security-r29.test.js covers the rules).
 // Every fixture is my own text. Fake secrets are built when the file loads. Fixture repos are written under
 // CHANDRA_DATA_DIR when set.
 import { test, after } from 'node:test';
@@ -104,9 +107,16 @@ const findingsOf = async (root) => (await (await call('GET', `/api/security/find
 const summaryOf = async (root) => (await (await call('GET', `/api/security/findings?root=${encodeURIComponent(root)}`)).json()).summary;
 const status = (token, fp, st, note, extra = {}) => call('POST', `/api/security/findings/${fp}/status`, { token, body: { status: st, note, ...extra } });
 const approve = (token, body) => call('POST', '/api/security/findings/public-entries/approve', { token, body });
-const nonceFor = async (body) => { const r = await call('POST', '/api/security/findings/google/nonce', { body }); assert.equal(r.status, 201, await r.clone().text()); return (await r.json()).nonce; };
-const googleStatus = async (fp, st, note, claims) => { const nonce = await nonceFor({ kind: 'status', fingerprint: fp, status: st }); return status(BOOT, fp, st, note, { googleIdToken: idToken({ nonce, ...claims }), googleNonce: nonce }); };
-const googleApprove = async (root, id, note, claims) => { const nonce = await nonceFor({ kind: 'public-entry', root, id }); return approve(BOOT, { root, id, note, googleIdToken: idToken({ nonce, ...claims }), googleNonce: nonce }); };
+const nonceFor = async (body, token) => { const r = await call('POST', '/api/security/findings/google/nonce', { body, token }); assert.equal(r.status, 201, await r.clone().text()); return (await r.json()).nonce; };
+// round 29: every sub these tests sign with is bound to a person, and each is carried in by a token of its own
+const SUB_PEOPLE = { 'g-sub-a': 'Ann Reviewer 28', 'g-sub-b': 'Ben Reviewer 28', 'g-sub-c': 'Cara Reviewer 28', 'g-first': 'Fay First 28', 'g-third': 'Tom Third 28', 'g-sub-x': 'Xan Reviewer 28', 'g-sub-y': 'Yu Reviewer 28', 'g-bind-1': 'Una Binder 28', 'g-bind-2': 'Duo Binder 28' };
+const prevSigners = process.env.GOOGLE_OIDC_SIGNERS;
+process.env.GOOGLE_OIDC_SIGNERS = Object.entries(SUB_PEOPLE).map(([sub, p]) => `${sub}=${p}`).join(';');
+after(() => { if (prevSigners === undefined) delete process.env.GOOGLE_OIDC_SIGNERS; else process.env.GOOGLE_OIDC_SIGNERS = prevSigners; });
+const carriers = new Map();
+const carrierFor = async (sub) => { if (!carriers.has(sub)) carriers.set(sub, await mintOk(`Carrier of ${sub} 28`)); return carriers.get(sub); };
+const googleStatus = async (fp, st, note, claims) => { const c = await carrierFor(claims.sub); const nonce = await nonceFor({ kind: 'status', fingerprint: fp, status: st }, c); return status(c, fp, st, note, { googleIdToken: idToken({ nonce, ...claims }), googleNonce: nonce }); };
+const googleApprove = async (root, id, note, claims) => { const c = await carrierFor(claims.sub); const nonce = await nonceFor({ kind: 'public-entry', root, id }, c); return approve(c, { root, id, note, googleIdToken: idToken({ nonce, ...claims }), googleNonce: nonce }); };
 const exportFile = async (root) => { const ex = await call('POST', '/api/security/findings/approvals/export', { body: { root } }); assert.equal(ex.status, 201, await ex.clone().text()); const doc = await ex.json(); const file = join(SCRATCH, `approvals-${n++}.json`); writeFileSync(file, JSON.stringify(doc)); return { doc, file }; };
 
 // ── fixtures ────────────────────────────────────────────────────────────────────────────────────────────────────────
