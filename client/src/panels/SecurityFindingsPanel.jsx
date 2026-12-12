@@ -135,7 +135,7 @@ function Detail({ fp, onChanged }) {
           Status: <b style={{ color: statusMeta(f.status).color }}>{statusMeta(f.status).label}</b>
           {f.statusAt ? <> — set by {whoLabel(f.statusBy, f.statusVia)} {relTime(f.statusAt)}{f.statusNote ? <>: “{f.statusNote}”</> : null}</> : null}
         </div>
-        {reviewLabel(f) && <div style={{ fontSize: 12, color: f.reviewState === 'pending' ? '#fbbf24' : '#86efac', marginBottom: 6 }} data-testid="review-state">{reviewLabel(f)}</div>}
+        {reviewLabel(f) && <div style={{ fontSize: 12, color: f.reviewState === 'pending' || f.ciApplies === false ? '#fbbf24' : '#86efac', marginBottom: 6 }} data-testid="review-state">{reviewLabel(f)}</div>}
         <div style={{ ...muted, marginBottom: 6 }}>What is this finding?</div>
         <div role="radiogroup" aria-label="Finding status" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
           {STATUS_ORDER.map(s => (

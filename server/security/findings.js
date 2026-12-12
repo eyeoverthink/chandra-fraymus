@@ -12,7 +12,7 @@
 // PLAIN holds a plain-language explanation of every rule for people who are not engineers.
 import { randomUUID, randomBytes, createHash, sign as cryptoSign } from 'node:crypto';
 import { signingKey } from '../fleet/receipts.js';
-import { APPROVALS_SPEC, canonicalJson, findingKey } from './approvals-file.js';
+import { APPROVALS_SPEC, canonicalJson, findingKey, ciDecision } from './approvals-file.js';
 import { Worker } from 'node:worker_threads';
 import { resolve } from 'node:path';
 import { db } from '../db.js';
@@ -75,6 +75,9 @@ db.exec(`UPDATE scan_findings SET review_state = 'one-lineage', lineage_why = CO
 // lineage: it stays listed, labelled, and counted until a bound, independent person confirms
 db.exec(`UPDATE scan_findings SET review_state = 'one-lineage', lineage_why = COALESCE(lineage_why, '${ONE_LINEAGE}: confirmed before round 29 through a Google account that no named person was bound to') WHERE review_state = 'confirmed'
   AND ((status_google IS NOT NULL AND status_google NOT LIKE '%"person":%') OR (confirmed_google IS NOT NULL AND confirmed_google NOT LIKE '%"person":%'))`);
+// round 29 (ruling 3): when each folder's approvals were last exported for CI (a decision made later is not in CI yet)
+db.exec('CREATE TABLE IF NOT EXISTS scan_approval_exports (root TEXT NOT NULL, at INTEGER NOT NULL, scan_id TEXT, by TEXT)');
+db.exec('CREATE INDEX IF NOT EXISTS scan_approval_exports_root ON scan_approval_exports (root, at)');
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -200,9 +203,34 @@ const err = (msg, status = 400) => Object.assign(new Error(msg), { status });
 export function fingerprintOf(root, f, occurrence = 0) {
   return createHash('sha256').update(`${normRoot(root)}|${f.ruleId}|${f.file}|${String(f.snippet || '').replace(/\s+/g, ' ').trim()}${occurrence ? `|#${occurrence}` : ''}`).digest('hex').slice(0, 20);
 }
+/** Round 29 (ruling 3): when this folder's approvals were last exported for CI (memoised; updated by exportApprovals). */
+const exportedAt = new Map();
+function lastExportAt(root) {
+  const k = normRoot(root);
+  if (!exportedAt.has(k)) exportedAt.set(k, db.prepare('SELECT MAX(at) AS at FROM scan_approval_exports WHERE root = ?').get(k)?.at ?? null);
+  return exportedAt.get(k);
+}
+export const NOT_IN_CI = 'confirmed on dashboard; not applied in CI';
+/**
+ * Round 29 (ruling 3): does CI apply this triage decision? null for an open or fixed finding, or one still pending.
+ * Otherwise { applies, why }: the same rule the CLI uses (approvals-file.js ciDecision), and a decision made after the
+ * last export is not in CI until approvals are exported again.
+ */
+function ciStateOf(r) {
+  if (r.status !== 'accepted_risk' && r.status !== 'false_positive') return null;
+  if (r.review_state === 'pending' || r.review_state === 'one-lineage') return null;
+  const needsTwo = SERIOUS.has(r.severity) || SERIOUS.has(r.original_severity) || r.present === 2;
+  const cd = ciDecision({ kind: 'finding', needsTwo, independent: needsTwo ? r.review_state === 'confirmed' : null, signers: [r.status_by, ...(r.confirmed_by ? [r.confirmed_by] : [])] });
+  if (!cd.ok) return { applies: false, why: `${NOT_IN_CI}: ${cd.why}` };
+  const last = lastExportAt(r.root), decided = Math.max(r.status_at || 0, r.confirmed_at || 0);
+  if (last == null || last < decided) return { applies: false, why: `${NOT_IN_CI} until approvals are exported again (${last == null ? 'they were never exported for this folder' : 'the last export is older than this decision'})` };
+  return { applies: true, why: null };
+}
 function view(r) {
   if (!r) return null;
   const rule = RULE_BY_ID.get(r.rule_id);
+  const ci = ciStateOf(r);
+  const baseLabel = r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '';
   return {
     fingerprint: r.fingerprint, root: r.root, ruleId: r.rule_id, ruleName: rule?.name || r.rule_id, cwe: rule?.cwe || null, severity: r.severity,
     file: r.file, line: r.line, message: r.message, snippet: safeSnippet(r.rule_id, r.snippet), tier: r.tier || 'primary', advisory: isAdvisory({ ruleId: r.rule_id, message: r.message, tier: r.tier }), likelySafeBecause: r.tier === LIKELY_SAFE ? r.tier_reason : null, originalSeverity: r.original_severity || r.severity, help: rule?.help || null, plain: plainOf(r.rule_id) || GENERIC,
@@ -212,7 +240,8 @@ function view(r) {
     statusGoogle: jsonOf(r.status_google), confirmedGoogle: jsonOf(r.confirmed_google),
     independent: r.review_state === 'confirmed' ? true : r.review_state === 'one-lineage' ? false : null,
     lineageLabel: r.review_state === 'one-lineage' ? ONE_LINEAGE : null, lineageWhy: r.review_state === 'one-lineage' ? (r.lineage_why || ONE_LINEAGE) : null,
-    reviewLabel: r.review_state === 'one-lineage' ? `${ONE_LINEAGE}: ${r.status_by || 'one admin'} and ${r.confirmed_by || 'a second admin'} signed it, but ${String(r.lineage_why || '').replace(`${ONE_LINEAGE}: `, '') || 'they are one administrator lineage'}. It stays in the open count until someone independent of that lineage (a Google-verified signer) confirms` : r.review_state === 'pending' ? (r.status === 'fixed' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} says it is fixed; it stays in the open count until a rescan that covers ${r.file} no longer finds it, or a different named admin confirms` : `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different named admin confirms`) : r.review_state === 'rescan-verified' ? `a rescan that covered ${r.file} no longer finds it` : r.review_state === 'confirmed' ? `confirmed by ${r.confirmed_by} after ${r.status_by} asked` : '',
+    reviewLabel: r.review_state === 'one-lineage' ? `${ONE_LINEAGE}: ${r.status_by || 'one admin'} and ${r.confirmed_by || 'a second admin'} signed it, but ${String(r.lineage_why || '').replace(`${ONE_LINEAGE}: `, '') || 'they are one administrator lineage'}. It stays in the open count until someone independent of that lineage (a Google-verified signer) confirms` : r.review_state === 'pending' ? (r.status === 'fixed' ? `${PENDING_LABEL}: ${r.status_by || 'one admin'} says it is fixed; it stays in the open count until a rescan that covers ${r.file} no longer finds it, or a different named admin confirms` : `${PENDING_LABEL}: ${r.status_by || 'one admin'} asked for this; it stays in the open count until a different named admin confirms`) : r.review_state === 'rescan-verified' ? `a rescan that covered ${r.file} no longer finds it` : ci && !ci.applies ? `${baseLabel ? `${baseLabel}; ` : ''}${ci.why}` : baseLabel,
+    ciApplies: ci ? ci.applies : null, ciNote: ci && !ci.applies ? ci.why : null,
     counted: !!r.present && (r.status === 'open' || r.review_state === 'pending' || r.review_state === 'one-lineage'),
     gonePending: r.present === 2,
     goneLabel: r.present === 2 ? 'not present in the last scan only because a sanitizer now ranks the line likely safe: it stays counted until two different named admins close it' : '',
@@ -770,5 +799,8 @@ export function exportApprovals(root, { by = 'local-operator', at = now() } = {}
   const body = { spec: APPROVALS_SPEC, root: normRoot(root), repo: cov?.repo ?? null, scanId: run.id, exportedBy: String(by).slice(0, 120), exportedAt: new Date(at).toISOString(), entries };
   const kp = signingKey();
   const signature = cryptoSign(null, Buffer.from(canonicalJson(body)), kp.privateKey).toString('hex');
+  // round 29 (ruling 3): decisions made after this are not in CI until the next export, and the dashboard says so
+  db.prepare('INSERT INTO scan_approval_exports (root, at, scan_id, by) VALUES (?, ?, ?, ?)').run(normRoot(root), at, run.id, String(by).slice(0, 120));
+  exportedAt.set(normRoot(root), Math.max(at, exportedAt.get(normRoot(root)) ?? 0));
   return { body, signature, publicKeyHex: kp.publicKeyHex, alg: 'Ed25519', verify: `node scripts/security-scan.mjs <folder> --approvals <this file> --approvals-key ${kp.publicKeyHex}` };
 }

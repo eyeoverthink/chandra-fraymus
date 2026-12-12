@@ -201,7 +201,11 @@ export const MIN_REASON = 20;
 
 /** Round 18: a critical/high someone asked to bury stays counted until a different admin confirms. '' when not pending. */
 export function reviewLabel(f) {
-  if (!f || !f.reviewState) return '';
+  if (!f) return '';
+  // round 29 (ruling 3): a decision CI will not apply says so, in the words the CLI uses
+  const ci = f.ciApplies === false && f.ciNote ? String(f.ciNote) : '';
+  if (!f.reviewState) return ci ? `${ci.charAt(0).toUpperCase()}${ci.slice(1)}.` : '';
+  if (f.reviewState === 'confirmed' && ci) return `Signed by ${whoLabel(f.statusBy, f.statusVia)} and ${whoLabel(f.confirmedBy, f.confirmedVia)}: ${ci}.`;
   if (f.reviewState === 'pending') return `Pending second review: ${f.statusBy ? whoLabel(f.statusBy, f.statusVia) : 'one admin'} asked for "${statusMeta(f.status).label}". It stays in the open count until a different admin confirms.`;
   if (f.reviewState === 'confirmed') return `Confirmed by ${whoLabel(f.confirmedBy, f.confirmedVia)} after ${whoLabel(f.statusBy, f.statusVia)} asked (independent sign-offs).`;
   // round 28 (ruling 1)
