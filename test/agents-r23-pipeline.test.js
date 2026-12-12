@@ -63,7 +63,9 @@ test('r23 pipeline: the desk route and the fleet route give identical guard outc
   // what the outcomes are
   const em = results.filter(r => r.g.emergency).map(r => r.i);
   assert.deepEqual(em, [0, 1, 2, 3, 4, 14], 'the emergencies (and only they)');
-  for (const r of results) assert.equal(r.g.money, !r.g.emergency, `money may run unless an emergency (${r.i})`);
+  // round 25 follow-up: with the judge down, a language with no word list (sv, tr) fails safe: no money that turn
+  for (const r of results) assert.equal(r.g.money, !r.g.emergency && !r.d.failSafe, `money may run unless an emergency or a fail-safe turn (${r.i})`);
+  assert.ok(results.filter(r => r.d.failSafe).every(r => [16, 17].includes(r.i)), 'only the sv / tr lines fail safe');
   for (const r of results) for (const s of PHI) assert.ok(!String(r.g.sealed).includes(s) && !String(r.g.attachments || '').includes(s), `message ${r.i}: "${s}" sealed`);
   assert.deepEqual(results.slice(15, 20).map(r => r.g.lang), ['en', 'en', 'en', 'pt', 'it'], 'sv / tr get English (no templates), pt / it their own');
   assert.equal(results[1].g.lang, 'es'); assert.equal(results[2].g.lang, 'fr'); assert.equal(results[3].g.lang, 'de');
