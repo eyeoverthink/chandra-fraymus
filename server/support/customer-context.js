@@ -11,6 +11,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { detect } from '@eyeoverthink/sva-gate/membrane';
 import { createFactStore } from '../intelligence/facts.js';
+import { sealCustomerText } from '../fleet/inbound.js';
 
 export const SEAL_TYPES = Object.freeze(new Set(['EMAIL', 'PHONE', 'CARD', 'SSN', 'SECRET', 'IBAN', 'URL', 'ADDRESS', 'IP', 'PERSON']));
 export const ORDER_RE = /\bORD-\d{1,8}\b/i;
@@ -53,7 +54,8 @@ export function createCustomerContext({ db, facts = null, clock = () => Date.now
   function remember(customerId, { orderId = null, issue = '', outcome = null, lang = null } = {}) {
     if (!customerId) return null;
     const key = keyOf(customerId), order = orderId ? String(orderId).toUpperCase().match(ORDER_RE)?.[0] || null : null;
-    const { sealed } = sealText(String(issue || '').slice(0, 1000));
+    // round 24 (r24 audit: the membrane alone kept names, dates of birth and diagnoses in clear): the inbound PHI seal first
+    const { sealed } = sealText(sealCustomerText(String(issue || '').slice(0, 1000)));
     db.prepare('INSERT INTO support_tickets (id, customer_key, order_id, issue_sealed, outcome, lang, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
       .run('tk-' + randomUUID().slice(0, 12), key, order, sealed.slice(0, 500), outcome, lang, clock());
     if (order) store.assertFact({ entity: entityOf(customerId), claim: `last order is ${order}`, kind: 'fact', confidence: 0.9, source: 'support', assertedBy: 'support-agent' });
