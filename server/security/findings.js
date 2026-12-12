@@ -183,6 +183,10 @@ Object.assign(PLAIN, {
   'js/weak-random': P('A secret code (a reset, invite or session token) is made with a predictable random number.', 'Someone could guess the code and take over the account it was meant for.', 'Have a developer use the system’s secure random generator (crypto.randomBytes).'),
   'js/insecure-secret-compare': P('A key sent by a caller is compared with the server’s key in a weak way.', 'If the server’s key is not set, callers who send nothing may get in; a careless compare can also leak the key bit by bit.', 'Have a developer refuse to start without the key and compare keys with a constant-time function.'),
   'py/unsafe-deserialization': P('The program turns stored or received bytes back into live objects in an unsafe way.', 'A crafted file or message can make the server run any code.', 'Use a data-only format such as JSON, or a safe loader.'),
+  // round 30
+  'py/weak-random': P('A secret code (a password reset, sign-up check or session token) is made with a predictable random number.', 'Someone could guess or work out the code and take over the account it was meant for.', 'Have a developer use Python’s secrets module (secrets.token_urlsafe) and make the code expire.'),
+  'py/mass-assignment': P('A page that saves a record copies every field the user sends onto it, whatever the field is.', 'A user can change fields they should never touch, such as their own role, the record’s owner or an admin flag.', 'Have a developer copy only a fixed list of allowed fields, or check the input against a schema.'),
+  'py/csrf': P('A page that changes data has its cross-site protection switched off and trusts the login cookie alone.', 'Another website can make a signed-in user’s browser change or delete data without the user knowing.', 'Have a developer remove the csrf_exempt marker and send the protection token, or use a bearer token for this endpoint.'),
 });
 for (const p of ['go', 'java']) PLAIN[`${p}/unsafe-deserialization`] = PLAIN['py/unsafe-deserialization'];
 // Python / Go / Java rules mean the same as the JavaScript rule with the same suffix

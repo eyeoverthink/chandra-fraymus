@@ -111,6 +111,13 @@ export const RULES = [
     'Use the escaping tag (<%= %>, {{ }}) or sanitise the HTML with a vetted sanitiser first.', ['xss']),
   R('git/secret-in-history', 'high', 'CWE-798', 'SecretInGitHistory', 'A key or token is no longer in the working tree but is still in the git history.',
     'Rotate the secret (it must be treated as leaked), then purge it from history (git filter-repo) if the repository is shared.', ['secrets']),
+  // round 30 (ruling 3): Python rules for guessable tokens, mass assignment and CSRF-exempt Django views
+  R('py/weak-random', 'high', 'CWE-338', 'pyWeakRandomToken', 'A reset, verification or session token (or code, OTP, nonce) is made with the random module, which is predictable.',
+    'Use secrets.token_urlsafe(32) (or secrets.randbelow for a numeric code), store only its hash, and expire it.', ['crypto']),
+  R('py/mass-assignment', 'high', 'CWE-915', 'pyMassAssignment', 'Every request field is copied onto a model object with setattr, so the caller can set a role, owner or admin flag.',
+    'Copy an explicit allow-list of fields, or validate the body with a schema (pydantic, a DRF serializer, a Django form) that lists them.', ['auth']),
+  R('py/csrf', 'medium', 'CWE-352', 'pyCsrfExempt', 'A Django view marked @csrf_exempt changes data for a caller recognised by the session cookie.',
+    'Remove @csrf_exempt and send the CSRF token from the page, or authenticate the endpoint with a bearer token instead of the session cookie.', ['auth']),
   // round 19: a first rule set for Python, Go and Java (same meaning as the JavaScript rule with the same suffix)
   ...['py', 'go', 'java'].flatMap(p => [
     R(`${p}/sql-injection`, 'high', 'CWE-89', `${p}SqlInjection`, 'SQL built by formatting or concatenation (high with request input).', 'Use bound parameters (placeholders) instead of building SQL text.', ['injection']),

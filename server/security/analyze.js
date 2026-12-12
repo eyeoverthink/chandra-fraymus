@@ -31,6 +31,8 @@ const SOURCE_RE = new RegExp([
   '(?<![\\w$.])(?:req|request|ctx)\\s*\\[\\s*(?:_{2,}|[\'"`](?:body|query|params|headers|cookies|files?)[\'"`])\\s*\\]',
   '(?<![\\w$])ctx\\.(?:request\\.)?(?:body|query|querystring|params|headers|header|cookies|url|path|href|files?)(?![\\w$])',
   '(?<![\\w$])ctx\\.(?:request\\.)?get\\s*\\(',
+  // round 30 (ruling 2): Hono's request object (c.req.param('id'), c.req.query('q'), await c.req.json() ...)
+  '(?<![\\w$.])(?:c|ctx|context)\\.req\\.(?:param|query|queries|header|json|text|formData|parseBody|valid|url|path)(?![\\w$])',
   '(?<![\\w$])event\\.(?:queryStringParameters|pathParameters|body|headers)(?![\\w$])',
   '(?<![\\w$])(?:window\\.|document\\.)?location\\.(?:search|hash|href|pathname)(?![\\w$])',
   '(?<![\\w$])document\\.(?:URL|referrer|cookie|documentURI)(?![\\w$])',
@@ -1816,8 +1818,26 @@ export const PLACEHOLDER = /^(?:|x+|\*+|changeme|change[-_ ]me|example|sample|te
 /** A snippet of a (possibly very long) line around a column. */
 export const snippetAround = (line, idx = 0) => (line.length <= 300 ? line.trim() : `…${line.slice(Math.max(0, idx - 80), idx + 160).trim()}…`);
 export const LONG_LINE = 200_000;
+// round 30 (ruling 3): a literal used as the key of a JWT or HMAC signature is a signing key whatever it is called:
+// anyone with the code can mint tokens or signatures, so it is a high hardcoded secret (two signers to clear)
+const SIGNING_USE = [
+  /\bjwt\s*\.\s*(?:sign|verify|encode|decode)\s*\(\s*(?:[^,()]|\([^()]*\))*,\s*(?:key\s*=\s*)?([A-Za-z_$][\w$.]*)/g,
+  /\bhmac\s*\.\s*(?:new|HMAC)\s*\(\s*(?:key\s*=\s*)?([A-Za-z_$][\w$.]*)/g,
+  /\bcreateHmac\s*\(\s*[^,()]+,\s*([A-Za-z_$][\w$.]*)/g,
+  /\b(?:jwt|expressjwt|expressJwt)\s*\(\s*\{[^}]*\bsecret\s*:\s*([A-Za-z_$][\w$.]*)/g,
+  /\bnew\s+TextEncoder\s*\(\s*\)\s*\.\s*encode\s*\(\s*([A-Za-z_$][\w$.]*)\s*\)/g,
+];
+const SIGNING_NAME = /^(?:jwt_?(?:secret|key|signing_?key)\w*|\w*signing_?(?:key|secret)\w*|hmac_?\w*(?:key|secret)\w*|\w*token_?secret)$/i;
+const lastSeg = (n) => String(n || '').split('.').pop();
+function signingNames(text) {
+  const out = new Set();
+  if (!/jwt|hmac|Hmac|TextEncoder/.test(text)) return out;
+  for (const re of SIGNING_USE) for (const m of text.matchAll(re)) out.add(lastSeg(m[1]));
+  return out;
+}
 export function scanSecretsInText(relPath, text, li, findings, suppressed = [], skips = []) {
   const lines = text.split('\n');
+  const signers = signingNames(text);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     // review r19 (2): no line is skipped silently. Known-format keys are searched on every line, however long (the
@@ -1832,7 +1852,8 @@ export function scanSecretsInText(relPath, text, li, findings, suppressed = [], 
     const name = m[1]; const val = m[3];
     // an SRI integrity hash or a base64 data: URI is not a secret (only that value, not the whole line, is excused)
     if (/^sha(?:256|384|512)-[A-Za-z0-9+/]+=*$/.test(val) || /^data:[a-z]+\/[a-z0-9.+-]+;base64,/.test(val)) continue;
-    if (!SECRET_NAME.test(name) || /(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|key[_-]?name|env|id)$/i.test(name)) continue;
+    const signing = !!name && (signers.has(lastSeg(name)) || SIGNING_NAME.test(lastSeg(name)));
+    if (!signing && (!SECRET_NAME.test(name) || /(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|key[_-]?name|env|id)$/i.test(name))) continue;
     if (PLACEHOLDER.test(val) || /\s/.test(val) || /^(?:https?:|\/|\.\/|[A-Z_]{4,}$)/.test(val)) continue;
     if (val.includes('${')) continue;
     const ent = shannonEntropy(val);
@@ -1841,6 +1862,7 @@ export function scanSecretsInText(relPath, text, li, findings, suppressed = [], 
       suppressed.push({ ruleId: 'js/high-entropy-secret', line: i + 1, col: (m.index || 0) + 1, message: `High-entropy literal assigned to "${name}".`, snippet: redact(line.trim()), suppressedBecause: 'a 20-byte 0x… value is a public blockchain (EVM) address, not a secret' });
       continue;
     }
+    if (signing && val.length >= 16 && ent >= cls) { findings.push({ ruleId: 'js/hardcoded-secret', line: i + 1, col: (m.index || 0) + 1, message: `A JWT / HMAC signing key ("${lastSeg(name)}") is a string literal in the code: anyone with the code can mint valid tokens or signatures. Read it from the environment (no literal fallback) and rotate it.`, snippet: redact(line.trim().split(val).join(`${val.slice(0, 3)}***`)) }); continue; }
     if (val.length >= 16 && ent >= cls) findings.push({ ruleId: 'js/high-entropy-secret', line: i + 1, col: (m.index || 0) + 1, message: `High-entropy literal (${ent.toFixed(1)} bits/char) assigned to "${name}".`, snippet: redact(line.trim()) });
   }
 }
@@ -2389,8 +2411,12 @@ export function requestRoleTest(body0) {
 // A request value that names a record (an id) or a tenant, used in a data-store call, must be tied to the caller in
 // that call (a where / filter term from req.user, req.session's user, res.locals.user, ctx.state.user, or a name taken
 // from them) or checked against the caller by an ownership test that refuses first.
-const REQ_FIELD = /\b(?:req|request)\s*\.\s*(params|query|body)\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|\[\s*(['"])([^'"]+)\3\s*\])/g;
-const PRINCIPAL_RE = /\b(?:req|request)\s*\.\s*(?:user|principal|auth|account|session\s*\.\s*(?:user|staff|account|uid|userId|staffId|accountId|clinicId|tenantId)\w*)\b|\bres\s*\.\s*locals\s*\.\s*(?:user|principal|auth|account)\b|\bctx\s*\.\s*state\s*\.\s*(?:user|auth)\b/;
+// round 30 (ruling 2): Hono's c.req.param('id') / c.req.query('q') (groups 5-7), and its verified caller
+// c.get('jwtPayload') / c.var.user
+const REQ_FIELD = /\b(?:req|request)\s*\.\s*(params|query|body)\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|\[\s*(['"])([^'"]+)\3\s*\])|\b(?:c|ctx|context)\s*\.\s*req\s*\.\s*(param|query)\s*\(\s*(['"])([^'"]+)\6\s*\)/g;
+const fieldSrc = (m) => m[1] || (m[5] === 'param' ? 'params' : m[5]);
+const fieldName = (m) => m[2] || m[4] || m[7];
+const PRINCIPAL_RE = /\b(?:req|request)\s*\.\s*(?:user|principal|auth|account|session\s*\.\s*(?:user|staff|account|uid|userId|staffId|accountId|clinicId|tenantId)\w*)\b|\bres\s*\.\s*locals\s*\.\s*(?:user|principal|auth|account)\b|\bctx\s*\.\s*state\s*\.\s*(?:user|auth)\b|\b(?:c|ctx|context)\s*\.\s*(?:get\s*\(\s*['"](?:jwtPayload|user|session|auth\w*|principal|account|claims)['"]\s*\)|var\s*\.\s*(?:jwtPayload|user|auth\w*|principal|account|claims))/;
 const TENANT_FIELD = /^(?:clinic|tenant|org|organi[sz]ation|account|practice|company|workspace|team|hospital)(?:_?id|Id|ID)$/;
 const ID_FIELD = /^(?:id|_id|uuid|guid|[A-Za-z][\w$]*?(?:_id|Id|ID|Uuid|_uuid))$/;
 const DATA_CALL_RE = /\.\s*(?:get|all|first|run|each|iterate|query|execute|exec|find\w*|select\w*|where|update\w*|delete\w*|destroy|remove|upsert|count\w*|aggregate|insert\w*|create\w*|save)\s*\(/;
@@ -2401,7 +2427,7 @@ const escId = (s) => s.replace(/\$/g, '\\$');
  */
 export function recordAuthz(body0, touchesData = () => false) {
   const body = String(body0 || '');
-  if (body.length > 100_000 || !/\b(?:req|request)\s*\.\s*(?:params|query|body)\b/.test(body)) return null;
+  if (body.length > 100_000 || !/\b(?:req|request)\s*\.\s*(?:params|query|body)\b|\b(?:c|ctx|context)\s*\.\s*req\s*\.\s*(?:param|query)\s*\(/.test(body)) return null;
   const { flat } = prepare(body);
   const aliases = new Map();                       // local name -> { src, field }
   const principals = new Set();                    // local names taken from the caller
@@ -2409,7 +2435,7 @@ export function recordAuthz(body0, touchesData = () => false) {
     if (PRINCIPAL_RE.test(m[2])) { principals.add(m[1]); continue; }
     if (DATA_CALL_RE.test(m[2])) continue;
     REQ_FIELD.lastIndex = 0; const f = REQ_FIELD.exec(m[2]); REQ_FIELD.lastIndex = 0;
-    if (f && (f[2] || f[4])) aliases.set(m[1], { src: f[1], field: f[2] || f[4], decl: m.index });
+    if (f && fieldName(f)) aliases.set(m[1], { src: fieldSrc(f), field: fieldName(f), decl: m.index });
   }
   for (const m of body.matchAll(/\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*([^;\n]{0,120})/g)) {
     const fromReq = m[2].match(/^\s*(?:req|request)\s*\.\s*(params|query|body)\b\s*(?:[;\n]|$)/);
@@ -2423,7 +2449,7 @@ export function recordAuthz(body0, touchesData = () => false) {
   const princRes = [...principals].map(n => new RegExp(String.raw`(?<![\w$.])${escId(n)}(?![\w$])`));
   const hasPrincipal = (seg) => PRINCIPAL_RE.test(seg) || princRes.some(re => re.test(seg));
   const uses = [];
-  for (const m of body.matchAll(REQ_FIELD)) { const field = m[2] || m[4]; if (field) uses.push({ pos: m.index, src: m[1], field, text: m[0].replace(/\s+/g, '') }); }
+  for (const m of body.matchAll(REQ_FIELD)) { const field = fieldName(m); if (field) uses.push({ pos: m.index, src: fieldSrc(m), field, text: m[0].replace(/\s+/g, '') }); }
   for (const [name, a] of aliases) for (const m of flat.matchAll(new RegExp(String.raw`(?<![\w$.])${escId(name)}(?![\w$:])`, 'g'))) if (m.index > a.decl + 4) uses.push({ pos: m.index, src: a.src, field: a.field, text: `${name} (req.${a.src}.${a.field})` });
   // an ownership test that refuses: if (<row field> !== req.user.x) return 403/404 (or a negated ===)
   const owners = [];
@@ -2498,7 +2524,10 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   }
   const prefixGates = (opts.repoAuthPrefixes || []).map(p => ({ prefix: p, file: 'another file', why: 'an authentication gate' }));
   // round 20 (second pass, REVIEW.md ruling 1): which objects are routers comes from the repo's router graph
-  const routeObj = (obj) => (graph && graph.isNode(relPath, obj)) || routerVars.has(obj) || ROUTE_OBJ_NAME.test(obj);
+  // round 30 (ruling 2): Fastify apps and plugin instances are modelled by fastify-model.js, never read as Express
+  const fz = model.fastify && model.fastify.files.has(relPath) ? model.fastify : null;
+  const fzObjs = fz ? fz.objsIn(relPath) : new Set();
+  const routeObj = (obj) => !fzObjs.has(obj) && ((graph && graph.isNode(relPath, obj)) || routerVars.has(obj) || ROUTE_OBJ_NAME.test(obj));
   const entryPoint = (pos, kind, state, why, extra = {}) => { if (opts.authEntries) opts.authEntries.push({ file: relPath, line: li.lineOf(pos), kind, state, why, ...extra }); };
   const unmodelled = (pos, why, kind = 'route', extra = {}) => { entryPoint(pos, kind, 'unmodelled', why, extra); if (opts.authUnmodelled) opts.authUnmodelled.push({ file: relPath, line: li.lineOf(pos), why }); };
   const argsAt = (open) => { const close = matching(flat, open); return close < 0 ? null : { close, args: splitArgs(flat, open + 1, close) }; };
@@ -2812,7 +2841,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   if (/['"]@trpc\/server['"]|\b(?:public|protected)Procedure\b/.test(code)) for (const pm of code.matchAll(/\b(?:\w*[Pp]rocedure)\b[\s\S]{0,300}?\.\s*(query|mutation|subscription)\s*\(/g)) unmodelled(pm.index, `a tRPC ${pm[1]} procedure: not modelled`);
   // a file that uses a web framework this scanner has no model for: every route-like registration is unmodelled
   const fw = UNMODELLED_FW_RE.exec(code);
-  if (fw && !mask[fw.index + 1]) {
+  if (fw && !mask[fw.index + 1] && !(fw[1] === 'fastify' && fz)) {
     unmodelled(fw.index, `${fw[1]} is imported here: this scanner has no model of its routes or hooks, so access control is not assessed`);
     for (const rm of code.matchAll(ROUTE_LIKE_RE)) if (!mask[rm.index]) unmodelled(rm.index, `${rm[1]}.${rm[2]}('${rm[4]}') is a ${fw[1]} route: not modelled`);
     return;
@@ -2820,6 +2849,11 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   // every endpoint the Express/Koa/Hono model covers: `obj.method('path' | CONST, ...mw, handler)`, `obj['delete'](...)`,
   // and route chains `obj.route('path').get(...).post(...)`
   const routes = []; const modelled = new Set();
+  // round 30 (ruling 2): Fastify routes come with their status (gated by a hook, ungated, or in a plugin nobody registers)
+  if (fz) {
+    for (const fr of fz.routesIn(relPath)) { routes.push({ ...fr, mws: [] }); modelled.add(fr.pos); }
+    for (const u of fz.unmodelledIn(relPath)) { modelled.add(u.pos); unmodelled(u.pos, u.why); }
+  }
   const pathOf = (a) => {
     const t = txt(a); const s = t.match(/^(['"`])([^'"`]*)\1$/);
     if (s) return s[2].replace(/\$\{([A-Za-z_$][\w$]*)\}/g, (all, id) => constString(code, id) ?? all);
@@ -2905,7 +2939,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     return recvKnown || fnLast || PATHISH.test(first) || HANDLERISH.test(last.split('.').pop());
   };
   for (const rm of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(get|post|put|patch|delete|del|all|head|options|route|use)\s*\(/g)) {
-    if (mask[rm.index] || modelled.has(rm.index) || CLIENT.test(rm[1])) continue;
+    if (mask[rm.index] || modelled.has(rm.index) || CLIENT.test(rm[1]) || fzObjs.has(rm[1])) continue;
     const known = routeObj(rm[1]);
     if (rm[2] === 'use' && (known || (graph && graph.isNode(relPath, rm[1])))) continue;       // mounts and gates: the router graph
     const g = argsAt(rm.index + rm[0].length - 1); if (!g) continue;
@@ -2930,9 +2964,9 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const method = r.method;
     // a catch-all (method ALL) serves reads too: like a read, it is a gap only when it touches protected records
     const isRead = method === 'get' || method === 'head' || method === 'options' || method === 'all';
-    if (!routeObj(obj)) continue;
+    if (!r.fz && !routeObj(obj)) continue;
     // how this endpoint is reached from the app root: gated | ungated | unknown | orphan (its mount was not found)
-    const st = graph ? graph.routeStatus(relPath, obj, routePath, r.pos) : { state: 'orphan', full: routePath };
+    const st = r.st || (graph ? graph.routeStatus(relPath, obj, routePath, r.pos) : { state: 'orphan', full: routePath });
     const full = st.full || routePath;
     const handlerText = code.slice(r.handler.start, close);
     // round 21 (ruling 3): the handler's RESOLVED body (and the helpers it calls) decides whether it touches patient data

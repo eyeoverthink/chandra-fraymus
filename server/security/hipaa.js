@@ -252,6 +252,9 @@ export function hipaaOfRule(ruleId) {
   const suffix = String(ruleId || '').split('/').pop();
   if (suffix === 'unsafe-deserialization') return [['164.312(c)(1)', 'Integrity (the server itself is taken over)'], ['164.312(a)(1)', 'Access control']];
   if (suffix === 'missing-auth') return RULE_TO_HIPAA['express/missing-auth'];
+  // round 30 (ruling 3)
+  if (suffix === 'mass-assignment') return [['164.312(a)(1)', 'Access control (the caller sets any field, a role or owner included)'], ['164.312(c)(1)', 'Integrity (records changed beyond what the caller may change)']];
+  if (suffix === 'csrf') return RULE_TO_HIPAA['express/csrf'];
 
   return RULE_TO_HIPAA[`js/${suffix}`] || [];
 }
@@ -415,6 +418,17 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
             status = 'inventory-needs-confirmation';
             summary = `No gaps found in the ${ep(entryCount)} this scan found${parts ? ` (${parts})` : ''}. A static scanner cannot prove this list is complete: an admin must check the inventory and confirm it before this control can read "no gaps found".${staleNote}${structural.length ? ` ${structural.length} likely-safe shown.` : ''}${advisories.length ? ` ${advisories.length} advisory item(s) shown for information.` : ''}`;
           }
+        }
+      }
+      // round 30 (ruling 3): (a)(1) names every uncleared authz-unknown entry point, whatever the findings say: each is a
+      // high result in CI, so "0 open critical/high" alone would read healthier than the inventory is
+      if (s.id === '164.312(a)(1)' && wasScanned && inventory) {
+        const az = inventory.filter(e => e.state === 'authz-unknown');
+        const label = (e) => `${[e.method, e.path].filter(Boolean).join(' ')} at ${e.file}:${e.line}`.replace(/\s+/g, ' ');
+        if (az.length && !az.every(e => summary.includes(label(e)))) {
+          summary = summary.replace(/(\d+) open critical\/high in the main list/, (all, k) => `${k} open critical/high in the main list (plus ${az.length} uncleared authz-unknown entry point${az.length === 1 ? '' : 's'}, each high)`);
+          summary = `${summary} Uncleared entry points: ${az.length} authz-unknown (a signed-in caller names a record by id and nothing ties it to the caller, so authorization was not assessed): ${az.slice(0, 8).map(label).join('; ')}${az.length > 8 ? '; ...' : ''}.`;
+          if (status === 'no-findings') status = 'partially-assessed';
         }
       }
       if (confirmation && !hashOk && status !== 'inventory-needs-confirmation' && staleNote) summary = `${summary}${staleNote}`;

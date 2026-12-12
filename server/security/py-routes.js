@@ -28,15 +28,21 @@
 //    decorator, PermissionRequiredMixin / UserPassesTestMixin, DRF IsAdminUser) or a role check in the body. A Django
 //    detail / update / delete class view with a model or queryset and no get_queryset that names request.user is
 //    authz-unknown too.
+//  - Round 30 (ruling 1): only an AUTH dependency names the caller: a Depends / Security whose provider gates (it
+//    verifies a token, session or user and refuses) or returns a user or principal. db=Depends(get_db) and other
+//    resource dependencies do not, so `db.query(Appointment).filter(Appointment.id == aid)` is not caller-scoped just
+//    because `db` came from Depends. db.get(Model, id), session.get / Session.get, query(...).get(id) and
+//    filter_by(id=...) are lookups by id. An ownership helper called with the caller counts only when it refuses
+//    (raises / aborts): `user_can_see(user, lab)` whose bool result is ignored is no check.
 // Pure text analysis: no target code runs.
 import { createHash } from 'node:crypto';
-import { buildPyIndex, bodyGates, isKnownGate, AUTHISH, blockEnd } from './py-model.js';
+import { buildPyIndex, bodyGates, isKnownGate, AUTHISH, blockEnd, REFUSES } from './py-model.js';
 
 const FLASK = /^\s*(?:from\s+flask\b|import\s+flask\b)/m;
 const FASTAPI = /^\s*(?:from\s+fastapi\b|import\s+fastapi\b)/m;
 const DJANGO = /^\s*(?:from\s+django\.(?:urls|conf\.urls)\b|import\s+django\.urls\b)/m;
 const DECOR = /^([ \t]*)@([A-Za-z_][\w.]*)\s*\.\s*(route|get|post|put|patch|delete|head|options|api_route)\s*\(\s*(?:(?:rule|path)\s*=\s*)?[rbuRBU]*(['"])(.*?)\4([^\n]*)$/;
-export const DATA = /\.(?:execute|executemany|executescript|fetchall|fetchone|fetchmany|query|filter_by|filter|get_or_404|first_or_404|find|find_one|insert_one|insert_many|update_one|update_many|delete_one|delete_many|add|add_all|commit|delete|save|scalars?|bulk_create|bulk_update|aggregate|values_list|raw)\s*\(|\.objects\b|\bcursor\s*\(|\bsession\s*\.\s*(?:query|execute|get|add|delete|scalars?)\b|\b(?:SELECT|INSERT|UPDATE|DELETE)\b\s|\bopen\s*\(|\bread_sql\w*\s*\(/;
+export const DATA = /\b(?:db|session|sess|db_session|dbsession|Session)\s*\.\s*get\s*\(\s*[A-Z]\w*\s*,|\.(?:execute|executemany|executescript|fetchall|fetchone|fetchmany|query|filter_by|filter|get_or_404|first_or_404|find|find_one|insert_one|insert_many|update_one|update_many|delete_one|delete_many|add|add_all|commit|delete|save|scalars?|bulk_create|bulk_update|aggregate|values_list|raw)\s*\(|\.objects\b|\bcursor\s*\(|\bsession\s*\.\s*(?:query|execute|get|add|delete|scalars?)\b|\b(?:SELECT|INSERT|UPDATE|DELETE)\b\s|\bopen\s*\(|\bread_sql\w*\s*\(/;
 const SAFE_CALLS = new Set(['jsonify', 'JSONResponse', 'HTMLResponse', 'PlainTextResponse', 'Response', 'RedirectResponse', 'make_response', 'render_template', 'render', 'HttpResponse', 'JsonResponse', 'redirect', 'url_for', 'reverse', 'abort', 'HTTPException', 'Http404',
   'str', 'int', 'float', 'bool', 'dict', 'list', 'tuple', 'set', 'len', 'min', 'max', 'sum', 'sorted', 'round', 'range', 'enumerate', 'zip', 'isinstance', 'print', 'format', 'repr', 'getattr', 'hasattr']);
 const SAFE_OBJ = /^(?:logging|logger|log|time|datetime|json|math|uuid|re|os\.path|platform|sys|request\.(?:args|form|json|headers|values|get_json)|jsonify)\b/;
@@ -52,9 +58,12 @@ export function pathParams(path) {
   for (const m of p.matchAll(/\(\?P<([A-Za-z_]\w*)>/g)) out.add(m[1]);
   return [...out];
 }
-const ROLE_GATE = /\b(?:permission_required|staff_member_required|user_passes_test|roles?_(?:required|accepted)|admin_required|superuser_required|requires?_roles?|has_role|PermissionRequiredMixin|UserPassesTestMixin|StaffuserRequiredMixin|SuperuserRequiredMixin|GroupRequiredMixin|IsAdminUser)\b/;
+const ROLE_GATE = /\b(?:require_(?:staff|admin|superuser)|(?:staff|admin)_only|permission_required|staff_member_required|user_passes_test|roles?_(?:required|accepted)|admin_required|superuser_required|requires?_roles?|has_role|PermissionRequiredMixin|UserPassesTestMixin|StaffuserRequiredMixin|SuperuserRequiredMixin|GroupRequiredMixin|IsAdminUser)\b/;
 const ROLE_CHECK = /^\s*(?:if|elif|assert)\b[^\n]*\b(?:is_staff|is_superuser|is_admin|has_perms?|has_role|roles?|groups)\b/m;
-const ID_DATA = /\.query\.(?:get|filter|filter_by|get_or_404)\b|\bget_(?:object|list)_or_404\s*\(/;
+const ID_DATA = /\.query\.(?:get|filter|filter_by|get_or_404)\b|\bget_(?:object|list)_or_404\s*\(|\b[A-Za-z_]\w*\s*\.\s*get\s*\(\s*[A-Z]\w*\s*,|\.\s*query\s*\([^)]*\)\s*\.\s*get\s*\(/;
+// round 30 (ruling 1): a dependency named like a resource (a database session, a client, settings) is not the caller
+const RESOURCE_DEP = /(?:^|_|\.)(?:db|database|session|sess|conn\w*|engine|repo\w*|client|settings|config|cfg|cache|redis|storage|store|uow|tx|bus|queue|logger)(?:$|_)|^get_(?:db|session|conn\w*|engine|settings|config)$/i;
+const CALLERISH_DEP = /(?:user|principal|identity|claims|caller|account|member|auth|token|jwt|current|me$|owner|tenant|clinic)/i;
 const CALLER_FIXED = ['current_user', 'request\\.user', 'self\\.request\\.user', 'g\\.user', 'g\\.current_user', 'get_jwt_identity', 'get_current_user', 'request\\.auth', 'current_identity'];
 /** The view's statements, a call that spans lines joined into one. */
 function statements(body) {
@@ -72,14 +81,19 @@ function statements(body) {
  * { param, call } or null. `sig` is the view's signature (FastAPI dependency parameters name the caller), `gates` the
  * decorator and class texts (a role gate means a role decides, as in JavaScript).
  */
-export function idorOf({ body, sig = '', params = [], gates = [] }) {
+export function idorOf({ body, sig = '', params = [], gates = [], isAuthDep = null, refusingHelper = null }) {
   if (!params.length || !body) return null;
   if (gates.some(g => ROLE_GATE.test(String(g))) || ROLE_CHECK.test(body)) return null;
-  const deps = [...String(sig).matchAll(/([A-Za-z_]\w*)\s*(?::[^=,()]+)?=\s*(?:Depends|Security)\s*\(/g)].map(m => m[1]).filter(x => !params.includes(x));
+  // round 30 (ruling 1): only an auth dependency is the caller; a resource dependency (db=Depends(get_db)) is not
+  const authDep = isAuthDep || ((provider, param) => !RESOURCE_DEP.test(provider || '') && !RESOURCE_DEP.test(param) && (!provider || CALLERISH_DEP.test(provider) || CALLERISH_DEP.test(param)));
+  const deps = [...String(sig).matchAll(/([A-Za-z_]\w*)\s*(?::[^=,()]+)?=\s*(?:Depends|Security)\s*\(\s*(?:dependency\s*=\s*)?([A-Za-z_][\w.]*)?/g)]
+    .filter(m => !params.includes(m[1]) && authDep(m[2] || '', m[1])).map(m => m[1]);
   const caller = new RegExp(`(?<![\\w.])(?:${[...CALLER_FIXED, ...deps].join('|')})\\b|(?<![\\w.])session\\s*\\[|(?<![\\w.])session\\.get\\s*\\(\\s*['"]`);
   const st = statements(body);
   const isData = (x) => DATA.test(x) || ID_DATA.test(x);
   if (st.some(x => caller.test(x) && (isData(x) || /^\s*(?:if|elif|assert|where|filter)\b/.test(x.trim()) || /\b(?:owner|tenant|clinic|user|patient)(?:_id)?\s*=/.test(x)))) return null;
+  // round 30 (ruling 1): an ownership helper handed the caller counts only when it refuses (raises / aborts)
+  if (refusingHelper && st.some(x => { const m = x.trim().match(/^(?:[A-Za-z_][\w, ]*=\s*)?(?:await\s+)?([A-Za-z_][\w.]*)\s*\(([\s\S]*)\)\s*$/); return !!m && caller.test(m[2]) && refusingHelper(m[1]); })) return null;
   for (const x of st) {
     if (!isData(x)) continue;
     const param = params.find(pm => new RegExp(`(?<![\\w.'"])${pm}(?![\\w'"])`).test(x));
@@ -180,8 +194,21 @@ export function pythonRoutes(rel, text, { authEntries = null, authUnmodelled = n
     return { data: false, unknown };
   }
   // round 29 (ruling 2): a gated route is authz-unknown when it names a record by a path id and nothing ties it to the caller
-  const gatedOrAuthz = (e, where, gateWhy, def, gates = []) => {
-    const az = def ? idorOf({ body: def.body, sig: def.sig, params: pathParams(e.path), gates }) : null;
+  // round 30 (ruling 1): which dependencies name the caller, and which helpers refuse
+  const RETURNS_PRINCIPAL = /\breturn\s+[^\n]*\b(?:user|principal|claims|identity|account|payload|member|caller|current_user|me)\b/i;
+  const isAuthDep = (provider, param) => {
+    if (!provider) return !RESOURCE_DEP.test(param);
+    const j = judgeCallable(rel, provider);
+    if (j?.gate === true) return true;
+    const r = idx.resolve(rel, provider);
+    if (r?.kind === 'def') return RETURNS_PRINCIPAL.test(r.item.body) && !RESOURCE_DEP.test(provider);
+    if (r?.kind === 'class' || r?.kind === 'assign') return false;
+    return CALLERISH_DEP.test(provider) && !RESOURCE_DEP.test(provider);
+  };
+  const refusingHelper = (name) => { const r = idx.resolve(rel, name); return r?.kind === 'def' && REFUSES.test(r.item.body); };
+  const roleDeps = (names) => names.some(nm => { const r = idx.resolve(rel, nm); return r?.kind === 'def' && ROLE_CHECK.test(r.item.body); });
+  const gatedOrAuthz = (e, where, gateWhy, def, gates = [], depNamesUsed = []) => {
+    const az = def ? idorOf({ body: def.body, sig: def.sig, params: pathParams(e.path), gates: roleDeps(depNamesUsed) ? [...gates, '@roles_required'] : gates, isAuthDep, refusingHelper }) : null;
     if (az) return push({ ...e, state: 'authz-unknown', why: `${where}: ${authzWhy(az, gateWhy)}` });
     push({ ...e, state: 'gated', why: `${where}: ${gateWhy}` });
   };
@@ -232,7 +259,7 @@ export function pythonRoutes(rel, text, { authEntries = null, authUnmodelled = n
       for (const c of cands) {
         const j = judgeCallable(rel, c.nm);
         if (!j) continue;
-        if (j.gate === true) { clearLines.add(line); return gatedOrAuthz({ line, method, path, bind, span }, where, `${c.kind} ${j.why}`, def, decorators); }
+        if (j.gate === true) { clearLines.add(line); return gatedOrAuthz({ line, method, path, bind, span }, where, `${c.kind} ${j.why}`, def, decorators, cands.map(x => x.nm)); }
         if (j.gate === 'unresolved') unresolved = unresolved || j.why; else reasons.push(j.why);
       }
       const name = def?.name;
@@ -310,7 +337,7 @@ export function pythonRoutes(rel, text, { authEntries = null, authUnmodelled = n
     const djGated = (e, where, gateWhy, vr) => {
       const params = pathParams(e.path);
       let az = null;
-      if (vr.kind === 'def') az = idorOf({ body: vr.item.body, sig: vr.item.sig, params, gates: [...vr.item.decorators, gateWhy] });
+      if (vr.kind === 'def') az = idorOf({ body: vr.item.body, sig: vr.item.sig, params, gates: [...vr.item.decorators, gateWhy], refusingHelper: (nm) => { const r = idx.resolve(vr.mod.rel, nm); return r?.kind === 'def' && REFUSES.test(r.item.body); } });
       else if (vr.kind === 'class' && params.length) {
         const c = vr.item;
         const detail = c.bases.some(b => /(?:Detail|Update|Delete|Edit)View\b|Retrieve\w*APIView|Destroy\w*APIView|Update\w*APIView|ModelViewSet\b|GenericViewSet\b/.test(b));

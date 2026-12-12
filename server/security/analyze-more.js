@@ -742,6 +742,7 @@ export function analyzePoly(rel, text, lang) {
       if (/\bNoopHostnameVerifier\b|\bALLOW_ALL_HOSTNAME_VERIFIER\b|setHostnameVerifier\s*\(\s*\(\s*\w*\s*,\s*\w*\s*\)\s*->\s*true/.test(t)) out.push(at('tls/verification-disabled', st.line, 'TLS host name verification is turned off (164.312(e)(1)).'));
     }
   }
+  if (lang === 'python') out.push(...pythonExtraRules(text, isT));
   // secrets: known formats and NAME = 'literal' (Python constants, Go/Java string fields)
   const li = lineIndex(text); const sec = [];
   const skips = [];
@@ -752,6 +753,72 @@ export function analyzePoly(rel, text, lang) {
   Object.defineProperty(res, 'skips', { value: skips, enumerable: false });
   return res;
 }
+/**
+ * Round 30 (ruling 3): three Python rules Semgrep-style scanners carry and this one lacked.
+ *  - py/weak-random: a reset, verification, invite or session token (or code, OTP, nonce, salt) made with the `random`
+ *    module (a Mersenne Twister: its output can be predicted), not `secrets` / random.SystemRandom;
+ *  - py/mass-assignment: a loop that copies every request field onto an object with setattr (role, owner_id included),
+ *    with no allow-list test of the field name;
+ *  - py/csrf: a Django view marked @csrf_exempt that changes data for a caller recognised by the session cookie
+ *    (login_required, LoginRequiredMixin, request.user or request.session), so another site can make a signed-in
+ *    user's browser send it.
+ * `isT(expr)`: does the expression carry request input (analyzePoly's taint).
+ */
+const PY_TOKENISH = /(?:^|_)(?:token|reset|otp|code|nonce|secret|passw(?:or)?d|pwd|verif\w*|invite|session|salt|pin|api_?key|key|magic|confirm\w*|activation)(?:$|_|s$)/i;
+function pythonExtraRules(text, isT) {
+  const out = [];
+  const lines = text.split('\n');
+  const ind = (l) => l.match(/^[ \t]*/)[0].length;
+  const bodyOf = (i) => { const base = ind(lines[i]); let j = i + 1; while (j < lines.length && (lines[j].trim() === '' || ind(lines[j]) > base)) j++; return { from: i + 1, to: j }; };
+  const defAbove = (i) => { for (let k = i; k >= 0; k--) { const m = lines[k].match(/^(\s*)(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/); if (m && (k === i || ind(lines[k]) < ind(lines[i]))) return m[2]; } return ''; };
+  // weak random tokens
+  const randomMod = /^\s*import\s+random\b/m.test(text);
+  const fromRandom = new Set((text.match(/^\s*from\s+random\s+import\s+([^\n#]+)/m)?.[1] || '').split(',').map(s => s.trim().split(/\s+as\s+/).pop()).filter(n => /^(?:randint|randrange|random|choice|choices|sample|getrandbits|uniform)$/.test(n)));
+  if (randomMod || fromRandom.size) {
+    const call = new RegExp(`(?<![\\w.])(?:${randomMod ? 'random\\.(?:randint|randrange|random|choice|choices|sample|getrandbits|uniform)' : '__none__'}${fromRandom.size ? `|${[...fromRandom].join('|')}` : ''})\\s*\\(`);
+    lines.forEach((l, i) => {
+      if (/^\s*#/.test(l) || !call.test(l) || /SystemRandom/.test(l)) return;
+      const assigned = (l.match(/^\s*([A-Za-z_][\w.]*)\s*(?::[^=]+)?=(?!=)/) || [])[1] || '';
+      const fn = defAbove(i);
+      const what = [lastWord(assigned), fn].find(x => x && PY_TOKENISH.test(x)) || (/\b(?:token|otp|reset|nonce)\b/i.test(l) ? 'token' : null);
+      if (!what) return;
+      out.push(at('py/weak-random', i + 1, `${what} is made with the random module${fn ? ` (in ${fn}())` : ''}: it is a Mersenne Twister, not a cryptographic generator, so the value can be predicted or brute-forced (a 6-digit code has a million values). Use secrets.token_urlsafe(32) / secrets.randbelow and expire it.`));
+    });
+  }
+  // setattr loops over request fields
+  lines.forEach((l, i) => {
+    const m = l.match(/^\s*for\s+([A-Za-z_]\w*)\s*(?:,\s*([A-Za-z_]\w*))?\s+in\s+(.+?)\s*:\s*$/);
+    if (!m) return;
+    const src = m[3].replace(/\.(?:items|keys)\s*\(\s*\)$/, '');
+    if (!isT(src) && !/\brequest\.(?:json|form|POST|data|get_json|values|args)\b/.test(src)) return;
+    const { from, to } = bodyOf(i);
+    const body = lines.slice(from, to).join('\n');
+    const k = m[1];
+    if (!new RegExp(`\\bsetattr\\s*\\(\\s*[^,]+,\\s*${k}\\s*,`).test(body)) return;
+    if (new RegExp(`\\bif\\s+(?:not\\s+)?${k}\\s+(?:not\\s+)?in\\b|\\bif\\s+${k}\\s*(?:==|!=)|\\b${k}\\s+(?:not\\s+)?in\\s+[A-Z_]{3,}|continue\\b`).test(body)) return;
+    out.push(at('py/mass-assignment', i + 1, `Every field of ${src.trim().slice(0, 40)} (request input) is copied onto the object with setattr: the caller can set any attribute, a role, owner_id or is_admin included (mass assignment). Copy an explicit allow-list of fields, or validate with a schema that lists them.`));
+  });
+  // Django @csrf_exempt state-changing views on cookie sessions
+  if (/\bcsrf_exempt\b/.test(text) && /\bdjango\b/.test(text)) {
+    lines.forEach((l, i) => {
+      if (!/^\s*@\s*(?:[\w.]*\.)?csrf_exempt\b/.test(l)) return;
+      let j = i + 1; const decos = [l];
+      while (j < lines.length && /^\s*@/.test(lines[j])) decos.push(lines[j++]);
+      const dm = (lines[j] || '').match(/^\s*(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\(/);
+      if (!dm) return;
+      const { from, to } = bodyOf(j);
+      const body = lines.slice(from, to).join('\n');
+      const writes = /\.(?:delete|save|create|update|bulk_create|bulk_update|get_or_create|update_or_create|set_password)\s*\(/.test(body);
+      const session = decos.some(d => /login_required|permission_required|user_passes_test|staff_member_required/.test(d)) || /\brequest\.(?:user|session)\b/.test(body);
+      const tokenAuth = /TokenAuthentication|JWTAuthentication|authentication_classes|HTTP_AUTHORIZATION|request\.headers\s*\[\s*['"]Authorization/.test(body + decos.join('\n'));
+      if (!writes || !session || tokenAuth) return;
+      out.push(at('py/csrf', i + 1, `${dm[1]}() is marked @csrf_exempt, changes data and recognises its caller by the session cookie: another site can make a signed-in user's browser send this request. Remove @csrf_exempt (send the CSRF token from the page), or authenticate this endpoint with a bearer token instead of the cookie.`));
+    });
+  }
+  return out;
+}
+const lastWord = (n) => String(n || '').split('.').pop();
+
 /**
  * Round 28 (ruling 2): a Flask / Django signing key written into the code: app.config['SECRET_KEY'] = '...',
  * app.secret_key = '...', SECRET_KEY = '...' (module or config class), config.update(SECRET_KEY='...') and an
