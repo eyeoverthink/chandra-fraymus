@@ -268,6 +268,8 @@ export function gateRecord(g) {
     ok: !!g.ok, pages: Array.isArray(g.pages) ? g.pages.length : null, at: g.at || null, thresholds: g.thresholds || null,
     axe: g.axe ? { pages: g.axe.pages, violations: g.axe.violations, critical: g.axe.critical, serious: g.axe.serious, moderate: g.axe.moderate, minor: g.axe.minor } : null,
     noJsHidden: Array.isArray(g.noJs) ? g.noJs.reduce((s, x) => s + (x.hidden || 0), 0) : null,
+    // round 24: which widths the no-sideways-scroll check measured (320 px reflow among them) and what it found
+    overflow: g.overflow ? { widths: g.overflow.widths, checked: g.overflow.checked, scrolling: (g.overflow.list || []).length } : null,
     lighthouse: g.lighthouse ? { formFactor: g.lighthouse.formFactor, pages: runs.length, min: g.lighthouse.min, maxLcpMs: runs.length ? Math.max(...runs.map(r => r.lcpMs || 0)) : null, maxCls: runs.length ? Math.max(...runs.map(r => r.cls || 0)) : null } : null,
     failures: (g.failures || []).length,
     sha256: sha256(Buffer.from(JSON.stringify(g))).toString('hex'),

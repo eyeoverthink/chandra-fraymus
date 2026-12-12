@@ -74,6 +74,28 @@ export function parseCsv(input) {
   }).filter(r => r.key || r.text);
 }
 
+// ── round 24: any CMS table file (opening hours per clinic) in the same CSV dialect ──────────────────────────────────
+/** columns + rows ([{ column: value }]) → CSV text (UTF-8 BOM, CRLF, formula-safe cells), like the translation file. */
+export function toCsvTable(columns, rows) {
+  return `﻿${[columns.join(','), ...rows.map(r => columns.map(c => csvCell(r[c])).join(','))].join('\r\n')}\r\n`;
+}
+/**
+ * CSV text → { columns (lower-case, trimmed), rows: [{ line, cells: { column: value } }] }. Comma, semicolon or tab
+ * separated; a cell written with a leading apostrophe against formulas is read back without it.
+ */
+export function parseCsvTable(input) {
+  let text = String(input ?? '');
+  if (text.charCodeAt(0) === 0xfeff) text = text.slice(1);
+  if (!text.trim()) fail('The file is empty. Export the file again and fill it in.');
+  const head = text.slice(0, text.search(/\r?\n|$/));
+  const delim = [',', ';', '\t'].map(d => [d, head.split(d).length]).sort((a, b) => b[1] - a[1])[0][0];
+  const recs = csvRecords(text, delim);
+  const columns = recs[0].cells.map(c => c.trim().toLowerCase());
+  const rows = recs.slice(1).map(r => ({ line: r.line, cells: Object.fromEntries(columns.map((c, i) => { let v = r.cells[i] ?? ''; if (/^'[=+\-@\t\r]/.test(v)) v = v.slice(1); return [c, v]; })) }))
+    .filter(r => Object.values(r.cells).some(v => String(v).trim()));
+  return { columns, rows };
+}
+
 // ── XLIFF 2.0 (OASIS XML Localisation Interchange File Format, urn:oasis:names:tc:xliff:document:2.0) ────────────────
 // One <unit> per string: name = the key (an id must be an NMTOKEN, so ids are u1, u2, …), a <note> with the context and
 // the English source, and one <segment> whose <source> is the English and whose <target> is the current text.
