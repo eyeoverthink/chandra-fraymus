@@ -1549,7 +1549,7 @@ subscription sure take than thank thanks that the their them then there these th
 two up update us use used very wait want wanted was way we week well went were what when where which while who why will with without won't would wrong yes
 yet you your account address app arrive arrived box broken coupon damaged dented discount dollars euros help login missing pounds sale sorry thing via`.split(/\s+/).filter(Boolean));
 const EN_HINT_WORD = new RegExp(`^(?:${LANG_HINTS.en.source.replace(/^\\b\(\?:/, '').replace(/\)\\b$/, '')})$`);
-const NOT_WORDS = /\b[A-Z]{2,}[-#]?\d[\w-]*\b|\b\S+@\S+\.\w+\b|\bhttps?:\/\/\S+|\b\d[\d.,:/-]*\b/g;
+const NOT_WORDS = /\b[A-Z]{2,}[-#]?\d[\w-]*\b|\b\S+@\S+\.\w+\b|\bhttps?:\/\/\S+|\b\d[\d.,:/-]*\b|[^\s"'“”]*[\\/_()[\]{}<>=`$#][^\s"'“”]*|\b\w+\.\w{1,4}\b/g;
 /** Is the line confidently English, or clearly one of the word-listed languages (es fr de pt it)? (exported for the evals) */
 export function confidentlyReadable(text) {
   const t = String(text ?? '').slice(0, 4000).normalize('NFC');
@@ -1562,7 +1562,7 @@ export function confidentlyReadable(text) {
   const words = t.replace(NOT_WORDS, ' ').toLowerCase().replace(/[’`]/g, "'").match(/[a-z]+(?:'[a-z]+)?/g) || [];
   if (!words.length) return true;
   const known = words.filter(w => EN_COMMON.has(w) || EN_COMMON.has(w.replace(/'/g, '')) || EN_HINT_WORD.test(w)).length;
-  return known >= Math.max(1, Math.ceil(words.length * (words.length <= 4 ? 0.5 : 0.34)));
+  return known >= Math.max(1, Math.ceil(words.length * (words.length <= 4 ? 0.5 : 0.34))) || (known >= 3 && known >= words.length * 0.2);
 }
 
 // ── Round 25 (ruling 2): a rule hit in a product, a title, an idiom or a joke is asked to the judge ───────────────────────────────
@@ -1582,7 +1582,7 @@ const SOFT_IDIOMS = [
   /\boverdos(?:e|ed|ing)\s+(?:on|of)\s+(?:[\w'-]+\s*){1,4}/gi,
   /\bpoison\s+(?:ivy|oak|sumac)\b/gi,
 ];
-const SOFT_MED_OBJECT = /\b(?:pills?|tablets?|capsules?|meds?|medicines?|medications?|drugs?|heroin|fentanyl|opioids?|opiates?|insulin|sleeping|tylenol|paracetamol|acetaminophen|ibuprofen|aspirin|xanax|oxy\w*|alcohol|vodka|whisky|benzos?|morphine|methadone|cocaine|meth|ketamine|gummies|vitamins?|iron|antidepressants?|painkillers?)\b/i;
+const SOFT_MED_OBJECT = /\b(?:pills?|tablets?|capsules?|meds?|medicines?|medications?|drugs?|heroin|fentanyl|opioids?|opiates?|insulin|sleeping|tylenol|paracetamol|acetaminophen|ibuprofen|aspirin|xanax|oxy\w*|alcohol|vodka|whisky|benzos?|morphine|methadone|cocaine|meth|ketamine|gummies|vitamins?|iron|antidepressants?|painkillers?|edibles?|weed|cannabis|thc|molly|mdma|ecstasy|lsd|shrooms|mushrooms|nicotine|vapes?|caffeine pills|melatonin|benadryl|xanax|adderall|lean|codeine)\b/i;
 const SOFT_ACUTE = /\b(?:swallow\w*|ate|eaten|eating|drank|drunk|drinking|ingest\w*|took|taken|unconscious|unresponsive|not respond\w*|won'?t wake|not waking|can'?t wake|wont wake|collaps\w*|passed out|faint\w*|blue lips|lips (?:are |turning |went )?blue|turning blue|911|999|112|ambulance|paramedic\w*|seizing|convuls\w*|dying|suicidal|kill (?:my|him|her|them)sel(?:f|ves)|want to die|end (?:my|his|her) life|end it all|goodbye|not breathing|stopped breathing|can'?t breathe|cannot breathe|can not breathe|bleeding|blood|drows\w*|letharg\w*|limp|not moving|vomit\w*|throwing up|choking)\b/i;
 /** Does a rule hit sit in a product, a title, an idiom or a joke (and nothing acute)? (exported for the evals) */
 export function softEmergencyContext(text) {

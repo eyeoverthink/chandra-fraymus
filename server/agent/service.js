@@ -13,6 +13,22 @@ import {normalizeThinking,requireThinking,consumePrivateThinking} from './thinki
 import {createAuxiliaryBudgetLedger} from './auxiliary-budget.js';
 import {POOL_DEFAULT_MODEL} from './pool-provider.js';
 import {ensurePlanTables,coveringPlan,normalizePlanEntries,describePlan,recordPlan,plannedWriteArgs} from './plan-approval.js';
+import { guardInbound } from '../fleet/inbound.js';
+
+// Round 25 (ruling 4): POST /api/agent/runs (and the scheduled and pre-planned starts, which share startRun) was the last route that
+// started model runs on a person's words with no triage and stored them in clear (agent_runs.request_json, agent_messages.content).
+// startRun now runs the shared inbound guard on the goal first: an emergency is refused with the emergency referral (nothing is stored,
+// no model runs), and the goal is stored sealed. When the seal changed the goal (it held PHI), the run keeps that seal in memory and
+// everything it writes at rest (its output, its events, its approval rows, its conversation lines) is sealed with it; the model still
+// reads the goal as written, from memory only. A goal with nothing to seal is stored and run exactly as before.
+const KEEP_KEY = /^(?:id|runId|callId|approvalId|planId|requestId|conversationId|sequence|status|type|name|tool|provider|model|createdAt|updatedAt|code)$|Id$/;
+function sealDeep(value, seal, depth = 0) {
+  if (typeof value === 'string') return seal.sealText(value);
+  if (value == null || typeof value !== 'object' || depth > 8) return value;
+  if (Array.isArray(value)) return value.map(v => sealDeep(v, seal, depth + 1));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, KEEP_KEY.test(k) ? v : sealDeep(v, seal, depth + 1)]));
+}
+const capMap = (m, n = 500) => { while (m.size > n) m.delete(m.keys().next().value); };
 
 const TERMINAL = new Set(['completed', 'failed', 'cancelled']);
 function deepFreeze(value) {
@@ -208,6 +224,9 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
   const SYSTEM = systemPrompt(codeExecutor?.kind === 'docker', groups);
   const controls = new Map(), queues = new Map(), pendingCalls = new Set(),liveAuxCalls=new Map();
   let closing = false;
+  // round 25: per run, in memory only: the seal of a goal that held PHI, and the request as written (the stored one is sealed)
+  const runSeals = new Map(), rawRequests = new Map();
+  const atRest = (id, value) => { const s = runSeals.get(id); return s ? sealDeep(value, s) : value; };
   function tracked(promise) {
     pendingCalls.add(promise);
     promise.then(()=>pendingCalls.delete(promise),()=>pendingCalls.delete(promise));
@@ -265,11 +284,11 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
       const row = readRun(id); if (!row) fail('run_not_found', 'Run not found');
       const changes=typeof update==='function'?update(row):update;
       const payload=typeof data==='function'?data(changes,row):data;
-      const serialized=JSON.stringify(payload);
+      const serialized=JSON.stringify(atRest(id, payload));
       const now = Date.now();
       const next = db.prepare('SELECT COALESCE(MAX(sequence),0)+1 AS n FROM agent_run_events WHERE run_id=?').get(id).n;
       db.prepare('INSERT INTO agent_run_events(run_id,sequence,type,data_json,created_at) VALUES (?,?,?,?,?)').run(id, next, type, serialized, now);
-      db.prepare('UPDATE agent_runs SET status=?, output=?,error_json=?,usage_json=?,updated_at=? WHERE id=?').run(changes.status ?? row.status, changes.output ?? row.output, changes.error === undefined ? row.error_json : JSON.stringify(changes.error), changes.usage ? JSON.stringify(changes.usage) : row.usage_json, now, id);
+      db.prepare('UPDATE agent_runs SET status=?, output=?,error_json=?,usage_json=?,updated_at=? WHERE id=?').run(changes.status ?? row.status, changes.output != null ? atRest(id, changes.output) : row.output,changes.error === undefined ? row.error_json : JSON.stringify(changes.error), changes.usage ? JSON.stringify(changes.usage) : row.usage_json, now, id);
       return deepFreeze({ runId: id, sequence: next, type, data:JSON.parse(serialized), createdAt: now });
     });
     notify(event); return event;
@@ -327,15 +346,17 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
     const preview = call.tool.prepare ? await abortable(tracked(Promise.resolve().then(()=>{context.signal.throwIfAborted();return call.tool.prepare(context);})), context.signal) : { arguments: call.args };
     active(id, context.signal);
     const approvalId = randomUUID(), argsJson = stableJson(call.args), argsHash = hash(`${call.tool.name}\n${argsJson}`);
+    // the row holds the arguments sealed with the run's seal when the goal held PHI (the hash binds the exact arguments as written)
+    const storedArgs = runSeals.has(id) ? stableJson(atRest(id, call.args)) : argsJson;
     const boundedPreview = boundedResult(preview, 24000).value;
-    db.prepare('INSERT INTO agent_approvals(id,run_id,call_id,tool_name,args_json,args_hash,preview_json,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').run(approvalId, id, call.id, call.tool.name, argsJson, argsHash, JSON.stringify(boundedPreview), 'pending', Date.now());
+    db.prepare('INSERT INTO agent_approvals(id,run_id,call_id,tool_name,args_json,args_hash,preview_json,status,created_at) VALUES (?,?,?,?,?,?,?,?,?)').run(approvalId, id, call.id, call.tool.name, storedArgs, argsHash, JSON.stringify(atRest(id, boundedPreview)), 'pending', Date.now());
     const control = controls.get(id);
     const promise = new Promise((resolve, reject) => { control.resolveApproval = resolve; control.rejectApproval = reject; });
     emit(id, 'approval_required', { approvalId, callId: call.id, name: call.tool.name, arguments: call.args, preview: boundedPreview }, { status: 'awaiting_approval' });
     try { await promise; } finally { control.resolveApproval = null; control.rejectApproval = null; }
     active(id, context.signal);
     const approval = db.prepare('SELECT * FROM agent_approvals WHERE id=?').get(approvalId);
-    if (!approval || approval.run_id !== id || approval.call_id !== call.id || approval.tool_name !== call.tool.name || approval.status !== 'approved' || approval.args_json !== argsJson || approval.args_hash !== argsHash) fail('approval_mismatch', 'Approval does not match these exact tool arguments');
+    if (!approval || approval.run_id !== id || approval.call_id !== call.id || approval.tool_name !== call.tool.name || approval.status !== 'approved' || approval.args_json !== storedArgs || approval.args_hash !== argsHash) fail('approval_mismatch', 'Approval does not match these exact tool arguments');
     const changed = db.prepare("UPDATE agent_approvals SET status='consumed' WHERE id=? AND status='approved' AND args_hash=?").run(approvalId, argsHash);
     if (Number(changed.changes) !== 1) fail('approval_mismatch', 'Approval was already consumed');
     return approvalId;
@@ -347,7 +368,7 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
     active(id, context.signal);
     const approvalId = randomUUID(), argsJson = stableJson(call.args), argsHash = hash(`${call.tool.name}\n${argsJson}`), now = Date.now();
     const boundedPreview = boundedResult(preview, 24000).value;
-    db.prepare("INSERT INTO agent_approvals(id,run_id,call_id,tool_name,args_json,args_hash,preview_json,status,created_at,decided_at,covered_by) VALUES (?,?,?,?,?,?,?,'consumed',?,?,?)").run(approvalId, id, call.id, call.tool.name, argsJson, argsHash, JSON.stringify(boundedPreview), now, now, plan.id);
+    db.prepare("INSERT INTO agent_approvals(id,run_id,call_id,tool_name,args_json,args_hash,preview_json,status,created_at,decided_at,covered_by) VALUES (?,?,?,?,?,?,?,'consumed',?,?,?)").run(approvalId, id, call.id, call.tool.name, runSeals.has(id) ? stableJson(atRest(id, call.args)) : argsJson, argsHash, JSON.stringify(atRest(id, boundedPreview)), now, now, plan.id);
     emit(id, 'approval_covered', { approvalId, callId: call.id, name: call.tool.name, planId: plan.id, summary: typeof preview?.summary === 'string' ? preview.summary : null });
     return approvalId;
   }
@@ -391,7 +412,8 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
     const signal = control.controller.signal;
     try {
       active(id, signal);
-      const request = JSON.parse(readRun(id).request_json), budget = request.budget;
+      // round 25: the request as written (memory); the stored one has its goal sealed
+      const request = rawRequests.get(id) || JSON.parse(readRun(id).request_json), budget = request.budget;
       requirePrivateInference(request);
       const provenance = get(id).provenance;
       if (provenance && stableJson(provenance) !== stableJson(scheduledProvenance(request,{requireActive:false}))) fail('scheduled_provenance','Scheduled run provenance changed');
@@ -534,8 +556,9 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
           active(id, signal);
           transaction(db, () => {
             const add = db.prepare('INSERT INTO agent_messages(conversation_id,run_id,role,content,created_at) VALUES (?,?,?,?,?)');
-            add.run(request.conversationId, id, 'user', request.goal, Date.now());
-            add.run(request.conversationId, id, 'assistant', output, Date.now());
+            // round 25: the goal as stored (sealed by the guard), the answer sealed with the run's seal when the goal held PHI
+            add.run(request.conversationId, id, 'user', JSON.parse(readRun(id).request_json).goal, Date.now());
+            add.run(request.conversationId, id, 'assistant', atRest(id, output), Date.now());
           });
           emit(id, 'completed', { output }, { status: 'completed', output });
           return;
@@ -747,6 +770,10 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
       if (request.budget.maxCostUsd <= 0 || request.budget.maxCostUsd > cloudProvider.maxRunCostUsd) fail('cloud_budget', 'Cloud runs require a positive maxCostUsd within the server per-run ceiling');
       cloudProvider.getModelInfo(request.model);
     }
+    // round 25 (ruling 4): the shared inbound guard, before anything is stored or any model runs
+    const guard = await guardInbound({ text: request.goal, origin: 'operator' });
+    if (guard.emergency) throw Object.assign(new AgentError('clinical_emergency', guard.reply), { status: 422, emergency: true, rule: guard.rule, lang: guard.lang });
+    const sealedGoal = guard.sealedText;
     const inputHash = hash(stableJson(request));
     const previous = db.prepare('SELECT id,input_hash,request_json FROM agent_runs WHERE request_id=?').get(request.requestId);
     if (previous) {
@@ -776,7 +803,8 @@ export function createAgentService({ db, workspace, ollamaUrl, fetchImpl = fetch
     if(request.imageMode==='local-tool')markLocal(request.conversationId,'local-vision-helper');
     if(request.imageMode==='local-ocr')markLocal(request.conversationId,'local-ocr');
     const id = randomUUID(), now = Date.now(), deadline = now + request.budget.maxDurationMs;
-    db.prepare('INSERT INTO agent_runs(id,request_id,conversation_id,input_hash,request_json,status,usage_json,created_at,updated_at,deadline_at,provenance_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id, request.requestId, request.conversationId, inputHash, JSON.stringify(request), 'queued', JSON.stringify({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 }), now, now, deadline,provenance?JSON.stringify(provenance):null);
+    if (sealedGoal !== request.goal) { runSeals.set(id, guard.seal); rawRequests.set(id, request); capMap(runSeals); capMap(rawRequests); }
+    db.prepare('INSERT INTO agent_runs(id,request_id,conversation_id,input_hash,request_json,status,usage_json,created_at,updated_at,deadline_at,provenance_json) VALUES (?,?,?,?,?,?,?,?,?,?,?)').run(id, request.requestId, request.conversationId, inputHash, JSON.stringify({ ...request, goal: sealedGoal }), 'queued', JSON.stringify({ inputTokens: 0, outputTokens: 0, totalTokens: 0, costUsd: 0 }), now, now, deadline,provenance?JSON.stringify(provenance):null);
     if (planEntries) {
       // A plan approved before the run (an app build's one approval): recorded as a consumed workspace.plan approval and a
       // plan row, before any model call, so the run's covered writes trace back to it.
