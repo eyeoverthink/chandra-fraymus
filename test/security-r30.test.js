@@ -41,7 +41,7 @@ after(() => rmSync(SCRATCH, { recursive: true, force: true }));
 const FILL = {
   __R30_JWT_KEY__: ['careline', 'prod', 'jwt', '9f3b2c71d0a84e6b'].join('-'),
   __R30_AWS_ID__: ['AKIA', 'Q7RZ4TXLM2KD9WPE'].join(''),
-  __R30_AWS_SECRET__: ['wJ7rXkP2mQ9vL4sT', '8nB3cF6hY1zA5dE0gR2uI9oK'].join(''),
+  __R30_AWS_SECRET__: ['wJ7rXkP2', 'mQ9vL4sT', '8nB3cF6h', 'Y1zA5dE0', 'gR2uI9oK'].join(''),
 };
 let n = 0;
 const fill = (t) => Object.entries(FILL).reduce((s, [k, v]) => s.split(k).join(v), t);
@@ -70,7 +70,7 @@ const lineIn = (root, rel, needle) => readFileSync(join(root, rel), 'utf8').spli
 const CLI = resolve(HERE, '..', 'scripts', 'security-scan.mjs');
 const cli = (...args) => spawnSync(process.execPath, [CLI, ...args], { encoding: 'utf8', env: { ...process.env }, timeout: 120_000 });
 
-// ── HTTP setup (before any test: node:test starts tests while the module awaits) ───────────────────────────────────────────────────────────────
+// ── HTTP setup (before any test: node:test starts tests while the module awaits) ────────────────────────────────────
 const BOOT = ['r30', 'boot', 'admin', 'token', 'only', 'for', 'this', 'test', 'file'].join('-');
 const prevEnv = { token: process.env.MCP_ADMIN_TOKEN, user: process.env.MCP_ADMIN_USER };
 process.env.MCP_ADMIN_TOKEN = BOOT; delete process.env.MCP_ADMIN_USER;
