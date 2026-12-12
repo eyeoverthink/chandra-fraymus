@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
 import { likelySafe, maskSecrets, SECRET_RULE_IDS } from './tier.js';
-import { buildAuthModel, gateBehaviour } from './auth-model.js';
+import { buildAuthModel, gateBehaviour, ASYNC_VERIFY, awaitedAt } from './auth-model.js';
 import { ROUTE_OBJ_NAME } from './router-graph.js';
 export { SECRET_RULE_IDS };
 
@@ -2113,6 +2113,7 @@ function credentialGates(body, target) {
     const open = vm[0].endsWith('(') ? vm.index + vm[0].length - 1 : -1;
     const close = open >= 0 ? matching(flat, open) : -1;
     const end = close >= 0 ? close + 1 : vm.index + vm[0].length;
+    if (unawaitedVerify(flat, vm, open, close)) continue;                                        // round 24: a Promise decides nothing
     if (THROWING_VERIFY.test(vm[0]) ? throwGates(body, flat, vm.index, target) : boolGates(body, flat, vm.index, end, target)) return true;
   }
   return false;
@@ -2121,6 +2122,17 @@ function credentialGates(body, target) {
 function pathToRegex(p) {
   const esc = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/:[\w$]+/g, '[^/]+').replace(/\\\*/g, '.*').replace(/\*/g, '.*');
   return new RegExp(`^${esc}(?:/|$)`);
+}
+/** Round 24 (ruling 1): an async verifier (bcrypt.compare, argon2.verify, jose jwtVerify ...) whose Promise is not awaited. */
+function unawaitedVerify(flat, vm, open, close) {
+  return ASYNC_VERIFY.test(vm[0]) && !awaitedAt(flat, vm.index, open, close);
+}
+/** Round 24 (ruling 1): a helper that returns a Promise (it awaits, or calls an async verifier): its call must be awaited. */
+const ASYNC_VERIFY_G = new RegExp(ASYNC_VERIFY.source, 'g');
+function promiseHelper(d) {
+  const b = String(d?.body || '');
+  ASYNC_VERIFY_G.lastIndex = 0;
+  return /\bawait\b|\.\s*then\s*\(|\bnew\s+Promise\b/.test(prepare(b).flat) || ASYNC_VERIFY_G.test(b);
 }
 
 function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file.js') {
@@ -2211,9 +2223,12 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // round 23 (ruling 1): every check in the body, each with how its failure shows: a value to test, or a throw
     const checks = [];
     const bflat = prepare(body).flat;
+    // round 24 (ruling 1): an async verifier whose Promise is not awaited is no check (the Promise is always truthy)
+    let unawaited = null;
     for (const vm of body.matchAll(VERIFY_CRED_RE)) {
       const open = vm[0].endsWith('(') ? vm.index + vm[0].length - 1 : -1;
       const close = open >= 0 ? matching(bflat, open) : -1;
+      if (unawaitedVerify(bflat, vm, open, close)) { unawaited ||= vm[0].replace(/\s+/g, '').replace(/\($/, '()'); continue; }
       checks.push({ pos: vm.index, end: close >= 0 ? close + 1 : vm.index + vm[0].length, throws: THROWING_VERIFY.test(vm[0]), what: vm[0].replace(/\s+/g, '').replace(/\($/, '()') });
     }
     for (const cm of body.matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)) {
@@ -2228,6 +2243,8 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
         // a helper that throws when its own check fails refuses the caller itself; any other helper hands back a value
         const helperThrows = /\bthrow\b/.test(prepare(d.body).flat) && credentialGates(d.body, d.body.length);
         const open = cm.index + cm[0].length - 1, close = matching(bflat, open);
+        // round 24 (ruling 1): a helper that returns a Promise decides nothing unless its call is awaited
+        if (promiseHelper(d) && !awaitedAt(bflat, cm.index, open, close)) { unawaited ||= `${cm[1]}() (${x.what})`; continue; }
         checks.push({ pos: cm.index, end: close >= 0 ? close + 1 : open + 1, throws: helperThrows, what: `${cm[1]}() (${x.what})` });
       }
     }
@@ -2237,7 +2254,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // a session must refuse the caller when the check fails, BEFORE it issues, on every path (round 23, ruling 1)
     const writes = WRITE_RE.test(text);
     const gating = issue ? checks.find(c => (c.throws ? throwGates(body, bflat, c.pos, issue.pos) : boolGates(body, bflat, c.pos, c.end, issue.pos))) : null;
-    const v = { issue, verify: gating || verify, ungated: !!(issue && verify && !gating), verifiedFirst: issue ? !!gating : !!(verify && (rejects || !writes)) };
+    const v = { issue, verify: gating || verify, unawaited, ungated: !!(issue && verify && !gating), verifiedFirst: issue ? !!gating : !!(verify && checks.length && (rejects || !writes)) };
     flowCache.set(body, v);
     return v;
   };
