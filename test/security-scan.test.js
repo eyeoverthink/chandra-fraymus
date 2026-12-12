@@ -115,11 +115,11 @@ const CASES = [
     "app.use('/ftp', serveIndex('ftp', { icons: true }));",
     "app.use('/ftp', express.static('ftp'));"],
   ['express/missing-auth',
-    "const app = express();\napp.post('/api/orders', (req, res) => { db.save(req.body); res.json({ ok: true }); });",
-    "const app = express();\napp.post('/api/orders', requireAuth, (req, res) => { db.save(req.body); res.json({ ok: true }); });"],
+    "const app = express();\napp.post('/api/orders', (req, res) => { db.save({ item: req.body.item }); res.json({ ok: true }); });",
+    "const app = express();\napp.post('/api/orders', requireAuth, (req, res) => { db.save({ item: req.body.item }); res.json({ ok: true }); });"],
   ['express/missing-auth',
-    "const app = express();\napp.put('/api/items/:id', (req, res) => { db.save(req.body); res.json({}); });",
-    "const app = express();\napp.use('/api/items', isAuthorized());\napp.put('/api/items/:id', (req, res) => { db.save(req.body); res.json({}); });"],
+    "const app = express();\napp.put('/api/items/:id', (req, res) => { db.save({ item: req.body.item }); res.json({}); });",
+    "const app = express();\napp.use('/api/items', isAuthorized());\napp.put('/api/items/:id', (req, res) => { db.save({ item: req.body.item }); res.json({}); });"],
 ];
 
 test('each rule fires on its vulnerable fixture and stays quiet on the safe twin', () => {
@@ -152,7 +152,7 @@ test('taint: sanitiser and numeric cast break the flow; stored data is not claim
 });
 
 test('missing-auth: a real gate mounted on a prefix covers routes under it; a state-filling middleware does not', () => {
-  const route = "app.post('/api/orders', (req, res) => { db.save(req.body); res.json({}); });";
+  const route = "app.post('/api/orders', (req, res) => { db.save({ item: req.body.item }); res.json({}); });";
   assert.ok(!has("app.use('/api', requireScopedApiAuth());\n" + route, 'express/missing-auth'));
   assert.ok(!has("app.use(requireAuth());\n" + route, 'express/missing-auth'));
   // updateAuthenticatedUsers() only loads a map: it is not a gate

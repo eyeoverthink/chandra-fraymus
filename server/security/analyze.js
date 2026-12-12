@@ -1841,18 +1841,34 @@ const wholeBodyRe = (src) => new RegExp([
   String.raw`\.\s*(?:insert\w*|create\w*|save|update\w*|upsert|build|bulkCreate|set|values|merge)\s*\(\s*(?:await\s+)?${src}\s*[,)]`,
   String.raw`\bnew\s+[A-Z][\w$]*\s*\(\s*${src}\s*[,)]`,
   String.raw`\[\s*${src}\s*[\],]`,
+  // round 24 (ruling 3): prisma `data: req.body`, mongo `$set: req.body`, and the update document passed as the second
+  // argument (mongoose findByIdAndUpdate(id, req.body), updateOne(filter, req.body), sequelize-style update(filter, body))
+  String.raw`(?:\bdata|\$set|\$setOnInsert)\s*:\s*(?:await\s+)?${src}\s*[,}]`,
+  String.raw`\.\s*(?:findByIdAndUpdate|findOneAndUpdate|findOneAndReplace|updateOne|updateMany|replaceOne|update|upsert)\s*\(\s*(?:[^;()]|\([^;()]*\))*?,\s*(?:await\s+)?${src}\s*[,)]`,
 ].join('|'));
 const WHOLE_BODY_RE = wholeBodyRe(BODY_SRC);
 /** Round 23 (ruling 2): how a handler writes the whole request body into the store, or null. */
 export function massAssignment(text) {
-  const t = String(text || '');
+  let t = String(text || '');
   if (!WRITE_RE.test(t)) return null;
+  // round 24: hashing the body (a webhook HMAC check: createHmac(...).update(req.body)) writes nothing to a store
+  if (/\bcreate(?:Hash|Hmac|Sign|Verify|Cipheriv|Decipheriv)\s*\(/.test(t)) {
+    t = t.replace(/\bcreate(?:Hash|Hmac|Sign|Verify|Cipheriv|Decipheriv)\s*\((?:[^()]|\([^()]*\))*\)\s*\.\s*update\s*\(/g, s => s.replace(/update\s*\($/, 'digestOf('));
+    for (const v of [...t.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[\w$]+\s*\.\s*)?create(?:Hash|Hmac|Sign|Verify|Cipheriv|Decipheriv)\s*\(/g)].map(x => x[1])) {
+      t = t.replace(new RegExp(String.raw`(?<![\w$.])${v.replace(/\$/g, '\\$')}\s*\.\s*update\s*\(`, 'g'), `${v}.digestOf(`);
+    }
+  }
   const m = t.match(WHOLE_BODY_RE);
   if (m) return m[0].replace(/\s+/g, ' ').slice(0, 60);
-  // an alias of the whole body: const data = req.body; insert(data)
-  for (const a of t.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*${BODY_SRC}\s*(?:;|\n|$)`, 'g'))) {
-    const hit = t.match(wholeBodyRe(String.raw`\b${a[1].replace(/\$/g, '\\$')}\b`));
-    if (hit) return `${a[0].trim().replace(/;$/, '')}; ${hit[0].replace(/\s+/g, ' ').slice(0, 50)}`;
+  // an alias of the whole body: const data = req.body; insert(data). Round 24 (ruling 3): the rest of the body after
+  // a few fields are taken out (`const { id, ...rest } = req.body`) still carries every other field the caller sent
+  const aliases = [
+    ...[...t.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*${BODY_SRC}\s*(?:;|\n|$)`, 'g'))].map(a => [a[1], a[0], a.index + a[0].length]),
+    ...[...t.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s*\{[^{}]*?\.\.\.\s*([A-Za-z_$][\w$]*)\s*\}\s*=\s*(?:await\s+)?${BODY_SRC}${NOT_MEMBER}`, 'g'))].map(a => [a[1], a[0], a.index + a[0].length]),
+  ];
+  for (const [name, decl, after] of aliases) {
+    const hit = t.slice(after).match(wholeBodyRe(String.raw`\b${name.replace(/\$/g, '\\$')}\b`));
+    if (hit) return `${decl.trim().replace(/;$/, '')}; ${hit[0].replace(/\s+/g, ' ').slice(0, 50)}`;
   }
   return null;
 }
@@ -2145,11 +2161,6 @@ function credentialGates(body, target) {
   }
   return false;
 }
-
-function pathToRegex(p) {
-  const esc = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/:[\w$]+/g, '[^/]+').replace(/\\\*/g, '.*').replace(/\*/g, '.*');
-  return new RegExp(`^${esc}(?:/|$)`);
-}
 /** Round 24 (ruling 1): an async verifier (bcrypt.compare, argon2.verify, jose jwtVerify ...) whose Promise is not awaited. */
 function unawaitedVerify(flat, vm, open, close) {
   return ASYNC_VERIFY.test(vm[0]) && !awaitedAt(flat, vm.index, open, close);
@@ -2160,6 +2171,11 @@ function promiseHelper(d) {
   const b = String(d?.body || '');
   ASYNC_VERIFY_G.lastIndex = 0;
   return /\bawait\b|\.\s*then\s*\(|\bnew\s+Promise\b/.test(prepare(b).flat) || ASYNC_VERIFY_G.test(b);
+}
+
+function pathToRegex(p) {
+  const esc = p.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/:[\w$]+/g, '[^/]+').replace(/\\\*/g, '.*').replace(/\*/g, '.*');
+  return new RegExp(`^${esc}(?:/|$)`);
 }
 
 function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file.js') {
@@ -2600,6 +2616,17 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const judged = mws.map(t => ({ t, ...gate(t) }));
     const chainGate = judged.find(j => j.gate);
     const touchesPhi = PHI_ROUTE.test(full) || PHI_DATA.test(handlerText) || touchesPhiBody(hr.body);
+    // round 24 (ruling 3): a write of the whole request body is a gap on every route, gated or not: behind a gate, any
+    // signed-in caller can still set its own role, admin or permission flag (the 164.312(a)(1) failure)
+    const mass = !isRead && hr.resolved ? massAssignment(expanded(hr.body)) : null;
+    if (mass) {
+      const gatedBy = chainGate ? chainGate.why : st.state === 'gated' ? st.why : null;
+      if (opts.authStats) opts.authStats.endpoints++;
+      entry('gap', `it writes the whole request body into the store (${mass})${gatedBy ? `; it is behind a gate (${String(gatedBy).slice(0, 120)}), but any caller who passes it` : ': the caller'} can set any field, a role, admin or permission flag included; pick the fields explicitly`);
+      findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200),
+        message: `${method.toUpperCase()} ${full || '(dynamic path)'} writes the whole request body into the store (${mass})${gatedBy ? ' behind its gate: any signed-in caller' : ' with no gate: the caller'} can set any field, including a role or admin flag (mass assignment).`, massAssignment: true });
+      continue;
+    }
     // a read is a gap when it serves protected records: a patient-data path or query, or one record (`/:id`) next to
     // routes or routers that need a login. Round 22 (rulings 1 and 3): any other ungated read is public only when it
     // touches no data store, or reads only tables on the scan root's public-data list; another table is "unknown"; a
@@ -2654,20 +2681,15 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // a handler that checks a credential it was sent and then issues a session or token is a sign-in (public by design);
     // one that checks the caller and issues nothing is gated by that check
     if (selfGate && !(af?.issue && af.verifiedFirst)) { entry('gated', `${selfWho} checks the caller itself: ${selfGate}`); ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
-    // round 23 (ruling 2): a write of the whole request body sets privileges from the body, whatever else it checks
-    const mass = !isRead && hr.resolved ? massAssignment(expanded(hr.body)) : null;
-    if (mass) {
-      entry('gap', `it writes the whole request body into the store (${mass}): the caller can set any field, a role, admin or permission flag included; pick the fields explicitly`);
-      findings.push({ ...base, message: `${method.toUpperCase()} ${full} writes the whole request body into the store (${mass}) with no gate: the caller can set any field, including a role or admin flag (mass assignment).${decoyNote}${mountNote}` });
-      continue;
-    }
+    // round 23 (ruling 2) / round 24 (ruling 3): a write of the whole request body was judged above, gated or not
     if (af?.verifiedFirst) { entry('public', `a real sign-in, sign-up or OAuth callback: its handler checks a credential (${af.verify.what})${af.issue ? ` and a failed check refuses the caller on every path before it issues a session or token (${af.issue.what})` : ', and refuses the caller otherwise'}`); continue; }
     const acct = !isRead && hr.resolved ? accountFlow(hr.body) : null;
     if (acct?.gap) { entry('gap', acct.gap); findings.push({ ...base, message: `${method.toUpperCase()} ${full}: ${acct.gap}.${decoyNote}${mountNote}` }); continue; }
     if (acct) { entry('public', acct); continue; }
     if (af?.issue && af.ungated) {
       // round 23 (ruling 1): a check whose result does not decide the flow is no check
-      const why = `it calls ${af.verify.what}, but the result does not decide whether the caller is refused before it issues a session or token (${af.issue.what}): the result is ignored, used only after the token is issued, or checked on only one path, so anyone can sign in as any account`;
+      const why = af.unawaited ? `it calls ${af.unawaited} without await: the check returns a Promise, which is always truthy, so a wrong password or a bad token still passes and the handler issues a session or token (${af.issue.what}): anyone can sign in as any account`
+        : `it calls ${af.verify.what}, but the result does not decide whether the caller is refused before it issues a session or token (${af.issue.what}): the result is ignored, used only after the token is issued, or checked on only one path, so anyone can sign in as any account`;
       entry('gap', why);
       findings.push({ ...base, message: `${method.toUpperCase()} ${full} issues a session or token (${af.issue.what}) whatever ${af.verify.what} returns: a failed check does not refuse the caller first, so anyone can sign in as any account.${decoyNote}${mountNote}` });
       continue;
