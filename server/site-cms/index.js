@@ -23,7 +23,9 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { extname, join, relative, resolve, isAbsolute } from 'node:path';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
-import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, placeholderImages, publishProblems, runQualityGate, SECTION_TYPES } from '../media/site-builder.js';
+import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, FIELD_LABELS, ownerProblems, placeholderImages, runQualityGate, SECTION_TYPES } from '../media/site-builder.js';
+import { BUILDER_WRITTEN_LOCALES } from '../media/site-ui-strings.js';
+import { bidiFields, bidiMessage } from '../media/bidi.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
 import { KEYS_DIR, sealSecret, unsealSecret, writeSecretFile } from '../key-store.js';
@@ -79,7 +81,7 @@ export function importSite(slug, spec, { baseDir, by = 'import', fromBrief = fal
   const base = JSON.parse(JSON.stringify(spec));
   // round 18 review: the emergency-number record (with its owner override) and machineTranslationLater are the owner's
   // word, given in a brief; a raw imported spec cannot bring its own (they would waive publish checks)
-  if (!fromBrief) { delete base.emergency; delete base.machineTranslationLater; }
+  if (!fromBrief) { delete base.emergency; delete base.machineTranslationLater; delete base.nativeReviewConfirmed; }
   const pages = base.pages; delete base.pages;
   const coll = { clinics: [], providers: [], properties: [] };
   for (const p of pages) {
@@ -163,12 +165,45 @@ function reviewList(slug) {
   const base = JSON.parse(siteRow(slug).spec);
   walk(base, '', { collection: 'site', id: slug });
   for (const l of base.uiNeedsTranslation || []) out.push({ collection: 'site', id: slug, path: `ui.${l}`, kind: 'ui', locale: l });
+  // round 20: Hebrew, Tamil, isiZulu and Afrikaans wording was written by the builder (native review recommended):
+  // one line per such locale until the owner confirms a native speaker has read it (then publishing may go ahead)
+  const confirmedNative = new Set((base.nativeReviewConfirmed || []).map(x => String(x).toLowerCase()));
+  for (const l of localesOf(siteRow(slug))) {
+    const b = String(l).toLowerCase().split('-')[0];
+    if (BUILDER_WRITTEN_LOCALES.includes(b) && !confirmedNative.has(String(l).toLowerCase()) && !confirmedNative.has(b)) out.push({ collection: 'site', id: slug, path: `native.${b}`, kind: 'native', locale: b });
+  }
   groupReview(out);
+  for (const r of out) r.message = reviewMessage(r);
   // photos first: while the site still shows generated placeholder art, "add real photos" heads the list (it changes
   // the look more than anything else on it); it names where the placeholders are. Not a publish blocker.
   const pics = placeholderImages(assembleSpec(slug));
-  if (pics.placeholders) out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label: pics.onlyPlaceholders ? `Add real photos: all ${pics.placeholders} pictures are placeholder art` : `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art` });
+  if (pics.placeholders) { const label = pics.onlyPlaceholders ? `Add real photos: all ${pics.placeholders} pictures are placeholder art` : `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art`; out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label, message: `${label}. Upload them in the Images tab and pick them for each section.` }); }
   return out;
+}
+
+// ── round 20: what the owner reads ──────────────────────────────────────────────────────────────────────────────────
+// Every review line and publish refusal has a plain sentence for the site owner (message): no file names, no spec
+// paths, no brief fields and no code flags (R20: "add lines to server/media/site-starter-i18n-*.js", "add spec.ui.he"
+// inside the CMS). The developer's line, where there is one, stays in a separate field (detail / details).
+const langEn = code => { try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code; } catch { return code; } };
+const fieldEn = f => (f === '*' ? 'details' : (FIELD_LABELS[f] || f).replace(/ \(.*\)$/, ''));
+const andEn = xs => { try { return new Intl.ListFormat('en', { type: 'conjunction' }).format(xs); } catch { return xs.join(', '); } };
+function reviewMessage(r) {
+  const loc = r.locale || /\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$/.exec(r.path || '')?.[1] || '';
+  const lang = loc ? langEn(loc) : 'this language';
+  switch (r.kind) {
+    case 'photos': return `${r.label}.`;
+    case 'placeholder': {
+      const fields = andEn((r.fields || []).map(fieldEn));
+      if (r.group) return `The ${fields} of ${r.items.length} items is a sample we filled in. Change them, or press "Confirm all ${r.items.length}" if it is true for every one of them.`;
+      const many = (r.fields || []).length > 1 || r.fields?.[0] === '*';
+      return `${r.label ? `"${String(r.label).slice(0, 80)}": the ` : 'The '}${fields} ${many ? 'are samples' : 'is a sample'} we filled in. Change ${many ? 'them' : 'it'}, or press Confirm if ${many ? 'they are' : 'it is'} true for your business.`;
+    }
+    case 'translate': return `Not yet in ${lang}: "${String(r.text || '').slice(0, 80)}" is shown in ${r.from ? langEn(r.from) : 'another language'} for now. Type the ${lang} text in the editor.`;
+    case 'ui': return `The ${lang} pages still have their menu, buttons and form labels in English. Add the ${lang} wording for them.`;
+    case 'native': return `The ${lang} wording was written by our site builder, not by a native speaker (native review recommended). Press Confirm once a ${lang} speaker has read the ${lang} pages.`;
+    default: return `This ${lang} text was translated by machine. Check it, then save it to mark it reviewed.`;
+  }
 }
 
 /**
@@ -264,6 +299,16 @@ export function confirmPlaceholder(slug, { collection, id, path = '', field = nu
     const fields = field ? [field] : was === true ? true : Array.isArray(was) ? was : true;
     node.confirmed = node.confirmed === true || fields === true ? true : [...new Set([...(Array.isArray(node.confirmed) ? node.confirmed : []), ...fields])];
   };
+  // round 20: the owner confirms that a native speaker has read the builder-written wording of one locale (path native.<code>)
+  const native = collection === 'site' ? /^native\.([a-z]{2,3})$/.exec(String(path || '')) : null;
+  if (native) {
+    if (!BUILDER_WRITTEN_LOCALES.includes(native[1])) throw err(`nothing to confirm at ${path}`, 404);
+    const base = JSON.parse(r.spec);
+    base.nativeReviewConfirmed = [...new Set([...(Array.isArray(base.nativeReviewConfirmed) ? base.nativeReviewConfirmed : []), native[1]])];
+    db.prepare('UPDATE site_cms_sites SET spec = ?, updated_at = ? WHERE slug = ?').run(JSON.stringify(base), Date.now(), r.slug);
+    record(id ? String(id).slice(0, 120) : null);
+    return { confirmed: { collection, id, path, field: null }, by };
+  }
   if (collection === 'site') {
     const base = JSON.parse(r.spec);
     drop(path ? nodeAt(base, path) : base);
@@ -316,6 +361,8 @@ function validateItem(collection, data) {
     else if (data.sections[0]?.type !== 'hero') p.push('the first section of a page must be its hero');
   }
   if (JSON.stringify(data).length > 200_000) p.push('item is too large (200 KB max)');
+  // round 20: a hidden text-direction character in a name or title (R20: U+202E reversed the brand on every page)
+  for (const f of bidiFields(data)) p.push(bidiMessage(f));
   return p;
 }
 
@@ -635,8 +682,9 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
   const rel = join(siteDir(r.slug), 'releases');
   mkdirSync(rel, { recursive: true });
   // sample facts nobody confirmed and strings still in another language never go live (the preview shows both)
-  const blocked = publishProblems(assembleSpec(r.slug));
-  if (blocked.length) { const e = err(`publish blocked: ${blocked.length} item(s) need a person first (see problems; each names its fix). The first: ${blocked[0]}`, 409); e.problems = blocked; throw e; }
+  // round 20: the owner reads plain sentences (messages); the developer lines stay in details (and problems, as before)
+  const blocked = ownerProblems(assembleSpec(r.slug));
+  if (blocked.length) { const e = err(`publish blocked: ${blocked.length === 1 ? 'one thing needs' : `${blocked.length} things need`} you before this site can go live. The first: ${blocked[0].message}`, 409); e.messages = blocked.map(x => x.message); e.details = blocked.map(x => x.detail); e.problems = e.details; throw e; }
   const outDir = join(rel, String(Date.now()));
   let build, gateResult;
   try {
@@ -711,7 +759,7 @@ function serveFrom(root, sub, res, { csp, frame }) {
 }
 
 export function installSiteCmsRoutes(app) {
-  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message, ...(e.gate ? { gate: { failures: e.gate.failures, axe: e.gate.axe && { violations: e.gate.axe.violations }, lighthouseMin: e.gate.lighthouse?.min } } : {}), ...(e.problems ? { problems: e.problems } : {}) }) : e.name === 'SiteBuildError' ? res.status(422).json({ error: 'the site does not build', problems: e.problems }) : next(e)));
+  const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message, ...(e.gate ? { gate: { failures: e.gate.failures, axe: e.gate.axe && { violations: e.gate.axe.violations }, lighthouseMin: e.gate.lighthouse?.min } } : {}), ...(e.messages ? { messages: e.messages } : {}), ...(e.problems ? { problems: e.problems } : {}) }) : e.name === 'SiteBuildError' ? res.status(422).json({ error: 'the site does not build', problems: e.problems }) : next(e)));
   // Share links live outside /api: whoever holds a valid, unexpired, unrevoked signed link may read the snapshot, and
   // nothing else. Read-only: forms post nowhere, scripts run in an opaque-origin sandbox, search engines are told no.
   app.get(/^\/site-share\/([A-Za-z0-9._-]+)(\/.*)?$/, (req, res) => {

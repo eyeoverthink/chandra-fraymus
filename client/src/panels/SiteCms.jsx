@@ -232,7 +232,7 @@ function ImagesTab({ site, slug, reload, run, setMsg }) {
 
 // What a person must look at before publishing: sample facts the starter invented (edit them, or confirm they are
 // true), strings with no text in a language yet, and English interface copies. Machine translations are listed too.
-const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation' };
+const KIND_LABEL = { photos: 'Add real photos', placeholder: 'Sample fact', translate: 'Not translated', ui: 'Interface in English', review: 'Machine translation', native: 'Native review' };
 function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos }) {
   // photos first: the server puts "add real photos" at the top while placeholder art remains; keep it there
   const review = [...raw.filter(r => r.kind === 'photos'), ...raw.filter(r => r.kind !== 'photos')];
@@ -245,12 +245,11 @@ function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos }) {
         {review.map((r, i) => (
           <li key={i} style={{ display: 'flex', gap: 8, alignItems: 'center', padding: '4px 0', borderBottom: '1px solid #333' }}>
             <span style={{ ...S.badge, minWidth: 120 }}>{KIND_LABEL[r.kind || 'review']}</span>
-            <span style={{ flex: 1 }}>
-              {r.kind === 'photos' ? <>{r.label}. Upload them in the Images tab (alt text in every language) and pick them in each section, or attach them when creating a site from a brief.</> : <>{r.collection}/{r.id} {r.path && <code>{r.path}</code>}</>}
-              {r.kind === 'placeholder' && <> · {r.label} · {r.fields.join(', ')}</>}
-              {r.kind === 'translate' && <> · shown in {r.from}: “{r.text.slice(0, 80)}”</>}
-              {r.kind === 'ui' && <> · add translated interface strings for {r.locale}</>}
+            {/* round 20: the owner reads the server's plain sentence; where it lives (collection, path) is only a tooltip */}
+            <span style={{ flex: 1 }} title={r.kind === 'photos' ? undefined : [r.collection, r.id, r.path].filter(Boolean).join(' / ')}>
+              {r.message || (r.kind === 'photos' ? <>{r.label}. Upload them in the Images tab (alt text in every language) and pick them in each section.</> : r.label || r.kind)}
             </span>
+            {r.kind === 'native' && <button style={S.btn} onClick={() => confirm(r)} title="A native speaker has read these pages">Confirm</button>}
             {r.kind === 'placeholder' && <button style={S.btn} onClick={() => confirm(r)} title={r.group ? `The sample ${r.field} is true for all ${r.items.length} items` : 'The sample is true for this business'}>{r.group ? `Confirm all ${r.items.length}` : 'Confirm'}</button>}
             {r.kind === 'photos' && onPhotos && <button style={S.btn} onClick={onPhotos}>Open Images</button>}
           </li>))}
@@ -366,7 +365,8 @@ export default function SiteCms() {
   useEffect(() => { loadSites(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setSel(null); setDraft(null); loadSite(); if (slug) api('GET', `/api/sites/cms/${slug}/section-types`).then(setTypes).catch(() => {}); }, [slug]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const run = async (label, fn) => { setBusy(label); setMsg(null); try { await fn(); } catch (e) { setMsg({ ok: false, text: e.message + (e.data?.problems ? ': ' + e.data.problems.slice(0, 4).join('; ') : '') }); } finally { setBusy(''); } };
+  // round 20: a refusal shows the owner's plain sentences (messages); the developer lines (problems) stay out of view
+  const run = async (label, fn) => { setBusy(label); setMsg(null); try { await fn(); } catch (e) { setMsg({ ok: false, text: e.message + (e.data?.messages?.length > 1 ? ' Also: ' + e.data.messages.slice(1, 4).join(' ') : '') }); } finally { setBusy(''); } };
   const locales = site?.locales || ['en'];
   const reviewCounts = { review: (site?.review || []).filter(r => !r.kind || r.kind === 'review').length, blocking: (site?.review || []).filter(r => r.kind && r.kind !== 'review' && r.kind !== 'photos').length };
   const collTabs = ['clinics', 'providers', 'properties'].filter(c => c !== 'properties' || site?.collections?.properties?.length || site?.collections?.pages?.some(p => p.data.sections?.some(s => s.source === 'properties')));

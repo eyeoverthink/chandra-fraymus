@@ -483,3 +483,11 @@ const ZIP_PRIMARY = {
   fil: ['Ipinapakita ang mga klinika sa {country} para sa {zip}.', 'Nasa {others}? I-type ang {example}.'],
 };
 for (const [code, [m, o]] of Object.entries(ZIP_PRIMARY)) for (const t of [UI_EXTRA[code], FORM_ERRORS[code]]) if (t) { t.zipPrimary = m; t.zipPrimaryOther = o; }
+
+// ── round 20: Hebrew, Tamil, isiZulu and Afrikaans ───────────────────────────────────────────────────────────────────
+// The R20 audit's Israel (he/ar/ru/en), India (en/hi/ta) and South Africa (en/af/zu) clinic networks showed 54–536
+// English strings per page language with the model off (Hebrew and isiZulu had no interface table at all, Tamil and
+// Afrikaans no starter copy). These four locales are written by the builder; native review recommended. The owner's
+// review list says so for each of them, and publishing waits until the owner confirms a native speaker has read the
+// pages (publishProblems; nativeReviewConfirmed in the brief, or Confirm in the Site CMS Review list).
+export const BUILDER_WRITTEN_LOCALES = ['he', 'ta', 'zu', 'af'];
