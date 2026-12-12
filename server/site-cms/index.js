@@ -28,6 +28,7 @@ import { BUILDER_WRITTEN_LOCALES } from '../media/site-ui-strings.js';
 import { bidiControlIn, bidiFields, bidiMessage, codePointOf } from '../media/bidi.js';
 import { isPlaceholderHost, placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlNormal, siteUrlPlain } from '../media/public-url.js';
 import { foldDigits } from '../media/digits.js';
+import { aliasProblems, ALIASES_MAX, PLACE_NAME_MAX, placeNameProblems } from '../media/city-names.js';
 import { parseCsv, parseXliff, toCsv, toXliff, TranslationFileError } from './translations.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
@@ -861,6 +862,16 @@ function validateItem(collection, data) {
     if (!first(data.name)) p.push('a clinic needs a name');
     if (!data.address?.street || !data.address?.city) p.push('a clinic needs a street address and a city');
   }
+  // round 23: the town and district are a name, or one name per language; other names are a list of names
+  if (collection === 'clinics' || collection === 'properties') {
+    const what = collection === 'clinics' ? 'clinic' : 'hotel';
+    for (const [f, word] of [['city', 'town'], ['district', 'district']]) {
+      const why = placeNameProblems(data.address?.[f]);
+      if (why.includes('tooLong')) p.push(`the ${what}'s ${word} is too long (80 characters at most)`);
+      else if (why.length) p.push(`the ${what}'s ${word} must be a name, or one name for each language of the site`);
+    }
+    if (aliasProblems(data.aliases).length) p.push(`the ${what}'s other names must be a list of names (at most ${ALIASES_MAX}, each up to ${PLACE_NAME_MAX} characters)`);
+  }
   if ((collection === 'providers' || collection === 'properties') && !first(data.name)) p.push(`a ${collection === 'providers' ? 'provider' : 'property'} needs a name`);
   if (collection === 'pages') {
     if (!first(data.title)) p.push('a page needs a title');
@@ -873,6 +884,27 @@ function validateItem(collection, data) {
   return p;
 }
 
+/**
+ * Round 23: a town or district typed for one language only keeps the name it had in the other languages (the clinic
+ * editor has one City field per site language); one name for every language is stored as a plain name. Other names
+ * are trimmed, emptied ones dropped.
+ */
+function settlePlaceNames(data, was, codes) {
+  const out = { ...data, address: data.address ? { ...data.address } : data.address };
+  for (const f of ['city', 'district']) {
+    const v = out.address?.[f];
+    if (!v || typeof v !== 'object') continue;
+    const old = was?.address?.[f];
+    const given = Object.fromEntries(Object.entries(v).map(([k, x]) => [k.toLowerCase(), String(x).trim()]).filter(([, x]) => x));
+    const fallback = typeof old === 'string' ? old : null;
+    const full = Object.fromEntries(codes.map(l => [l, given[l] || (old && typeof old === 'object' ? cellText(old[l]) : '') || fallback || Object.values(given)[0]]));
+    for (const [k, x] of Object.entries(given)) if (!codes.includes(k)) full[k] = x;   // a language the site may add later
+    out.address[f] = new Set(Object.values(full)).size === 1 && Object.keys(full).every(k => codes.includes(k)) ? Object.values(full)[0] : full;
+  }
+  if (Array.isArray(out.aliases)) { const a = [...new Set(out.aliases.map(x => String(x).trim()).filter(Boolean))]; if (a.length) out.aliases = a; else delete out.aliases; }
+  return out;
+}
+
 /** Create or replace one item. The id in the URL wins over data.id. */
 export function saveItem(slug, collection, id, data, { by = 'staff', position = null } = {}) {
   const r = siteRow(slug);
@@ -882,10 +914,11 @@ export function saveItem(slug, collection, id, data, { by = 'staff', position = 
   data = foldNumberFields(data);   // round 22: phone, postcode, hours and prices in ASCII digits
   const problems = validateItem(collection, data);
   if (problems.length) throw err(problems.join('; '));
+  const existing = db.prepare('SELECT position, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
+  if (collection === 'clinics' || collection === 'properties') data = settlePlaceNames(data, existing ? JSON.parse(existing.data) : null, localesOf(r));
   const row = { ...data, id };
   if (collection === 'pages') ensureSectionIds(row);
   const t = Date.now();
-  const existing = db.prepare('SELECT position, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
   if (existing) settlePlaceholders(JSON.parse(existing.data), row);
   const pos = position ?? existing?.position ?? ((db.prepare('SELECT MAX(position) m FROM site_cms_items WHERE site = ? AND collection = ?').get(r.slug, collection)?.m ?? -1) + 1);
   db.prepare(`INSERT INTO site_cms_items (site, collection, id, data, position, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)

@@ -41,6 +41,8 @@ const listToText = (arr, lang) => (arr || []).map(x => (typeof x === 'string' ? 
 const textToList = (text, prev, lang) => text.split(',').map(s => s.trim()).filter(Boolean).map((s, i) => (prev?.[i] && typeof prev[i] === 'object' ? { ...prev[i], [lang]: s } : { [lang]: s }));
 const loc = (v, lang) => (typeof v === 'string' ? v : cell(v?.[lang]));
 const setLoc = (v, lang, s) => ({ ...(typeof v === 'object' && v ? v : typeof v === 'string' ? { en: v } : {}), [lang]: s });
+// round 23: a town or district per language; the languages not typed here keep their name (the server fills them)
+const setPlace = (v, lang, s) => ({ ...(typeof v === 'object' && v ? v : {}), [lang]: s });
 const get = (o, path) => path.split('.').reduce((x, k) => (x == null ? x : x[k]), o);
 
 function Field({ id, label, value, onChange, multiline, hint, review, type }) {
@@ -64,9 +66,13 @@ function ClinicForm({ data, lang, set }) {
       <Field id="c-name" label={`Name (${lang})`} value={loc(data.name, lang)} review={needsReview(data.name, lang)} onChange={v => set({ ...data, name: setLoc(data.name, lang, v) })} />
       <Field id="c-street" label="Street" value={a.street || ''} onChange={v => set({ ...data, address: { ...a, street: v } })} />
       <div style={{ ...S.row, alignItems: 'flex-start' }}>
-        <div style={{ flex: 2 }}><Field id="c-city" label="City" value={a.city || ''} onChange={v => set({ ...data, address: { ...a, city: v } })} /></div>
+        <div style={{ flex: 2 }}><Field id="c-city" label={`City (${lang})`} value={loc(a.city, lang)} onChange={v => set({ ...data, address: { ...a, city: setPlace(a.city, lang, v) } })} /></div>
         <div style={{ flex: 1 }}><Field id="c-region" label="State / region" value={a.region || ''} onChange={v => set({ ...data, address: { ...a, region: v } })} /></div>
         <div style={{ flex: 1 }}><Field id="c-postal" label="Postal code" value={a.postalCode || ''} onChange={v => set({ ...data, address: { ...a, postalCode: v } })} /></div>
+      </div>
+      <div style={{ ...S.row, alignItems: 'flex-start' }}>
+        <div style={{ flex: 1 }}><Field id="c-district" label={`District (${lang})`} value={loc(a.district, lang)} onChange={v => set({ ...data, address: { ...a, district: setPlace(a.district, lang, v) } })} /></div>
+        <div style={{ flex: 2 }}><Field id="c-aliases" label="Other names for this place (comma separated)" value={(data.aliases || []).join(', ')} onChange={v => set({ ...data, aliases: v.split(',').map(s => s.trimStart()) })} hint="Old names and other spellings people search for, e.g. Chittagong for Chattogram. Visitors never see them; the clinic finder matches them." /></div>
       </div>
       <Field id="c-phone" label="Phone" value={data.phone || ''} onChange={v => set({ ...data, phone: v })} />
       <Field id="c-hours" label="Opening hours" value={hours} onChange={v => set({ ...data, hours: parseHours(v) })} hint="e.g. Monday Tuesday Wednesday Thursday Friday 08:00-18:00; Saturday 09:00-13:00" />
@@ -104,7 +110,7 @@ function PropertyForm({ data, lang, set }) {
       <Field id="h-name" label="Name" value={first(data.name)} onChange={v => set({ ...data, name: v })} />
       <div style={{ ...S.row, alignItems: 'flex-start' }}>
         <div style={{ flex: 2 }}><Field id="h-street" label="Street" value={a.street || ''} onChange={v => set({ ...data, address: { ...a, street: v } })} /></div>
-        <div style={{ flex: 1 }}><Field id="h-city" label="City" value={first(a.city)} onChange={v => set({ ...data, address: { ...a, city: v } })} /></div>
+        <div style={{ flex: 1 }}><Field id="h-city" label={`City (${lang})`} value={loc(a.city, lang)} onChange={v => set({ ...data, address: { ...a, city: setPlace(a.city, lang, v) } })} /></div>
         <div style={{ flex: 1 }}><Field id="h-country" label="Country code" value={a.country || ''} onChange={v => set({ ...data, address: { ...a, country: v.toUpperCase().slice(0, 2) } })} /></div>
       </div>
       <Field id="h-code" label="Booking code (sent to the booking engine)" value={data.bookingCode || ''} onChange={v => set({ ...data, bookingCode: v })} />

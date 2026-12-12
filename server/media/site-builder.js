@@ -47,6 +47,7 @@ import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 import { nationalTable, pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
 import { placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlPlain, siteUrlProblem } from './public-url.js';
 import { searchNorm } from './digits.js';
+import { knownTownNames, namesOf } from './city-names.js';
 import { NATIONAL_POSTAL, POSTAL_FORMATS } from './postal-centroids.js';
 import { BUILDER_WRITTEN_LOCALES, DATE_LETTERS_EXTRA, FORM_ERRORS, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, SEARCH_UI, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
 import { starterKeyOf } from './site-starter-i18n.js';
@@ -1093,7 +1094,8 @@ function render(spec, ctx) {
   const teaserItems = s => teaserSource(spec, s.of);
   const isHotel = !brand.schemaType || /hotel|resort|lodging|inn|motel|hostel|bedandbreakfast/i.test(brand.schemaType);
   const orgId = `${spec.baseUrl}/#${isHotel ? 'hotel' : 'org'}`;
-  const postal = a => a && { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: a.city, postalCode: a.postalCode, addressRegion: a.region, addressCountry: a.country };
+  // round 23: a town named per language (address.city { bn, en }) is written in the page's language
+  const postal = (a, lang = spec.defaultLocale) => a && { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: t(a.city, lang) || undefined, postalCode: a.postalCode, addressRegion: a.region, addressCountry: a.country };
   // weekday names and times come from Intl, so no day or clock word needs a translation table
   const dayName = (d, lang) => new Intl.DateTimeFormat(lang, { weekday: 'short', timeZone: 'UTC' }).format(new Date(Date.UTC(2024, 0, 1 + DAYS.indexOf(d))));
   const clock = (hm, lang) => { const [h, m] = hm.split(':').map(Number); return new Intl.DateTimeFormat(lang, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).format(new Date(Date.UTC(2024, 0, 1, h, m))); };
@@ -1104,6 +1106,10 @@ function render(spec, ctx) {
   };
   const langName = (code, lang) => { try { const n = new Intl.DisplayNames([lang], { type: 'language' }).of(code); return n ? n[0].toLocaleUpperCase(lang) + n.slice(1) : code; } catch { return code; } };
   const serviceKey = (sv) => slugify(typeof sv === 'string' ? sv : cellText(sv?.[spec.defaultLocale] ?? Object.values(sv || {})[0] ?? ''));
+  // round 23: a town's filter key is its default-language name as a slug, else another language's name (a Bengali
+  // default locale has no Latin slug: every town collided on ""), else a short hash of the folded name
+  const townKey = a => slugify(t(a?.city, spec.defaultLocale)) || namesOf(a?.city).map(x => slugify(cellText(x))).find(Boolean)
+    || `t${[...searchNorm(t(a?.city, spec.defaultLocale))].reduce((h, ch) => (Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0), 2166136261).toString(36)}`;
 
   // a page knows its depth; every link is relative so the folder works under any sub-path (e.g. /sites/<slug>/)
   const linker = fromPath => target => {
@@ -1210,7 +1216,7 @@ function render(spec, ctx) {
     if (faqSecs.length) ld.push({ '@context': 'https://schema.org', '@type': 'FAQPage', inLanguage: lang, mainEntity: faqSecs.flatMap(s => s.items).map(q => ({ '@type': 'Question', name: t(q.q, lang), acceptedAnswer: { '@type': 'Answer', text: paragraphs(t(q.a, lang)).join(' ') } })) });
     const clinicLd = c => ({
       '@context': 'https://schema.org', '@type': c.schemaType || 'MedicalClinic', '@id': `${spec.baseUrl}/#clinic-${c.id}`, name: t(c.name, lang),
-      url: `${abs(pagePath(clinicPage, lang))}#clinic-${c.id}`, parentOrganization: { '@id': orgId }, address: postal(c.address),
+      url: `${abs(pagePath(clinicPage, lang))}#clinic-${c.id}`, parentOrganization: { '@id': orgId }, address: postal(c.address, lang),
       ...(c.phone ? { telephone: c.phone } : {}), ...(c.email ? { email: c.email } : {}),
       ...(c.geo ? { geo: { '@type': 'GeoCoordinates', latitude: c.geo.lat, longitude: c.geo.lng } } : {}),
       ...(c.hours?.length ? { openingHoursSpecification: c.hours.map(h => ({ '@type': 'OpeningHoursSpecification', dayOfWeek: h.days, opens: h.opens, closes: h.closes })) } : {}),
@@ -1242,7 +1248,7 @@ function render(spec, ctx) {
         ...(v.schemaSpecialties?.length ? { medicalSpecialty: v.schemaSpecialties } : {}),
         ...(v.languages?.length ? { knowsLanguage: v.languages } : {}),
         ...(typeof v.acceptingNewPatients === 'boolean' ? { isAcceptingNewPatients: v.acceptingNewPatients } : {}),
-        ...(c ? { address: postal(c.address), ...(c.phone ? { telephone: c.phone } : {}), memberOf: { '@id': `${spec.baseUrl}/#clinic-${c.id}` } } : { memberOf: { '@id': orgId } }),
+        ...(c ? { address: postal(c.address, lang),...(c.phone ? { telephone: c.phone } : {}), memberOf: { '@id': `${spec.baseUrl}/#clinic-${c.id}` } } : { memberOf: { '@id': orgId } }),
       });
     }
     if (!p.home) ld.push({ '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: [{ '@type': 'ListItem', position: 1, name: ui.home, item: hotelUrl }, { '@type': 'ListItem', position: 2, name: title, item: canonical }] });
@@ -1398,7 +1404,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const services = new Map(), cities = new Map(), fid = `cf-${s.id}`;
           for (const c of s.items) {
             for (const sv of c.services || []) services.set(serviceKey(sv), t(sv, lang));
-            cities.set(slugify(t(c.address.city, spec.defaultLocale)), t(c.address.city, lang));
+            cities.set(townKey(c.address), t(c.address.city, lang));
           }
           const sel = (id, label, all, map, attr) => `<div class="field"><label for="${fid}-${id}">${esc(label)}</label><select id="${fid}-${id}" ${attr}><option value="">${esc(all)}</option>${[...map].sort((x, y) => x[1].localeCompare(y[1], lang)).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join('')}</select></div>`;
           const filters = (services.size > 1 ? sel('svc', ui.byService, ui.allServices, services, 'data-filter-service') : '') + (cities.size > 1 ? sel('city', ui.byCity, ui.allCities, cities, 'data-filter-city') : '');
@@ -1456,7 +1462,9 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           // (anchors to every clinic); with JavaScript it lists the matching clinics, best first, and says how many in
           // the live region. A ?q= in the address runs the search when the page opens.
           const allText = v => (v == null ? [] : typeof v === 'string' ? [v] : isObj(v) ? ('text' in v ? [cellText(v)] : Object.values(v).map(cellText)) : []);
-          const searchKeys = c => [...new Set([c.address?.city, c.address?.region, c.address?.district, c.address?.neighbourhood, c.address?.neighborhood, c.name].flatMap(allText).map(searchNorm).filter(Boolean))].join('|');
+          // round 23: the clinic's other names (aliases: old names, common spellings) and the well-known names of its town
+          // and district (city-names.js: ঢাকা for Dhaka, Chittagong for Chattogram) are searched too, never shown
+          const searchKeys = c => { const own = [c.address?.city, c.address?.region, c.address?.district, c.address?.neighbourhood, c.address?.neighborhood, c.name].flatMap(allText); const towns = [c.address?.city, c.address?.district].flatMap(allText); return [...new Set([...own, ...(Array.isArray(c.aliases) ? c.aliases : []), ...knownTownNames(towns)].map(searchNorm).filter(Boolean))].join('|'); };
           const pcKey = c => searchNorm(c.address?.postalCode || '').replace(/ /g, '');
           const searchForm = `<form class="finder-controls" data-finder-search role="search" aria-label="${esc(ui.searchLabel)}" action="#${fid}-places" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.searchNone)}"><div class="field"><label for="${fid}-q">${esc(ui.searchLabel)}</label><input id="${fid}-q" name="q" type="search" autocomplete="off" spellcheck="false" maxlength="60"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.finderFilter)}</button></div></form>`;
           const controls = `${searchForm}${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>`;
@@ -1484,7 +1492,7 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const dir = c.geo ? `https://www.google.com/maps/dir/?api=1&destination=${c.geo.lat},${c.geo.lng}` : null;
             const img = c.image ? imgTag(c.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : '';
             const ll = tbl || areas ? pos(c) : null;
-            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic${tbl?.national ? ` data-cc="${esc(String(a.country || '').toLowerCase())}"` : ''} data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''} data-q="${esc(searchKeys(c))}"${pcKey(c) ? ` data-pc="${esc(pcKey(c))}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl || areas ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
+            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic${tbl?.national ? ` data-cc="${esc(String(a.country || '').toLowerCase())}"` : ''} data-city="${esc(townKey(a))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''} data-q="${esc(searchKeys(c))}"${pcKey(c) ? ` data-pc="${esc(pcKey(c))}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl || areas ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<div class="finder" data-finder>${controls}<ul class="clinics">${items}</ul>${placesIndex}</div></div></section>`;
         }
@@ -1738,7 +1746,7 @@ export const CLAIMS = {
   'svc:lab': /\b(lab tests?|laboratory|analyses|analisis clinicos)\b/u,
   'svc:vaccines': /\b(vaccinations?|vaccines?|vacunas?)\b/u,
 };
-const CLAIM_SKIP = new Set(['englishForNow', 'mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
+const CLAIM_SKIP = new Set(['aliases', 'reviewNote', 'englishForNow', 'mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
 const foldClaim = t => String(t).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’]/g, "'");
 /** The claim keys a piece of text makes. */
 export function claimsIn(text) {
