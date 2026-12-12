@@ -871,7 +871,7 @@ const R20_EMAIL = /(?<![\p{L}\p{N}._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}\s*(?:
 // round 20 review: the Rx label word may stand alone ("RX 0048213-07") and the number may carry a fill suffix ("-07", "/02")
 // round 20, fourth round (ruling 3): "℞ No.", "Prescription #:", "Rx No:", "RX NO.:", "Rx Nr.", "Rx Number -", "Script No." and the like,
 // followed by an id that may carry a short prefix ("44-701239", "A-339201") or a fill suffix ("-07")
-const R20_RX_NUM = /(?<![\p{L}])(?:℞|rx|r\/x|r×|r ×|prescription|script)\s*(?:#|no\.?|nr\.?|n[°º]|number|num\.?)?\s*[:.\-]?\s*[:.]?\s*((?:[A-Za-z]{1,3}-?|\d{1,4}-)?\d{4,14}(?:\s?[-\/]\s?\d{1,4})?)(?![\p{N}])/giu;
+const R20_RX_NUM = /(?<![\p{L}])(?:℞|rx|r\/x|r×|r\s+[x×]|prescription|script)\s*(?:#|no\.?|nr\.?|n[°º]|number|num\.?)?\s*[:.\-]?\s*[:.]?\s*((?:[A-Za-z]{1,3}-?|\d{1,4}-)?\d{4,14}(?:\s?[-\/]\s?\d{1,4})?)(?![\p{N}])/giu;
 const R20_RX_CTX = /(?<![\p{L}])(?:℞|rx\s*(?:#|no\.?|nr\.?|number|:)|prescription\s*(?:no\.?|number|:)|script\s*(?:#|no\.?)|r\/x|r×|r[x×]\s+\d|prescription\s*#|qty|quantity|refills?|sig\s*:|disp(?:ense[d]?)?\s*[:#]|prescriber|pharmacy|pharmacist|\bndc\b)/iu;
 const R20_CAPS_NAME = /(?<![\p{L}\p{N}])(\p{Lu}[\p{Lu}'’-]{1,30}),\s*(\p{Lu}[\p{Lu}'’-]{1,30})(?:\s+\p{Lu}\.?(?![\p{L}]))?/gu;
 const R20_PRESCRIBER = /(?<![\p{L}])(?:[Dd][Rr]\.?|[Dd]octor|[Pp]rescriber\s*:?|[Pp]rescribed\s+by\s*:?|MD\s*:)\s+((?:\p{Lu}\.\s?){0,3}\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}[\p{L}'’-]+)?)/gu;
@@ -974,7 +974,7 @@ function rebuildPng(buf) {
     if (pos === 8 && (type !== 'IHDR' || len !== 13)) return null;
     if (type === 'IHDR') ihdr = true;
     if (type === 'IDAT') idat = true;
-    if (PNG_KEEP.has(type)) keep.push(buf.subarray(pos, pos + 12 + len));
+    if (PNG_KEEP.has(type) && pngChunkSizeOk(type, len)) keep.push(buf.subarray(pos, pos + 12 + len));
     pos += 12 + len;
     if (type === 'IEND') { end = true; break; }
   }
@@ -984,6 +984,38 @@ function rebuildPng(buf) {
 }
 const JPEG_KEEP = m => m === 0xdb || m === 0xc4 || m === 0xdd || (m >= 0xc0 && m <= 0xcf && m !== 0xc8 && m !== 0xcc);
 const JPEG_SOF = m => m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc;
+// round 20, fifth round (REVIEW4 ruling 6): a kept chunk must have the size its type defines, so no text rides inside it
+// (IHDR 13, gAMA 4, sRGB 1, cHRM 32, IEND 0, PLTE 3..768 in threes, tRNS at most 256); any other size drops it
+function pngChunkSizeOk(type, len) {
+  switch (type) {
+    case 'IHDR': return len === 13;
+    case 'gAMA': return len === 4;
+    case 'sRGB': return len === 1;
+    case 'cHRM': return len === 32;
+    case 'IEND': return len === 0;
+    case 'PLTE': return len >= 3 && len <= 768 && len % 3 === 0;
+    case 'tRNS': return len >= 1 && len <= 256;
+    default: return true;   // IDAT: compressed picture data
+  }
+}
+// JPEG tables are parsed and re-emitted from what was parsed (a trailing tail that is no table is dropped); a frame, scan or restart
+// header must have exactly the length its fields give. → the segment to keep, or null.
+const jseg = (marker, body) => { const h = Buffer.from([0xff, marker, 0, 0]); h.writeUInt16BE(body.length + 2, 2); return Buffer.concat([h, body]); };
+function jpegTables(marker, body) {
+  const out = []; let p = 0;
+  if (marker === 0xdb) {   // DQT: Pq/Tq, then 64 (8-bit) or 128 (16-bit) values
+    while (p < body.length) { const pq = body[p] >> 4, tq = body[p] & 15, n = 1 + 64 * (pq + 1); if (pq > 1 || tq > 3 || p + n > body.length) break; out.push(body.subarray(p, p + n)); p += n; }
+  } else if (marker === 0xc4) {   // DHT: Tc/Th, 16 counts, then that many symbols (at most 256)
+    while (p + 17 <= body.length) { const tc = body[p] >> 4, th = body[p] & 15; let total = 0; for (let i = 1; i <= 16; i++) total += body[p + i]; const n = 17 + total; if (tc > 1 || th > 3 || total > 256 || p + n > body.length) break; out.push(body.subarray(p, p + n)); p += n; }
+  }
+  return out.length ? jseg(marker, Buffer.concat(out)) : null;
+}
+function jpegHeaderOk(marker, body) {
+  if (JPEG_SOF(marker)) return body.length >= 6 && body.length === 6 + 3 * body[5];
+  if (marker === 0xda) return body.length >= 1 && body.length === 4 + 2 * body[0];
+  if (marker === 0xdd) return body.length === 2;
+  return false;
+}
 function rebuildJpeg(buf) {
   const keep = [Buffer.from([0xff, 0xd8])]; let pos = 2, sof = false, sos = false;
   while (pos + 1 < buf.length) {
@@ -997,12 +1029,17 @@ function rebuildJpeg(buf) {
     if (len < 2 || pos + 2 + len > buf.length) break;
     if (m === 0xda) {
       // the scan header, then entropy-coded data up to the next marker that is not a stuffed 0x00, a RSTn or a fill byte
+      if (!jpegHeaderOk(0xda, buf.subarray(pos + 4, pos + 2 + len))) break;
       let p = pos + 2 + len;
       while (p + 1 < buf.length && !(buf[p] === 0xff && buf[p + 1] !== 0x00 && buf[p + 1] !== 0xff && !(buf[p + 1] >= 0xd0 && buf[p + 1] <= 0xd7))) p++;
       if (p + 1 >= buf.length) p = buf.length;
       keep.push(buf.subarray(pos, p)); sos = true; pos = p; continue;
     }
-    if (JPEG_KEEP(m)) { keep.push(buf.subarray(pos, pos + 2 + len)); if (JPEG_SOF(m)) sof = true; }
+    if (JPEG_KEEP(m)) {
+      const body = buf.subarray(pos + 4, pos + 2 + len);
+      const kept = m === 0xdb || m === 0xc4 ? jpegTables(m, body) : jpegHeaderOk(m, body) ? buf.subarray(pos, pos + 2 + len) : null;
+      if (kept) { keep.push(kept); if (JPEG_SOF(m)) sof = true; }
+    }
     pos += 2 + len;
   }
   if (!sof || !sos) return null;
