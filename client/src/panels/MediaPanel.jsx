@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useCallback } from 'react';
 import InpaintCanvas from './media/InpaintCanvas.jsx';
+import TimelineTab from './media/TimelineTab.jsx';
 
 // Media tools: the low-level engines (Sharp, ffmpeg, speech, listening, OCR), the Edit-Rebuild
 // pipeline, and the machines the media work runs on. Anything that MAKES a thing from an idea
@@ -8,6 +9,7 @@ import InpaintCanvas from './media/InpaintCanvas.jsx';
 const TABS = [
   ['images', 'Images', '#a78bfa'],
   ['video', 'Video', '#f59e0b'],
+  ['timeline', 'Timeline', '#22d3ee'],
   ['tts', 'Speak', '#10b981'],
   ['stt', 'Listen', '#6366f1'],
   ['ocr', 'Read text', '#ec4899'],
@@ -799,7 +801,7 @@ function MachinesTab() {
   );
 }
 
-const TAB_COMPONENTS = { images: ImagesTab, video: VideoTab, tts: TTSTab, stt: STTTab, ocr: OCRTab, rebuild: RebuildTab, machines: MachinesTab };
+const TAB_COMPONENTS = { images: ImagesTab, video: VideoTab, timeline: TimelineTab, tts: TTSTab, stt: STTTab, ocr: OCRTab, rebuild: RebuildTab, machines: MachinesTab };
 
 export default function MediaPanel() {
   const [tab, setTab] = useState('images');
