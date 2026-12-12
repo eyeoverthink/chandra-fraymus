@@ -83,7 +83,9 @@ export const fmtMoney = (n, cur) => { const c = String(cur || 'USD').toUpperCase
 // a withdrawal of the pending request: a take-back phrase or a negated action, or "cancel / withdraw / drop that (refund)"
 const WITHDRAW = /(?<![\p{L}])(?:(?:cancel|withdraw|drop|stop|scrap)(?: the| my)? (?:that|it|this|refund|request|refund request)|no thanks|no thank you|no,? leave it|forget the refund|i don'?t want (?:a|the|my|any) refund|ya no|olv[ií]dalo|laissez tomber|vergiss es|lascia perdere|esquece|не надо)(?![\p{L}])/iu;
 const isWithdrawal = text => negatesAction(text) || WITHDRAW.test(String(text || ''));
-const NO_TO_CANCEL = /^\s*(?:no|nope|nah|wait|stop|hold on|non|nein|não|nao|не|нет)\b/iu;
+const NO_TO_CANCEL = /^\s*(?:no|nope|nah|wait|stop|hold on|non|nein|não|nao|не|нет)(?![\p{L}])/iu;
+// a bare "no" to the agent's question withdraws it
+const BARE_NO = /^\s*(?:no|nope|nah|no thanks|non|nein|n[ãa]o|нет|nahi|nahin)\s*[.!]*\s*$/iu;
 /** A clear change of the pending refund in one turn: { amount } | { item } | { whole } | null (`lines`: the order's lines). */
 export function readChange(text, { orderId = null, lines = [] } = {}) {
   const t = String(text ?? '');
@@ -161,7 +163,7 @@ function baseAgent({ actions, context, chat, answer }) {
       const ask = p.ask, orderId = ask.orderId;
       const order = orderFor(orderId);
       if (order) {
-        if (isWithdrawal(text)) return finish('withdrawn', say('refundWithdrawn', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote: 'the customer withdrew the refund request before it ran' } });
+        if (isWithdrawal(text) || BARE_NO.test(text)) return finish('withdrawn', say('refundWithdrawn', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote: 'the customer withdrew the refund request before it ran' } });
         const ans = matchClarifyAnswer(text, ask);
         if (ans && ans.option && ans.option.key === 'amount' && Number(ans.option.amount) > Number(order.remaining ?? order.total) + 0.005) return hold(orderId, order, Number(ans.option.amount), `the customer answered ${ans.option.amount}, above what is left on the order (${order.remaining ?? order.total})`);
         if (ans && ans.option) return act({ intent: 'refund', orderId, amount: ans.option.key === 'whole' ? null : Number(ans.option.amount), clarified: ask });
