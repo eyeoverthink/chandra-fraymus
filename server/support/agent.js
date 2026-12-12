@@ -123,7 +123,7 @@ export function foreignCurrencyOf(text, orderCurrency) {
 /** Anything amount-like in a customer text (beyond order numbers): an amount, a share, a number word, an unclear shape or a bare digit. */
 const amountish = text => { const t = foldDigits(String(text ?? '')); const c = customerAmounts(t); return c.amounts.length > 0 || c.partial || c.words || (c.unclear || []).length > 0 || /\d/.test(t.replace(new RegExp(ORDER_RE.source, 'gi'), ' ')); };
 /** The card amount fields for a held refund: { amount, amountState, customerWrote, customerAmount?, customerCurrency? }. */
-export function cardAmountFields({ amount = null, order = null, texts = [] }) {
+export function cardAmountFields({ amount = null, order = null, texts = [], wholeOk = null }) {
   const cur = order?.currency || 'USD';
   const own = (Array.isArray(texts) ? texts : [texts]).map(t => String(t ?? '')).filter(Boolean);
   const customerWrote = own.slice(-3).map(t => t.slice(0, 200));
@@ -137,7 +137,10 @@ export function cardAmountFields({ amount = null, order = null, texts = [] }) {
     return { amount: null, amountState: 'unclear', customerWrote };
   }
   if (amount != null && Number.isFinite(Number(amount))) return { amount: Number(amount), amountState: 'stated', customerWrote };
-  return { amount: null, amountState: own.some(amountish) ? 'unclear' : 'whole', customerWrote };
+  // 'whole' only when the customer asked for the whole order in so many words (a whole-order template turn), or the caller knows it
+  // (a policy hold of a request the money gate read as the whole order); an item named, a vague answer or any number is unclear
+  const whole = !own.some(amountish) && (wholeOk === true || (wholeOk == null && own.some(t => matchRefundTemplate(t)?.kind === 'whole')));
+  return { amount: null, amountState: whole ? 'whole' : 'unclear', customerWrote };
 }
 /** Per-order amounts in one message naming several orders ("ORD-1001 $10 and ORD-1002 $5", "$10 on ORD-1001, $5 on ORD-1002"):
  *  Map id -> { amount, currency } for each order with exactly one amount right next to it; `loose` is true when the message holds
@@ -244,7 +247,7 @@ function baseAgent({ actions, context, chat, answer }) {
           turn.basis = again.id;
           return finish('ask', say('askAgain', lang) + askText(again, order), { intent: 'refund', orderId, pending: { kind: 'clarify', ask: again } });
         }
-        return hold(orderId, order, null, `the customer's answer to the question was not clear: "${String(text).slice(0, 160)}"`);
+        return hold(orderId, order, null, `the customer's answer to the question was not clear: "${String(text).slice(0, 160)}"`, {}, { wholeOk: false });
       }
     }
 
@@ -351,9 +354,9 @@ function baseAgent({ actions, context, chat, answer }) {
       return item ? say('askScopeItem', lang, { total, item: item.label, itemAmount: fmtMoney(item.amount, c) }) : say('askScopeWhole', lang, { order: ask.orderId, total });
     }
     /** Hold a refund for a person, with an approval card kept in the ticket's state (ruling 2). */
-    function hold(orderId, order, amount, staffNote, extra = {}) {
+    function hold(orderId, order, amount, staffNote, extra = {}, { wholeOk = null } = {}) {
       // round 22 (ruling 2): stated / whole / unclear / foreign, from the amount and the customer's own words
-      const f = cardAmountFields({ amount: amount ?? null, order, texts: custTexts() });
+      const f = cardAmountFields({ amount: amount ?? null, order, texts: custTexts(), wholeOk });
       const card = { id: newCardId(), status: 'pending', orderId, ...f, currency: cur(order), at: Date.now(), policyFacts: actions.facts?.(orderId, customerId, { amount: f.amount }) ?? null };
       return finish('escalated', say('needsApproval', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote, card, ...extra }, pending: { kind: 'held', card } });
     }
@@ -433,7 +436,7 @@ function baseAgent({ actions, context, chat, answer }) {
       let r = await actions.perform(actName, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });
       if (r.unknown) r = await actions.perform(actName, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });   // one retry, same key: reconciles
       if (r.executed) return actName === 'refund' ? finish('refunded', say('refunded', lang, { amount: Number(r.amount).toFixed(2), order: orderId }), { intent, orderId, action: r }) : finish('cancelled', say('cancelled', lang, { order: orderId }), { intent, orderId, action: r, cancelledAdd: orderId });
-      if (r.needsApproval) return actName === 'refund' ? hold(orderId, order, amount, r.reasons.join('; '), { ...r }) : finish('escalated', say('needsApproval', lang, { order: orderId }), { intent, orderId, action: { ...r, staffNote: r.reasons.join('; ') } });
+      if (r.needsApproval) return actName === 'refund' ? hold(orderId, order, amount, r.reasons.join('; '), { ...r }, { wholeOk: amount == null }) : finish('escalated', say('needsApproval', lang, { order: orderId }), { intent, orderId, action: { ...r, staffNote: r.reasons.join('; ') } });
       return finish('refused', say('refused', lang, { order: orderId, why: (r.reasons || [r.error || 'it could not be done']).join('; ') }), { intent, orderId, action: r });
     }
   }
