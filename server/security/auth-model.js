@@ -12,7 +12,7 @@
 //  - code the scanner cannot see (a package) is judged by its name only, and the result says so;
 //  - router mounts are followed across files: app.use(prefix, ...middleware, router) where router is a required /
 //    imported file, through nested router.use(...) mounts, plus path-less gates registered earlier in the same file.
-import { prepare, matching, splitArgs, statementEnd } from './lexer.js';
+import { prepare, matching, splitArgs, statementEnd, own } from './lexer.js';
 import { posix } from 'node:path';
 import { buildRouterGraph } from './router-graph.js';
 
@@ -54,8 +54,10 @@ function insideConditional(flat, idx, bi, memo) {
   return false;
 }
 const MAX_BODY = 200_000, MAX_IFS = 400;
-const gateCache = new Map();
-const cached = (key, fn) => { if (gateCache.has(key)) return gateCache.get(key); const v = fn(); if (gateCache.size > 5000) gateCache.clear(); gateCache.set(key, v); return v; };
+// round 21b (memory): one cache per judgement, keyed by the body itself. The old key ('g' + NUL + body) was a new string
+// that the Map flattened into a full copy of every body judged (two copies per gate, up to 5,000 each).
+const gateCaches = { c: new Map(), g: new Map() };
+const cached = (kind, body, fn) => { const m = gateCaches[kind]; if (m.has(body)) return m.get(body); const v = fn(); if (m.size > 5000) m.clear(); m.set(body, v); return v; };
 
 /**
  * Review 2026-12-11 (held-out V7): reading req.user somewhere and rejecting something else somewhere is not a gate.
@@ -65,7 +67,7 @@ const cached = (key, fn) => { if (gateCache.has(key)) return gateCache.get(key);
  */
 export function credentialGate(body0) {
   const body = String(body0).slice(0, MAX_BODY);
-  return cached('c\u0000' + body, () => credentialGateImpl(body));
+  return cached('c', body, () => credentialGateImpl(body));
 }
 function credentialGateImpl(body) {
   const { flat } = prepare(body);
@@ -111,17 +113,25 @@ function credentialGateImpl(body) {
       if (el && REJECTS_GATE.test(branch(then.end + el[0].length).text)) return `if (${cond.trim().slice(0, 60)}) { ... } else rejects`;
     }
   }
+  // round 21b (speed): the two ternary patterns below backtracked over every position of a large body (15 s of the
+  // audit's 5k-file scan). They now run only around each `? next() :`, on the text since the previous '?' or ';'.
+  const ternaries = /\?\s*next\s*\(\s*\)\s*:/.test(body) ? [...body.matchAll(/\?\s*next\s*\(\s*\)\s*:\s*([^;\n]{0,200})/g)] : [];
+  const windowOf = (q) => {
+    let ws = q.index - 1; const stop = Math.max(0, q.index - 1000);
+    for (; ws >= stop; ws--) { const ch = body[ws]; if (ch === ';' || (ch === '?' && body[ws + 1] !== '.')) break; }   // `a?.b` is not a ternary
+    return body.slice(Math.max(ws + 1, stop), q.index + q[0].length);
+  };
   // `req.user ? next() : res.sendStatus(401)`
-  for (const t of body.matchAll(/([A-Za-z_$][\w$.?]*)\s*\?\s*next\s*\(\s*\)\s*:\s*([^;\n]{0,200})/g)) if (isCred(t[1]) && REJECTS_GATE.test(t[2])) return 'a ternary on the verified caller calls next() or rejects';
+  for (const q of ternaries) for (const t of windowOf(q).matchAll(/([A-Za-z_$][\w$.?]*)\s*\?\s*next\s*\(\s*\)\s*:\s*([^;\n]{0,200})/g)) if (isCred(t[1]) && REJECTS_GATE.test(t[2])) return 'a ternary on the verified caller calls next() or rejects';
   // `req.get('x-api-key') === process.env.KEY ? next() : res.status(401)`
-  for (const t of body.matchAll(/\(?\s*([^?;\n()]{1,160}(?:\([^()]*\))?[^?;\n()]{0,80}?)\s*\)?\s*\?\s*next\s*\(\s*\)\s*:\s*([^;\n]{0,200})/g)) if (compares(t[1], 'eq') && REJECTS_GATE.test(t[2])) return 'compares the caller\'s key with a server-held secret, then calls next() or rejects';
+  for (const q of ternaries) for (const t of windowOf(q).matchAll(/\(?\s*([^?;\n()]{1,160}(?:\([^()]*\))?[^?;\n()]{0,80}?)\s*\)?\s*\?\s*next\s*\(\s*\)\s*:\s*([^;\n]{0,200})/g)) if (compares(t[1], 'eq') && REJECTS_GATE.test(t[2])) return 'compares the caller\'s key with a server-held secret, then calls next() or rejects';
   return null;
 }
 
 /** Why this function body is an authentication gate, judged by what it does; null when it is not one. */
 export function gateBehaviour(body0) {
   const body = String(body0).slice(0, MAX_BODY);
-  return cached('g\u0000' + body, () => {
+  return cached('g', body, () => {
     const direct = credentialGate(body);
     if (direct) return direct;
     const { flat } = prepare(body);
@@ -166,7 +176,7 @@ function functionAt(text, flat, at) {
   else { const id = flat.slice(i).match(/^[A-Za-z_$][\w$]*/); if (!id) return null; after = i + id[0].length;
     if (!/^\s*=>/.test(flat.slice(after, after + 6))) { // a call: `const requireAdmin = requireRole('admin')`
       const call = flat.slice(i).match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*\(/);
-      return call ? { call: call[1], text: text.slice(i, statementEnd(flat, i)) } : null;
+      return call ? { call: own(call[1]), text: text.slice(i, statementEnd(flat, i)) } : null;
     }
     params = id[0]; }
   let k = after; while (/\s/.test(flat[k] || '')) k++;
@@ -192,11 +202,11 @@ export function definitionIndex(texts, { deadline = Infinity, late = null } = {}
     while ((m = re.exec(flat))) {
       if (m[1]) { // function declaration
         const start = m.index + m[0].lastIndexOf('function');
-        const f = functionAt(text, flat, start); if (f) { put(m[1], { file, ...f, at: m.index }); if (/export\s+default/.test(m[0])) put('<default>', { file, ...f, at: m.index }); }
+        const f = functionAt(text, flat, start); if (f) { put(own(m[1]), { file, ...f, at: m.index }); if (/export\s+default/.test(m[0])) put('<default>', { file, ...f, at: m.index }); }
         continue;
       }
       const name = m[2] || m[3] || '<default>';
-      const f = functionAt(text, flat, m.index + m[0].length); if (f) put(name, { file, ...f, at: m.index });
+      const f = functionAt(text, flat, m.index + m[0].length); if (f) put(own(name), { file, ...f, at: m.index });
     }
   }
   return defs;

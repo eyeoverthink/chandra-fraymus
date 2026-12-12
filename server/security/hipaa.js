@@ -267,7 +267,7 @@ export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code f
  * not-assessed (no scanner rule looks at it, e.g. audit controls). Never "met". Works on scanRepo() findings or on
  * stored findings (listScanFindings), whose fixed, gone and confirmed false-positive entries drop out.
  */
-export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null } = {}) {
+export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null, scanId = null } = {}) {
   // review r18: a root with no scan on record is "not scanned", never "no findings" (absence of a scan is not evidence)
   const wasScanned = scanned ?? (findings || []).length > 0;
   const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending'));
@@ -341,6 +341,13 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
     // AUTOMATIC status of (a)(1) and (d) is "inventory needs confirmation". Only an admin's confirmation of this exact
     // code (same code hash) makes it "no gaps found in the confirmed inventory"; a gap, unknown or unmodelled entry
     // overrides the confirmation. Ruling 2: zero entry points is never good news.
+    // round 21b (ruling 1): a file shipped code requires that could not be analysed may hold code bearing on any
+    // control the scanner assesses, so none of them reads clean while it is there
+    const ru = cov?.requiredUnanalysed || [];
+    if (ru.length && wasScanned && assessed && (status === 'no-findings' || status === 'partially-assessed')) {
+      const note = `${ru.length} file(s) that shipped code requires could not be analysed (${ru.slice(0, 3).map(u => `${u.file}: ${u.why}, required by ${u.by}`).join('; ')}${ru.length > 3 ? '; ...' : ''}), so code bearing on this control may be unread.`;
+      if (status === 'no-findings') { status = 'partially-assessed'; summary = note; } else if (!summary.includes(note)) summary = `${summary} ${note}`;
+    }
     let inventory, confirmationOut;
     if (s.id === '164.312(a)(1)' || s.id === '164.312(d)') {
       inventory = cov?.auth?.entries || null;
@@ -349,7 +356,7 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       const signals = cov?.surface?.signals || [];
       const ep = (k) => `${k} entry point${k === 1 ? '' : 's'}`;
       const hashOk = !!(confirmation && !confirmation.reset && cov?.codeHash && confirmation.codeHash === cov.codeHash);
-      if (confirmation) confirmationOut = { by: confirmation.by, via: confirmation.via ?? null, at: confirmation.at, note: confirmation.note ?? null, codeHash: confirmation.codeHash, entryCount: confirmation.entryCount, scanId: confirmation.scanId ?? null, reset: confirmation.reset || null, valid: hashOk };
+      if (confirmation) confirmationOut = { by: confirmation.by, via: confirmation.via ?? null, at: confirmation.at, note: confirmation.note ?? null, codeHash: confirmation.codeHash, entryCount: confirmation.entryCount, scanId: confirmation.scanId ?? null, reset: confirmation.reset || null, valid: hashOk, singleOperator: !!confirmation.singleOperator };
       const when = (t) => { try { return new Date(t).toISOString(); } catch { return String(t); } };
       const staleNote = confirmation && !hashOk ? ` An earlier confirmation by ${confirmation.by} (${when(confirmation.at)}) was reset: ${confirmation.reset?.why || 'it was given for different code (another code hash)'}, so the inventory must be confirmed again.` : '';
       if (wasScanned && cov && inventory && entryCount === 0) {
@@ -367,7 +374,7 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
           const parts = [states.gated ? `${states.gated} gated` : '', states.public ? `${states.public} public by design (each with its reason)` : '', states.modelled ? `${states.modelled} listener(s) of a modelled app` : ''].filter(Boolean).join(', ');
           if (hashOk) {
             status = 'no-gaps-found';
-            summary = `No gaps found in the confirmed inventory (${ep(entryCount)})${parts ? `: ${parts}` : ''}. ${confirmation.by} confirmed on ${when(confirmation.at)} that this inventory is complete, for this exact code (hash ${String(cov.codeHash).slice(0, 12)}).${structural.length ? ` ${structural.length} likely-safe shown.` : ''}${advisories.length ? ` ${advisories.length} advisory item(s) shown for information.` : ''}`;
+            summary = `No gaps found in the confirmed inventory (${ep(entryCount)})${parts ? `: ${parts}` : ''}. ${confirmation.by} confirmed${confirmation.singleOperator ? ' (confirmed on a single-operator install: the shared local identity, not a named admin)' : ''} on ${when(confirmation.at)} that this inventory is complete, for this exact code (hash ${String(cov.codeHash).slice(0, 12)}).${structural.length ? ` ${structural.length} likely-safe shown.` : ''}${advisories.length ? ` ${advisories.length} advisory item(s) shown for information.` : ''}`;
           } else {
             status = 'inventory-needs-confirmation';
             summary = `No gaps found in the ${ep(entryCount)} this scan found${parts ? ` (${parts})` : ''}. A static scanner cannot prove this list is complete: an admin must check the inventory and confirm it before this control can read "no gaps found".${staleNote}${structural.length ? ` ${structural.length} likely-safe shown.` : ''}${advisories.length ? ` ${advisories.length} advisory item(s) shown for information.` : ''}`;
@@ -376,7 +383,14 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       }
       if (confirmation && !hashOk && status !== 'inventory-needs-confirmation' && staleNote) summary = `${summary}${staleNote}`;
     }
-    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, ...(confirmationOut ? { confirmation: confirmationOut } : {}), coverage: covered, likelySafeShown: structural.length, advisoriesShown: advisories.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
+    // round 21b (ruling 1): every row says what was not analysed by policy (excluded, skipped), and why
+    const notAnalysed = cov?.notAnalysed || [];
+    if (notAnalysed.length && wasScanned && assessed) {
+      const part = (g) => `${g.key === 'exclude list' ? `exclude list ${g.examples.join(', ')}` : `${g.counted || g.count} ${g.key}${g.examples.length ? ` (${g.examples.slice(0, 2).join(', ')}${(g.counted || g.count) > 2 ? ', ...' : ''})` : ''}`}`;
+      summary = `${summary} Not analysed by policy (each listed with its reason): ${notAnalysed.slice(0, 6).map(part).join('; ')}${notAnalysed.length > 6 ? '; ...' : ''}.`;
+    }
+    const scanCtx = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') ? { scanId, codeHash: cov?.codeHash ?? null } : {};
+    return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, ...scanCtx, ...(confirmationOut ? { confirmation: confirmationOut } : {}), notAnalysed, coverage: covered, likelySafeShown: structural.length, advisoriesShown: advisories.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
   return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: cov, safeguards };
 }

@@ -40,6 +40,8 @@ for (const col of ['skipped_count INTEGER', 'skipped_list TEXT', 'skipped_by_rea
 db.exec(`CREATE TABLE IF NOT EXISTS scan_inventory_confirmations (id TEXT PRIMARY KEY, root TEXT NOT NULL, scan_id TEXT NOT NULL, code_hash TEXT NOT NULL,
   entry_count INTEGER NOT NULL, note TEXT, by TEXT NOT NULL, via TEXT, at INTEGER NOT NULL, reset_at INTEGER, reset_scan TEXT, reset_why TEXT)`);
 db.exec('CREATE INDEX IF NOT EXISTS scan_inventory_confirmations_root ON scan_inventory_confirmations (root, at)');
+// round 21b (ruling 2): a confirmation given by the shared local identity on a single-operator install says so
+try { db.exec('ALTER TABLE scan_inventory_confirmations ADD COLUMN single_operator INTEGER'); } catch { /* already there */ }
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -367,7 +369,7 @@ export function findingsSummary({ root = null } = {}) {
 
 // ── round 21 (ruling 1): a person confirms the inventory of entry points ─────────────────────────────────────────────
 const lastRunRow = (root) => db.prepare('SELECT id, coverage, started_at FROM scan_runs WHERE root = ? ORDER BY started_at DESC, rowid DESC LIMIT 1').get(normRoot(root));
-const confView = (c) => (c ? { id: c.id, root: c.root, scanId: c.scan_id, codeHash: c.code_hash, entryCount: c.entry_count, note: c.note, by: c.by, via: c.via, at: c.at,
+const confView = (c) => (c ? { id: c.id, root: c.root, scanId: c.scan_id, codeHash: c.code_hash, entryCount: c.entry_count, note: c.note, by: c.by, via: c.via, at: c.at, singleOperator: !!c.single_operator,
   reset: c.reset_at ? { at: c.reset_at, scanId: c.reset_scan, why: c.reset_why } : null } : null);
 
 /** The newest inventory confirmation of a scanned folder (with `reset` set when a later scan saw different code), or null. */
@@ -383,42 +385,69 @@ export function scanInventory(root) {
     inventory: cov?.auth?.entries ?? null, signals: cov?.surface?.signals ?? [], confirmation: inventoryConfirmation(root) };
 }
 
+/** Round 21b (ruling 2): the install declares one operator, so the shared local identity may confirm (and says so). */
+export const singleOperatorInstall = (env = process.env) => String(env.CHANDRA_SINGLE_OPERATOR || '').trim() === '1';
+export const INVENTORY_CHANGED = 'the inventory changed since you viewed it';
+
 /**
  * An admin states that the last scan's inventory of entry points is complete. It is tied to that scan's code hash: a
  * later scan of different code resets it. Needs a reason (what was checked); an empty inventory, or a scan from before
  * code hashes were recorded, cannot be confirmed. Over HTTP this is an admin write, so it leaves a signed admin_audit
  * receipt that carries the code hash and names who confirmed.
  */
-export function confirmInventory(root, { note = null } = {}, { by, via = null, at = now() } = {}) {
+export function confirmInventory(root, { note = null, scanId = null, codeHash = null } = {}, { by, via = null, at = now() } = {}) {
   const rp = reasonProblem(note);
   if (rp) throw err(`confirming the inventory ${rp}`);
   if (String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
   if (!by) throw err('who confirmed is required', 500);
+  // round 21b (ruling 2): only a named principal confirms; the shared local identity (the page, the operator secret,
+  // default tokens) is one person nobody can name, unless the install declares a single operator
+  const single = !isNamedPrincipal(by);
+  if (single && !singleOperatorInstall()) throw err(`confirming the inventory needs a NAMED admin (a token minted for a person): "${String(by).slice(0, 60)}" is the shared local identity (the page, the operator secret and default tokens are all one principal). On an install with one operator, set CHANDRA_SINGLE_OPERATOR=1; the confirmation then says it was given on a single-operator install.`, 403);
   const run = lastRunRow(root);
   if (!run) throw err('this folder has no scan on record: scan it first', 404);
   const cov = run.coverage ? JSON.parse(run.coverage) : null;
   if (!cov?.codeHash || !cov?.auth) throw err('the last scan recorded no code hash or inventory (an older scan): rescan before confirming', 409);
   const entryCount = Number(cov.auth.entryCount ?? (cov.auth.entries || []).length) || 0;
   if (!entryCount) throw err('the last scan found 0 entry points: there is no inventory to confirm. If the application serves requests, the scanner did not recognise how.', 409);
+  // round 21b (ruling 2): the confirmation is bound to the scan the person saw: its id and code hash must be the latest
+  if (String(scanId ?? '') !== run.id || String(codeHash ?? '') !== cov.codeHash) {
+    throw err(`${INVENTORY_CHANGED}: ${scanId ? `you viewed scan ${String(scanId).slice(0, 40)}${codeHash ? ` (code hash ${String(codeHash).slice(0, 12)})` : ''}` : 'the request named no scan id and code hash'}, but the latest scan of this folder is ${run.id} (code hash ${cov.codeHash.slice(0, 12)}). Reload the inventory, check it, and confirm again.`, 409);
+  }
   const id = 'inv-' + randomUUID().slice(0, 12);
   const who = String(by).normalize('NFKC').trim().slice(0, 120);
-  db.prepare('INSERT INTO scan_inventory_confirmations (id, root, scan_id, code_hash, entry_count, note, by, via, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
-    .run(id, normRoot(root), run.id, cov.codeHash, entryCount, String(note).trim(), who, via == null ? null : String(via).slice(0, 60), at);
-  return { ...inventoryConfirmation(root), sharedIdentity: !isNamedPrincipal(who) };
+  db.prepare('INSERT INTO scan_inventory_confirmations (id, root, scan_id, code_hash, entry_count, note, by, via, at, single_operator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(id, normRoot(root), run.id, cov.codeHash, entryCount, String(note).trim(), who, via == null ? null : String(via).slice(0, 60), at, single ? 1 : 0);
+  return { ...inventoryConfirmation(root), sharedIdentity: single, ...(single ? { status: 'confirmed on a single-operator install' } : {}) };
 }
 
 /** The scanned app's 164.312 table from the store: findings, the last run's coverage and the inventory confirmation. */
 export function hipaaAppFor(root, { now: at = now() } = {}) {
   const last = findingsSummary({ root }).lastRun;
-  return hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root) });
+  const scanId = lastRunRow(root)?.id ?? null;
+  return { ...hipaaForScan({ root, findings: listScanFindings({ root }), now: at, scanned: !!last, coverage: last?.coverage ?? null, confirmation: inventoryConfirmation(root), scanId }), scanId };
 }
 
 /** Run scanRepo in a worker thread so a big repo never blocks the server; resolves to the scanRepo result. */
-export function scanInWorker(root, opts = {}, { timeoutMs = 180_000 } = {}) {
+// Round 21b (ruling 4, memory): the worker's heap is capped, so V8 collects garbage before the process grows past it
+// (uncapped, the same 5,124-file scan peaked anywhere from 670 MB to 980 MB of RSS with a live set under 320 MB). A
+// repository whose live set does not fit is scanned again once with a larger cap, and the result says so in a note.
+export const SCAN_HEAP_MB = 384;
+export const SCAN_HEAP_RETRY_MB = 2048;
+function scanOnce(root, opts, timeoutMs, heapMb) {
   return new Promise((res, rej) => {
-    const w = new Worker(new URL('./scan-worker.js', import.meta.url), { workerData: { root, opts } });
+    const w = new Worker(new URL('./scan-worker.js', import.meta.url), { workerData: { root, opts }, resourceLimits: { maxOldGenerationSizeMb: heapMb } });
     const t = setTimeout(() => { w.terminate(); rej(err('the scan took too long and was stopped', 504)); }, timeoutMs);
     w.once('message', m => { clearTimeout(t); w.terminate(); m.error ? rej(err(m.error, 400)) : res(m.result); });
-    w.once('error', e => { clearTimeout(t); rej(err(e.message, 500)); });
+    w.once('error', e => { clearTimeout(t); rej(Object.assign(err(e.message, 500), { oom: e.code === 'ERR_WORKER_OUT_OF_MEMORY' })); });
   });
+}
+export async function scanInWorker(root, opts = {}, { timeoutMs = 180_000, heapMb = SCAN_HEAP_MB } = {}) {
+  try { return await scanOnce(root, opts, timeoutMs, heapMb); }
+  catch (e) {
+    if (!e.oom || heapMb >= SCAN_HEAP_RETRY_MB) throw e;
+    const r = await scanOnce(root, opts, timeoutMs, SCAN_HEAP_RETRY_MB);
+    r.notes = [`the scan needed more than ${heapMb} MB of heap and was run again with ${SCAN_HEAP_RETRY_MB} MB`, ...(r.notes || [])];
+    return r;
+  }
 }

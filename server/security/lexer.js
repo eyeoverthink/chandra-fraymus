@@ -2,84 +2,117 @@
 // statement ends. No parser dependency: the scanner is a taint-ish pattern engine, not a compiler, and it must run on
 // JavaScript and TypeScript alike. Everything here is pure and works on one file's text.
 
+// Character classes by code (round 21b, speed: the old per-character regex tests and the per-character string array
+// were the scanner's top cost on real code). Same semantics as /\s/ and /[\w$]/.
+const isWordCode = (c) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36;
+const isSpaceCode = (c) => c === 32 || (c >= 9 && c <= 13) || c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) || c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
+const REGEX_PREV_CODES = new Set([...'(,=:[!&|?{};+-*%<>~^'].map(ch => ch.charCodeAt(0)));
+const KEYWORD_BEFORE_REGEX = new Set(['return', 'typeof', 'case', 'in', 'of', 'delete', 'void', 'throw', 'new', 'else', 'do']);
+const blankRun = (s, ch) => s.replace(/[^\n]/g, ch);
+
 /**
  * Prepare a file's text.
  *  code : text with comments replaced by spaces (same length, same newlines)
  *  mask : Uint8Array, 1 where the character sits inside a string / template text / regex literal (0 for `${...}` code)
  *  flat : code with every masked character replaced by '_' (newlines kept) so identifier tests never see string text
+ * Round 21b: one pass over char codes; comments and masked runs are recorded as ranges and the two strings are built
+ * from slices (the result is identical to the old per-character version, which a test compares).
  */
 export function prepare(text) {
   const n = text.length;
-  const out = new Array(n);
   const mask = new Uint8Array(n);
-  const stack = []; // 'tpl' | 'expr:<depth>'
+  const comments = [];        // [start, end) ranges blanked to spaces (newlines kept)
+  const stack = [];           // 'tpl' | { depth }
   let i = 0;
-  let lastSig = ''; // last significant (non-space) character in code state
-  let lastWord = '';
-  const REGEX_PREV = new Set(['', '(', ',', '=', ':', '[', '!', '&', '|', '?', '{', '}', ';', '+', '-', '*', '%', '<', '>', '~', '^']);
-  const KEYWORD_BEFORE_REGEX = new Set(['return', 'typeof', 'case', 'in', 'of', 'delete', 'void', 'throw', 'new', 'else', 'do']);
-  const put = (idx, ch, m = 0) => { out[idx] = ch; mask[idx] = m; };
+  let lastSig = -1;           // char code of the last significant (non-space) character in code state; -1 = none
+  let wordStart = -1, wordEnd = -1; // the last word (lastWord) as a range; -1 = ''
   while (i < n) {
-    const c = text[i];
-    const top = stack[stack.length - 1];
+    const c = text.charCodeAt(i);
+    const top = stack.length ? stack[stack.length - 1] : null;
     if (top === 'tpl') {
-      if (c === '\\') { put(i, c, 1); if (i + 1 < n) put(i + 1, text[i + 1] === '\n' ? '\n' : text[i + 1], 1); i += 2; continue; }
-      if (c === '`') { put(i, c, 1); stack.pop(); lastSig = '`'; i++; continue; }
-      if (c === '$' && text[i + 1] === '{') { put(i, '$'); put(i + 1, '{'); stack.push({ depth: 1 }); i += 2; lastSig = '{'; lastWord = ''; continue; }
-      put(i, c, 1); i++; continue;
+      if (c === 92) { mask[i] = 1; if (i + 1 < n) mask[i + 1] = 1; i += 2; continue; }                 // backslash
+      if (c === 96) { mask[i] = 1; stack.pop(); lastSig = 96; i++; continue; }                          // `
+      if (c === 36 && text.charCodeAt(i + 1) === 123) { stack.push({ depth: 1 }); i += 2; lastSig = 123; wordStart = -1; continue; } // ${
+      mask[i] = 1; i++; continue;
     }
-    if (c === '/' && text[i + 1] === '/') { while (i < n && text[i] !== '\n') { put(i, ' '); i++; } continue; }
-    if (c === '/' && text[i + 1] === '*') {
-      put(i, ' '); put(i + 1, ' '); i += 2;
-      while (i < n && !(text[i] === '*' && text[i + 1] === '/')) { put(i, text[i] === '\n' ? '\n' : ' '); i++; }
-      if (i < n) { put(i, ' '); put(i + 1, ' '); i += 2; }
+    if (c === 47 && text.charCodeAt(i + 1) === 47) { const s = i; while (i < n && text.charCodeAt(i) !== 10) i++; comments.push(s, i); continue; }
+    if (c === 47 && text.charCodeAt(i + 1) === 42) {
+      const s = i; i += 2;
+      while (i < n && !(text.charCodeAt(i) === 42 && text.charCodeAt(i + 1) === 47)) i++;
+      if (i < n) i += 2;
+      comments.push(s, Math.min(i, n));
       continue;
     }
-    if (c === '"' || c === "'") {
-      put(i, c, 1); i++;
-      while (i < n && text[i] !== c && text[i] !== '\n') {
-        if (text[i] === '\\' && i + 1 < n) { put(i, text[i], 1); put(i + 1, text[i + 1] === '\n' ? '\n' : text[i + 1], 1); i += 2; continue; }
-        put(i, text[i], 1); i++;
+    if (c === 34 || c === 39) {
+      mask[i] = 1; i++;
+      while (i < n) {
+        const d = text.charCodeAt(i);
+        if (d === c || d === 10) break;
+        if (d === 92 && i + 1 < n) { mask[i] = 1; mask[i + 1] = 1; i += 2; continue; }
+        mask[i] = 1; i++;
       }
-      if (i < n && text[i] === c) { put(i, c, 1); i++; }
-      lastSig = c; lastWord = '';
+      if (i < n && text.charCodeAt(i) === c) { mask[i] = 1; i++; }
+      lastSig = c; wordStart = -1;
       continue;
     }
-    if (c === '`') { put(i, c, 1); stack.push('tpl'); i++; continue; }
-    if (c === '/' && (REGEX_PREV.has(lastSig) || KEYWORD_BEFORE_REGEX.has(lastWord))) {
+    if (c === 96) { mask[i] = 1; stack.push('tpl'); i++; continue; }
+    if (c === 47 && (lastSig === -1 || REGEX_PREV_CODES.has(lastSig) || (wordStart >= 0 && KEYWORD_BEFORE_REGEX.has(text.slice(wordStart, wordEnd + 1))))) {
       // regex literal: scan to the closing slash on the same line, honouring escapes and [] classes
       let j = i + 1; let inClass = false; let ok = false;
-      while (j < n && text[j] !== '\n') {
-        if (text[j] === '\\') { j += 2; continue; }
-        if (text[j] === '[') inClass = true; else if (text[j] === ']') inClass = false;
-        else if (text[j] === '/' && !inClass) { ok = true; break; }
+      while (j < n) {
+        const d = text.charCodeAt(j);
+        if (d === 10) break;
+        if (d === 92) { j += 2; continue; }
+        if (d === 91) inClass = true; else if (d === 93) inClass = false;
+        else if (d === 47 && !inClass) { ok = true; break; }
         j++;
       }
       if (ok) {
         j++;
-        while (j < n && /[a-z]/.test(text[j])) j++;
-        for (let k = i; k < j; k++) put(k, text[k], 1);
-        i = j; lastSig = ')'; lastWord = '';
+        while (j < n) { const d = text.charCodeAt(j); if (d >= 97 && d <= 122) j++; else break; }
+        for (let k = i; k < j; k++) mask[k] = 1;
+        i = j; lastSig = 41; wordStart = -1;
         continue;
       }
     }
-    if (top && typeof top === 'object') {
-      if (c === '{') top.depth++;
-      else if (c === '}') { top.depth--; if (top.depth === 0) { stack.pop(); put(i, c, 0); i++; lastSig = '}'; continue; } }
+    if (top) {
+      if (c === 123) top.depth++;
+      else if (c === 125) { top.depth--; if (top.depth === 0) { stack.pop(); i++; lastSig = 125; continue; } }
     }
-    put(i, c, 0);
-    if (!/\s/.test(c)) {
-      if (/[\w$]/.test(c)) { lastWord = /[\w$]/.test(text[i - 1] || '') && lastSig && /[\w$]/.test(lastSig) ? lastWord + c : c; }
-      else lastWord = '';
+    if (!isSpaceCode(c)) {
+      if (isWordCode(c)) {
+        if (!(i > 0 && isWordCode(text.charCodeAt(i - 1)) && lastSig !== -1 && isWordCode(lastSig) && wordStart >= 0)) wordStart = i;
+        wordEnd = i;
+      } else wordStart = -1;
       lastSig = c;
     }
     i++;
   }
-  const code = out.join('');
-  const flatArr = new Array(n);
-  for (let k = 0; k < n; k++) flatArr[k] = mask[k] && code[k] !== '\n' ? '_' : code[k];
-  return { code, mask, flat: flatArr.join('') };
+  let code = text;
+  if (comments.length) {
+    const parts = []; let prev = 0;
+    for (let k = 0; k < comments.length; k += 2) { const a = comments[k], b = comments[k + 1]; if (a > prev) parts.push(text.slice(prev, a)); parts.push(blankRun(text.slice(a, b), ' ')); prev = b; }
+    if (prev < n) parts.push(text.slice(prev));
+    code = parts.join('');
+  }
+  const fparts = []; let prev = 0; let k = 0;
+  while (k < n) {
+    if (!mask[k]) { k++; continue; }
+    let e = k + 1; while (e < n && mask[e]) e++;
+    if (k > prev) fparts.push(code.slice(prev, k));
+    fparts.push(blankRun(code.slice(k, e), '_'));
+    prev = k = e;
+  }
+  const flat = fparts.length ? (prev < n ? (fparts.push(code.slice(prev)), fparts.join('')) : fparts.join('')) : code;
+  return { code, mask, flat };
 }
+
+/**
+ * Round 21b (memory): a copy of a short string cut out of a whole file. V8 keeps a slice of 13+ characters as a view of
+ * its parent, so an identifier kept in an index (a Map key, a callee name) held the whole flattened file alive: about
+ * 150 MB on a 5,000-file repository. Names and callees that outlive the file pass through here.
+ */
+export const own = (s) => (typeof s === "string" && s.length >= 13 ? s.split("").join("") : s);
 
 export function lineIndex(text) {
   const starts = [0];

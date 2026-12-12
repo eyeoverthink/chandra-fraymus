@@ -68,11 +68,14 @@ export function installSecurityRoutes(app) {
     if (!req.query.root) return res.status(400).json({ error: 'send ?root=<scanned folder>' });
     res.json(scanInventory(String(req.query.root)));
   }));
+  // round 21b (ruling 2): the body names the scan and code hash the person viewed ({ root, note, scanId, codeHash }); a
+  // newer scan is a 409 "the inventory changed since you viewed it". The shared local identity is refused (403) unless
+  // the install sets CHANDRA_SINGLE_OPERATOR=1, and then the receipt says so.
   app.post('/api/security/findings/inventory/confirm', route((req, res) => {
-    if (!req.body?.root) return res.status(400).json({ error: 'send { root, note }' });
+    if (!req.body?.root) return res.status(400).json({ error: 'send { root, note, scanId, codeHash }' });
     const actor = adminActor(req);
-    const c = confirmInventory(String(req.body.root), { note: req.body?.note }, { by: actor.principal, via: actor.via });
-    res.locals.auditDetail = { action: 'inventory.confirm', root: c.root, scan: c.scanId, codeHash: c.codeHash, entryCount: c.entryCount, confirmation: c.id };
+    const c = confirmInventory(String(req.body.root), { note: req.body?.note, scanId: req.body?.scanId ?? null, codeHash: req.body?.codeHash ?? null }, { by: actor.principal, via: actor.via });
+    res.locals.auditDetail = { action: 'inventory.confirm', root: c.root, scan: c.scanId, codeHash: c.codeHash, entryCount: c.entryCount, confirmation: c.id, ...(c.singleOperator ? { singleOperator: true, status: 'confirmed on a single-operator install' } : {}) };
     res.status(201).json(c);
   }));
   app.get('/api/security/findings/:fp', findingsRead, route((req, res) => {

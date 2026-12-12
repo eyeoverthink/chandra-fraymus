@@ -805,6 +805,29 @@ export function safeGit(root, args, { input, timeout = 10_000, maxBuffer = 8 * 1
   return spawnSync('git', ['--no-pager', ...c, ...args], { cwd: root, input: input == null ? undefined : Buffer.from(input), encoding, timeout, maxBuffer, windowsHide: true, env });
 }
 /**
+ * Round 21b (ruling 1): which of `rels` (paths relative to `root`, with forward slashes) git ignores, through the
+ * repository's .gitignore files and .git/info/exclude (the repository's own core.excludesFile is replaced by an empty
+ * file, and nothing runs: check-ignore reads patterns only). A tracked file is never "ignored". When root is not in a
+ * git work tree, or root itself is ignored by its parent repository (a scratch copy under an ignored data folder), no
+ * rule applies and the set is empty: every file then counts.
+ */
+export function gitIgnoredPaths(root, rels) {
+  const out = new Set();
+  if (!rels.length) return out;
+  const ex = ['-c', `core.excludesFile=${EMPTY_CFG}`];
+  try {
+    const top = safeGit(root, ['rev-parse', '--is-inside-work-tree']);
+    if (top.error || top.status !== 0 || top.stdout.trim() !== 'true') return out;
+    const self = safeGit(root, [...ex, 'check-ignore', '-q', '--', '.']);
+    if (!self.error && self.status === 0) return out;
+    const r = safeGit(root, [...ex, 'check-ignore', '--stdin', '-z'], { input: rels.join('\u0000') + '\u0000', timeout: 30_000, maxBuffer: 64 * 1024 * 1024 });
+    if (r.error || (r.status !== 0 && r.status !== 1)) return out;
+    for (const p of String(r.stdout || '').split('\u0000')) if (p) out.add(p.replace(/\\/g, '/'));
+  } catch { /* no git: every file counts */ }
+  return out;
+}
+
+/**
  * Known-format secrets in lines ADDED in the history of the repository that holds `root` (paths under root only).
  * Bounded by `maxCommits` (the most recent, all branches) and `maxBytes` of blob text; every bound that cuts
  * something off is returned in `skipped` with exact counts. Offline: only the local object store is read.
