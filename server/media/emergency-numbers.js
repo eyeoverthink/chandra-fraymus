@@ -68,6 +68,8 @@ const UNKNOWN = {
   // round 9
   zh: '当地的急救电话', 'zh-Hant': '當地的緊急電話', ms: 'nombor kecemasan tempatan', id: 'nomor darurat setempat', is: 'neyðarnúmerið á þínu svæði', ko: '지역 응급 번호', ar: 'رقم الطوارئ المحلي', el: 'τον τοπικό αριθμό έκτακτης ανάγκης', da: 'det lokale alarmnummer', af: 'die plaaslike noodnommer', ht: 'nimewo ijans lokal la', vi: 'số khẩn cấp tại địa phương',
 };
+// round 20 (written by the builder; native review recommended)
+Object.assign(UNKNOWN, { he: 'מספר החירום המקומי', ta: 'உள்ளூர் அவசர எண்', zu: 'inombolo yezimo eziphuthumayo yendawo yakini', af: 'jou plaaslike noodnommer' });
 const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(String(code).toUpperCase()) || code; } catch { return code; } };
 const orList = (items, lang) => { try { return new Intl.ListFormat(lang, { style: 'long', type: 'disjunction' }).format(items); } catch { return items.join(' / '); } };
 

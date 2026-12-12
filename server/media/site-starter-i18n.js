@@ -3,7 +3,8 @@
 // The R17 audit built five briefs with the model off and found ar, ja, zh-TW, sw and pt-PT pages showing 61–71 "[EN]"
 // strings each, menus included ("[EN] Rooms", "[EN] Hotels"), because the starters in site-spec.js are written in en /
 // fr / es only. This table carries the same sample copy (same meaning, same {vars}) for ar, ja, zh-Hans, zh-Hant, sw,
-// pt (European), pt-BR, de, it, nl, vi, th, pl, uk and hi; round 18 adds tr, id, ko, ka, ru and fil (tl reads fil). phrase() in site-spec.js looks a starter phrase up here by its
+// pt (European), pt-BR, de, it, nl, vi, th, pl, uk and hi; round 18 adds tr, id, ko, ka, ru and fil (tl reads fil); round 20
+// adds he, ta, zu and af (written by the builder; native review recommended). phrase() in site-spec.js looks a starter phrase up here by its
 // English text when the phrase itself has no cell for the locale. A string missing here, or one whose {vars} do not match
 // the English, is left missing: the preview marks it "[EN]" and publishing waits, as before. It is still sample copy,
 // so everything that was a placeholder stays one.
@@ -21,6 +22,8 @@ import { STARTER_B } from './site-starter-i18n-b.js';
 import { STARTER_C } from './site-starter-i18n-c.js';
 import { STARTER_D } from './site-starter-i18n-d.js';
 import { STARTER_E } from './site-starter-i18n-e.js';
+// round 20: he, ta, zu, af — written by the builder; native review recommended (see site-starter-i18n-f.js)
+import { STARTER_F } from './site-starter-i18n-f.js';
 
 // id=English text, exactly as written in site-spec.js (the English is the lookup key)
 const KEYS = String.raw`
@@ -227,7 +230,7 @@ export function parseLines(src) {
 export const STARTER_KEYS = parseLines(KEYS);
 const varsOf = s => [...String(s).matchAll(/\{(\w+)\}/g)].map(x => x[1]).sort().join(',');
 
-const RAW = { ...STARTER_A, ...STARTER_B, ...STARTER_C, ...STARTER_D, ...STARTER_E };
+const RAW = { ...STARTER_A, ...STARTER_B, ...STARTER_C, ...STARTER_D, ...STARTER_E, ...STARTER_F };
 /** Per locale: Map(id → text), as written (tests check coverage and {vars}). */
 export const STARTER_LINES = Object.fromEntries(Object.entries(RAW).map(([loc, src]) => [loc, parseLines(src)]));
 /** English text → { locale: text }. A line whose {vars} differ from the English is left out (stays [EN]). */
@@ -264,6 +267,11 @@ export const CLINIC_COUNT = {
   ka: { one: 'ერთი გუნდი, ერთი კლინიკა', other: 'ერთი გუნდი, {n} კლინიკა' },
   ru: { one: 'Одна команда, {n} клиника', few: 'Одна команда, {n} клиники', many: 'Одна команда, {n} клиник', other: 'Одна команда, {n} клиники' },
   fil: { one: 'Iisang pangkat, isang klinika', other: 'Iisang pangkat, {n} klinika' },
+  // round 20 (written by the builder; native review recommended)
+  he: { one: 'צוות אחד, מרפאה אחת', two: 'צוות אחד, שתי מרפאות', other: 'צוות אחד, {n} מרפאות' },
+  ta: { one: 'ஒரே குழு, ஒரு கிளினிக்', other: 'ஒரே குழு, {n} கிளினிக்குகள்' },
+  zu: { one: 'Ithimba elilodwa, umtholampilo owodwa', other: 'Ithimba elilodwa, imitholampilo engu-{n}' },
+  af: { one: 'Een span, een kliniek', other: 'Een span, {n} klinieke' },
 };
 /**
  * Round 18: the starter key a (filled) English starter line came from, or null. Used by publishProblems to name the

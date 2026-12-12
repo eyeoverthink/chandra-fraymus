@@ -518,6 +518,15 @@ Object.assign(CLINIC.notice, {
   ru: 'Пожалуйста, не указывайте симптомы, диагнозы и другие медицинские сведения. Мы используем отправленное только для организации визита; наша команда записи ответит в течение одного рабочего дня. В экстренном случае звоните {emergency}.',
   fil: 'Huwag isama ang mga sintomas, diagnosis o iba pang detalyeng medikal. Ginagamit lang namin ang ipinadala mo para ayusin ang iyong pagbisita, at sumasagot ang aming scheduling team sa loob ng isang araw ng trabaho. Kung ito ay emergency, tumawag sa {emergency}.',
 });
+// round 20: the emergency lines in Hebrew, Tamil and isiZulu (af had them; written by the builder, native review
+// recommended for all four)
+Object.assign(CLINIC.footerNote, { he: 'במקרה חירום, יש להתקשר ל־{emergency}.', ta: 'அவசர நிலையில் {emergency} என்ற எண்ணை அழைக்கவும்.', zu: 'Uma kuyisimo esiphuthumayo, shayela {emergency}.' });
+Object.assign(CLINIC.notice, {
+  he: 'נא לא לכתוב תסמינים, אבחנות או פרטים רפואיים אחרים. אנחנו משתמשים במה שנשלח רק כדי לתאם את הביקור, וצוות התורים שלנו עונה בתוך יום עבודה אחד. במקרה חירום, יש להתקשר ל־{emergency}.',
+  ta: 'அறிகுறிகள், நோயறிதல்கள் அல்லது பிற மருத்துவ விவரங்களைச் சேர்க்க வேண்டாம். நீங்கள் அனுப்புவதை உங்கள் வருகையை ஏற்பாடு செய்ய மட்டுமே பயன்படுத்துகிறோம்; எங்கள் சந்திப்புக் குழு ஒரு வேலை நாளுக்குள் பதிலளிக்கும். அவசர நிலையில் {emergency} என்ற எண்ணை அழைக்கவும்.',
+  zu: 'Sicela ungafaki izimpawu, ukuxilongwa noma eminye imininingwane yezempilo. Lokho okuthumelayo sikusebenzisela kuphela ukuhlela ukuvakasha kwakho, futhi ithimba lethu lokubhuka liphendula phakathi kosuku olulodwa lokusebenza. Uma kuyisimo esiphuthumayo, shayela {emergency}.',
+});
+Object.assign(EMERGENCY_LABEL, { ta: 'அவசர உதவி', zu: 'Isimo esiphuthumayo' });
 // Round 18: the emergency number check lives in emergency-numbers.js (shared with publishProblems, which re-runs it on
 // the current clinics at publish time); re-exported here for callers of the starter.
 export { checkEmergencyNumber };

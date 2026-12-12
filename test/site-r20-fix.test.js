@@ -276,7 +276,7 @@ test('finder in the browser: PIN, native digits, Chandigarh, Israel and South Af
     assert.match(r.first[0], /Haifa/, JSON.stringify(r));
     r = await sortBy(he, '8410501');
     assert.match(r.first[0], /Beersheba/, JSON.stringify(r));
-    const zu = await open(za, '/zu/find-a-clinic/');
+    const zu = await open(za, '/zu/thola-umtholampilo/');
     r = await sortBy(zu, '4001');
     assert.match(r.first[0], /Durban/, JSON.stringify(r));
     r = await sortBy(zu, '7600');
