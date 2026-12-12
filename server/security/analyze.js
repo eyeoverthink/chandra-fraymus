@@ -9,6 +9,7 @@
 //  - not tracked: values that cross files, stored data read back from a database, object property flow, aliasing of
 //    `req` itself. Findings are leads for a person, not proof.
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
@@ -1339,6 +1340,41 @@ export function analyzeSource(relPath, text, opts = {}) {
   // this file declares as one of those. { value, fallback, name, at } or null. An empty fallback is not a secret.
   const secretLiteral = (t) => { const x = String(t).trim().match(/^(['"`])((?:(?!\1).)*)\1$/s); return x && !/\$\{/.test(x[2]) ? x[2] : null; };
   const secretFallback = (t) => { const x = String(t).trim().match(/^(?:process\s*\.\s*env(?:\s*\.\s*[\w$]+|\s*\[[^\]]+\])|[A-Za-z_$][\w$.]*)\s*(?:\|\||\?\?)\s*(['"`])((?:(?!\1).)*)\1$/s); return x && !/\$\{/.test(x[2]) && x[2].length ? x[2] : null; };
+  // round 26 (ruling 3): a literal built from pieces is still a literal. Concatenation ('a' + 'b'), template literals
+  // whose ${...} parts fold, numbers and names this file declares as such (a short const chain) fold to one string.
+  const declRhs = (name) => { for (const d of code.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+${name.replace(/\$/g, '\\$')}\s*(?::[^=;\n]+)?=\s*([^;\n]+)`, 'g'))) { if (!mask[d.index]) return { rhs: d[1], at: d.index }; } return null; };
+  const foldConst = (expr0, depth = 0) => {
+    const expr = String(expr0).trim().replace(/^\((.*)\)$/s, '$1').trim();
+    if (!expr || depth > 4 || expr.length > 600) return null;
+    const parts = []; let q = null, d = 0, s = 0;
+    for (let i = 0; i < expr.length; i++) {
+      const c = expr[i];
+      if (q) { if (c === '\\') { i++; continue; } if (q === '`' && c === '$' && expr[i + 1] === '{') { d++; i++; continue; } if (c === '}' && d && q === '`') { d--; continue; } if (c === q && !d) q = null; continue; }
+      if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+      if (c === '(' || c === '[' || c === '{') d++; else if (c === ')' || c === ']' || c === '}') d--;
+      else if (c === '+' && d === 0) { parts.push(expr.slice(s, i)); s = i + 1; }
+    }
+    parts.push(expr.slice(s));
+    let out = '';
+    for (const p0 of parts) {
+      const p = p0.trim();
+      let m;
+      if ((m = p.match(/^(['"])((?:\\.|(?!\1).)*)\1$/s))) out += m[2];
+      else if ((m = p.match(/^`((?:\\.|[^`])*)`$/s))) {
+        let t = '', rest = m[1];
+        for (let k = rest.indexOf('${'); k >= 0; k = rest.indexOf('${')) {
+          let e = k + 2, dd = 1; for (; e < rest.length && dd; e++) { if (rest[e] === '{') dd++; else if (rest[e] === '}') dd--; }
+          const inner = foldConst(rest.slice(k + 2, e - 1), depth + 1); if (inner == null) return null;
+          t += rest.slice(0, k) + inner; rest = rest.slice(e);
+        }
+        out += t + rest;
+      } else if (/^\d+(?:\.\d+)?$/.test(p)) out += p;
+      else if (/^[A-Za-z_$][\w$]*$/.test(p)) { const r = declRhs(p); const v = r ? foldConst(r.rhs, depth + 1) : null; if (v == null) return null; out += v; }
+      else return null;
+    }
+    return out;
+  };
+  const builtFromPieces = (rhs) => /\+|`[^`]*\$\{/.test(rhs) || /^\s*[A-Za-z_$][\w$]*\s*$/.test(rhs);
   const secretValue = (t0) => {
     const t = String(t0).trim();
     const fb = secretFallback(t); if (fb != null) return { value: fb, fallback: true, name: null, at: null };
@@ -1347,10 +1383,22 @@ export function analyzeSource(relPath, text, opts = {}) {
       if (mask[d.index]) continue;
       const lit = secretLiteral(d[1]); if (lit) return { value: lit, fallback: false, name: t, at: d.index };
       const f = secretFallback(d[1]); if (f != null) return { value: f, fallback: true, name: t, at: d.index };
+      const folded = builtFromPieces(d[1]) ? foldConst(d[1]) : null;
+      if (folded) return { value: folded, fallback: false, name: t, at: d.index };
       return null;
     }
     return null;
   };
+  // round 26 (ruling 3): the secret rules on literals built from pieces: a secret-like name with a long high-entropy
+  // value, or a value that itself reads as a key ('...-signing-key-...', '...secret...') with digits or high entropy
+  for (const d of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]+)/g)) {
+    if (mask[d.index] || !/\+|`[^`]*\$\{/.test(d[2])) continue;
+    const v = foldConst(d[2]); if (!v || v.length < 16 || /\s/.test(v) || PLACEHOLDER.test(v) || /^(?:https?:|\/|\.\/)/.test(v)) continue;
+    const ent = shannonEntropy(v);
+    const named = SECRET_NAME.test(d[1]) && !/(?:^|[_.-])(?:path|file|dir|url|uri|header|name|label|type|field|key[_-]?name|env|id)$/i.test(d[1]);
+    if (named && ent >= (/^[A-Fa-f0-9]+$/.test(v) ? 3.0 : 3.6)) { push('js/high-entropy-secret', d.index, `High-entropy literal (${ent.toFixed(1)} bits/char) built from pieces and assigned to "${d[1]}".`); continue; }
+    if (/(?:secret|signing[-_]?key|private[-_]?key|passw(?:or)?d|api[-_]?key|auth[-_]?token)/i.test(v) && (/\d/.test(v) || ent >= 3.6)) push('js/hardcoded-secret', d.index, `"${d[1]}" is a literal built from pieces (concatenation or a template) whose value reads as a key or secret.`);
+  }
   // JWT
   { const re = /algorithms?\s*:\s*\[?[^\]\n;]*['"]none['"]/gi; let m;
     while ((m = re.exec(code))) push('jwt/none-algorithm', m.index, 'The "none" algorithm is accepted.'); }
@@ -2308,6 +2356,26 @@ export function roleChecks(body0, resolve = null) {
   return checks ? { checks, refusing, first, problems } : null;
 }
 
+// ── Round 26 (ruling 3): a role or permission taken from the request ─────────────────────────────────────────────────
+const REQ_ROLE = /\b(?:req|request)\s*\.\s*(?:query|body|headers|cookies|params)\s*(?:\??\.\s*|\[\s*['"`])(?:x-)?(?:user-)?(?:role|roles|isAdmin|is_admin|admin|permissions?|scopes?|groups|isStaff|is_staff|superuser|accessLevel|access-level)(?![\w$-])|\b(?:req|request)\s*\.\s*(?:get|header)\s*\(\s*['"`](?:x-)?(?:user-)?(?:role|roles|admin|permissions?|scopes?|groups)['"`]\s*\)/gi;
+/** The first test of a role / permission value read from the request (query, header, body, cookie), as text, or null. */
+export function requestRoleTest(body0) {
+  const body = String(body0 || '');
+  if (body.length > 200_000 || !/\b(?:req|request)\s*\.\s*(?:query|body|headers|cookies|params|get|header)\b/.test(body)) return null;
+  const { flat, code } = prepare(body);
+  REQ_ROLE.lastIndex = 0;
+  for (const m of code.matchAll(REQ_ROLE)) {                       // `code` (comments blanked), not `flat`: header names are strings
+    if (flat[m.index] !== code[m.index]) continue;                 // the match starts inside a string
+    const end = m.index + m[0].length;
+    const after = code.slice(end, end + 40), before = flat.slice(Math.max(0, m.index - 3), m.index);
+    const tested = /^\s*['"`]?\s*\]?\s*(?:!==?|===?|\?(?![.?])|&&|\|\||\??\.\s*(?:includes|indexOf|some|has|every)\s*\()/.test(after) || /!\s*\(?\s*$/.test(before) || exprContext(flat, m.index).cond != null;
+    if (!tested) continue;
+    const op = after.match(/^\s*['"`]?\s*\]?\s*(?:(?:!==?|===?)\s*(?:(['"`])[^'"`]*\1|[\w$.]+)|\??\.\s*(?:includes|indexOf|some|has|every)\s*\([^()]{0,30}\)?)?/);
+    return code.slice(m.index, end + (op ? op[0].length : 0)).replace(/\s+/g, ' ').trim().slice(0, 60);
+  }
+  return null;
+}
+
 // ── Round 25 (ruling 1): authorization is deny-by-default ──────────────────────────────────────────────────────────
 // A request value that names a record (an id) or a tenant, used in a data-store call, must be tied to the caller in
 // that call (a where / filter term from req.user, req.session's user, res.locals.user, ctx.state.user, or a name taken
@@ -2514,7 +2582,22 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // a session must refuse the caller when the check fails, BEFORE it issues, on every path (round 23, ruling 1)
     const writes = WRITE_RE.test(text);
     const gating = issue ? checks.find(c => (c.throws ? throwGates(body, bflat, c.pos, issue.pos) : boolGates(body, bflat, c.pos, c.end, issue.pos))) : null;
-    const v = { issue, verify: gating || verify, unawaited, ungated: !!(issue && verify && !gating), verifiedFirst: issue ? !!gating : !!(verify && checks.length && (rejects || !writes)) };
+    // round 26 (ruling 3): with no session or token issued, a check counts only when its result refuses the caller
+    // before the handler answers (`await checkAccess(req)` with the result ignored, or only logged, refuses nobody).
+    // A check that refuses guards what follows (selfGated); one that refuses nobody is no gate (ignored). A pure yes/no
+    // answer (it reads and writes no data) keeps the old reading.
+    let selfGated = null, ignored = null;
+    if (!issue && checks.length) {
+      let target = -1;
+      for (const m of bflat.matchAll(/\b(?:res|ctx|reply|response)\s*\.\s*[A-Za-z_$]/g)) target = m.index;
+      const after = (c) => (target > c.end ? target : bflat.length - 1);
+      selfGated = checks.find(c => (c.throws ? throwGates(body, bflat, c.pos, after(c)) : boolGates(body, bflat, c.pos, c.end, after(c)))) || null;
+      if (!selfGated) ignored = checks[0];
+    }
+    const readsData = !issue && !!ignored && (dataReads(text, constOf).touches || PHI_DATA.test(text));
+    const v = { issue, verify: gating || selfGated || verify, unawaited, ungated: !!(issue && verify && !gating), selfGated,
+      ignored: readsData || (ignored && writes) ? ignored : null,
+      verifiedFirst: issue ? !!gating : !!(verify && checks.length && (selfGated || (!writes && !readsData))) };
     flowCache.set(body, v);
     return v;
   };
@@ -2639,7 +2722,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   // with no credential check is a gap; a check somewhere in a hand-written router is unknown (it may not cover every
   // branch); anything else stays unmodelled (its own routing is not modelled)
   const rawServer = (pos, last, label) => {
-    if (/^[A-Za-z_$][\w$]*$/.test(last) && graph && graph.isNode(relPath, last)) { entryPoint(pos, 'listener', 'modelled', `serves the app ${last}`); return; }
+    if (/^[A-Za-z_$][\w$]*$/.test(last) && graph && graph.isNode(relPath, last)) { entryPoint(pos, 'listener', 'modelled', `serves the app ${last}`, { listener: last, port: '(unknown)', label: `listener ${last} on port (unknown)` }); return; }
     const h = last && !/^\{/.test(last) ? resolveHandler(last) : { resolved: false };
     if (!h.resolved) { unmodelled(pos, `${label}${last ? ` with handler ${last.slice(0, 30)}` : ''}: its request handling is not modelled`, 'listener'); return; }
     const g = gateBehaviour(h.body); const phi = touchesPhiBody(h.body);
@@ -2695,7 +2778,13 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   // listeners of a modelled app
   for (const lm of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*listen\s*\(/g)) {
     if (mask[lm.index]) continue;
-    if (graph && graph.isNode(relPath, lm[1])) entryPoint(lm.index, 'listener', 'modelled', `the app ${lm[1]} listens here; its routes are in this inventory`);
+    // round 26 (ruling 4): the row names the listener and its port (a literal, the expression, or "(unknown)")
+    if (graph && graph.isNode(relPath, lm[1])) {
+      const g = argsAt(lm.index + lm[0].length - 1);
+      const a0 = g && g.args.length ? txt(g.args[0]).replace(/\s+/g, ' ').trim() : '';
+      const port = /^\d{1,5}$/.test(a0) ? a0 : (a0 && !FN_LIT.test(a0) && a0.length <= 60 ? a0 : '(unknown)');
+      entryPoint(lm.index, 'listener', 'modelled', `the app ${lm[1]} listens here (port ${port}); its routes are in this inventory`, { listener: lm[1], port, label: `listener ${lm[1]} on port ${port}` });
+    }
   }
   // round 20 (fourth pass, REVIEW3 ruling 1): detection is broad, modelling is narrow. File-system routes, decorator
   // routes and RPC procedures have no model here: each is reported as unmodelled with its line, never treated as absent
@@ -2838,8 +2927,19 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const line = li.lineOf(r.pos);
     // round 20 (fifth pass, REVIEW4 ruling 1): every route is an entry in the network-surface inventory
     // round 25: `issue` names a problem that is not about who may call the entry (a declaration cannot cover it)
-    const entry = (state, why, issue = null) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full, ...(issue ? { issue } : {}) });
+    const entry = (state, why, issue = null) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full, ...(issue ? { issue } : {}), bind: bindOf() });
     const mws = r.mws.map(a => code.slice(a.start, a.end).trim());
+    // round 26 (ruling 2): what a person's approval of this entry is bound to: its resolved handler (and the helpers it
+    // calls), its middleware chain (each middleware's resolved body) and the gates on its path. A rescan where this
+    // differs resets the approval.
+    let bindHash = null;
+    function bindOf() {
+      if (bindHash) return bindHash;
+      const mwBodies = mws.map(t => { const nm = t.match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*(?:\(|$)/); return FN_LIT.test(t) ? t : nm ? (defOf(nm[1])?.body ?? '') : ''; });
+      const parts = ['chandra-route-bind/1', method.toUpperCase(), full, handlerText, hr.resolved ? expanded(hr.body) : '', ...mws, ...mwBodies, String(st.state), String(st.why || '')];
+      bindHash = createHash('sha256').update(parts.join('\u0000')).digest('hex').slice(0, 24);
+      return bindHash;
+    }
     const judged = mws.map(t => ({ t, ...gate(t) }));
     // round 24 follow-up (V11): a role check in the handler or in a middleware of this route's chain that does not
     // refuse before the protected action is no authorization: the route is a gap, whatever authenticates the caller
@@ -2856,6 +2956,11 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const ownRole = hr.resolved ? roleChecks(hr.body, defOf) : null;
     const mwRoles = mws.map(t => { const nm = t.match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*(?:\(|$)/); const body = FN_LIT.test(t) ? t : nm ? defOf(nm[1])?.body : null; return { t, rc: body ? roleChecks(body, defOf) : null }; });
     const roleProblem = (() => {
+      // round 26 (ruling 3): a role or permission read from the request (query, header, body, cookie) is a value the
+      // caller chose, not the verified principal's: whatever it tests, any caller can claim the role
+      const own = hr.resolved ? requestRoleTest(hr.body) : null;
+      if (own) return `${selfWhoOf()} takes the caller's role or permission from the request (${own}) instead of the verified caller: any caller can send the role it wants`;
+      for (const t of mws) { const nm = t.match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*(?:\(|$)/); const body = FN_LIT.test(t) ? t : nm ? defOf(nm[1])?.body : null; const x = body ? requestRoleTest(body) : null; if (x) return `the middleware ${t.slice(0, 40)} takes the caller's role or permission from the request (${x}) instead of the verified caller: any caller can send the role it wants`; }
       if (ownRole && (ownRole.refusing < ownRole.checks || ownRole.problems.length)) return roleWords(selfWhoOf(), ownRole, false);
       for (const { t, rc } of mwRoles) if (rc && (rc.refusing < rc.checks || rc.problems.length)) return roleWords(`the middleware ${t.slice(0, 40)}`, rc, true);
       return null;
@@ -2970,6 +3075,15 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // one that checks the caller and issues nothing is gated by that check
     if (selfGate && !(af?.issue && af.verifiedFirst)) { gatedOr(`${selfWho} checks the caller itself: ${selfGate}`); if (roleProblem) continue; ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
     // round 23 (ruling 2) / round 24 (ruling 3): a write of the whole request body was judged above, gated or not
+    // round 26 (ruling 3): a check of the caller's credential that refuses before a handler that reads or changes data
+    // answers gates that handler (it is not a sign-in: it issues nothing); one whose result is ignored is no gate
+    if (af && !af.issue && af.selfGated && (touchesPhi || dataReads(expanded(hr.body), constOf).touches)) { gatedOr(`${selfWho} checks the caller itself: ${af.selfGated.what} refuses the caller when it fails, before the handler answers`); continue; }
+    if (af && !af.issue && af.ignored) {
+      const why = `it calls ${af.ignored.what}, but nothing refuses the caller when the check fails (its result is ignored, or only logged): it is not a gate, so anyone reaches the data it reads or changes`;
+      entry('gap', why);
+      findings.push({ ...base, message: `${method.toUpperCase()} ${full || '(dynamic path)'} calls ${af.ignored.what} but ignores its result (or only logs it), so a caller without a valid credential still gets through.${decoyNote}${mountNote}` });
+      continue;
+    }
     if (af?.verifiedFirst) { entry('public', `a real sign-in, sign-up or OAuth callback: its handler checks a credential (${af.verify.what})${af.issue ? ` and a failed check refuses the caller on every path before it issues a session or token (${af.issue.what})` : ', and refuses the caller otherwise'}`); continue; }
     const acct = !isRead && hr.resolved ? accountFlow(hr.body) : null;
     if (acct?.gap) { entry('gap', acct.gap); findings.push({ ...base, message: `${method.toUpperCase()} ${full}: ${acct.gap}.${decoyNote}${mountNote}` }); continue; }
