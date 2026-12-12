@@ -64,6 +64,7 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
   const [phase, setPhase] = useState('idle');
   const [banner, setBanner] = useState('');
   const [confirmAmounts, setConfirmAmounts] = useState({});   // approval id -> the amount staff typed to confirm a held money call
+  const [confirmCurrencies, setConfirmCurrencies] = useState({});   // approval id -> the order currency staff typed (round 20)
   const [clock, setClock] = useState(() => new Date());
   const [mode, setMode] = useState('auto');       // 'auto' = agent with tools, 'quick' = instant lookups + plain chat
   const inputRef = useRef(null);
@@ -154,8 +155,8 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
     const failed = [];
     for (const approval of list) {
       try {
-        const typed = confirmAmounts[approval.id];
-        const result = await api(`/api/fleet/approvals/${approval.id}`, { method: 'POST', body: JSON.stringify({ approve, ...(approve && typed != null && typed !== '' ? { confirmAmount: typed } : {}) }) });
+        const typed = confirmAmounts[approval.id], typedCur = confirmCurrencies[approval.id];
+        const result = await api(`/api/fleet/approvals/${approval.id}`, { method: 'POST', body: JSON.stringify({ approve, ...(approve && typed != null && typed !== '' ? { confirmAmount: typed } : {}), ...(approve && typedCur ? { confirmCurrency: typedCur } : {}) }) });
         // round-19 review: a money call the customer withdrew, or did not state exactly, is not approved by a plain yes; the reply
         // says so (HTTP 200, ok: false) — it is not counted as approved and its card stays
         if (result && result.ok === false) throw new Error(result.error || (result.withdrawn ? 'the customer withdrew this' : 'the amount must be confirmed'));
@@ -501,14 +502,24 @@ export default function CommandView({ wsStatus, onOpenSurface, onInspect }) {
               <div>
                 <b>{a.tool}</b> <span className="muted">from {a.agentId || 'an agent'} · {ago(a.createdAt)}{a.reaskedFrom && a.originalCreatedAt ? ` · asked again; first requested ${ago(a.originalCreatedAt)} (that approval expired)` : ''}</span>
                 <code>{a.args}</code>
-                {a.card && (a.card.customerSaid || a.card.mismatch) && (
+                {a.card && ((a.card.customerTurns && a.card.customerTurns.length) || a.card.mismatch) && (
                   <div className={a.card.mismatch ? 'warn' : 'muted'}>
-                    Customer asked: <b>{a.card.customerAsked && a.card.customerAsked.length ? a.card.customerAsked.join(' / ') : '(no amount in their words)'}</b> · proposed: <b>{a.card.proposed ?? (a.tool === 'support.cancel_order' ? 'cancel' : 'the whole order')}</b>
+                    Customer asked: <b>{a.card.customerAskedText && a.card.customerAskedText.length ? a.card.customerAskedText.join(' / ') : '(no amount in their words)'}</b> · proposed: <b>{a.card.proposedText ?? (a.tool === 'support.cancel_order' ? 'cancel' : 'the whole order')}</b>{a.card.orderCurrency && <> · order currency: <b>{a.card.orderCurrency}</b></>}
+                    {a.card.currencyConfirmRequired && <div><b>Another currency</b>: the customer named {(a.card.currency?.foreign || []).join(', ')} on an order in {a.card.confirmCurrency}. Nothing is converted for you: set the converted {a.card.confirmCurrency} amount, then confirm it with the currency.</div>}
+                    {a.card.alreadyRefundedText && <div><b>Already refunded</b>: {a.card.alreadyRefundedText}</div>}
                     {a.card.withdrawn && <div><b>The customer withdrew this</b>: it cannot be approved. {a.card.mismatchWhy}</div>}
                     {!a.card.withdrawn && a.card.mismatch && <div><b>Held</b>: {a.card.mismatchWhy}</div>}
-                    {a.card.customerSaid && <div className="muted">Customer wrote: “{String(a.card.customerSaid).slice(0, 400)}”</div>}
+                    {Array.isArray(a.card.customerTurns) && a.card.customerTurns.length > 0 && (
+                      <ol className="muted card-turns">
+                        {a.card.customerTurnsTrimmed > 0 && <li>({a.card.customerTurnsTrimmed} older turns not shown)</li>}
+                        {a.card.customerTurns.map((t, i) => <li key={i}><span>{t.request ? 'request · ' : ''}{t.origin} · {(t.at ? new Date(t.at).toLocaleString() : 'time unknown')}</span>: “{String(t.text)}”</li>)}
+                      </ol>
+                    )}
                     {a.card.confirmAmountRequired && (
-                      <label>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : `the amount (${a.card.confirmAmount ?? '?'})`} to confirm: <input value={confirmAmounts[a.id] ?? ''} onChange={e => setConfirmAmounts(prev => ({ ...prev, [a.id]: e.target.value }))} style={{ width: 80 }} /></label>
+                      <label>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : `the amount (${a.card.confirmAmount ?? '?'} ${a.card.confirmCurrency || a.card.orderCurrency || ''})`} to confirm: <input value={confirmAmounts[a.id] ?? ''} onChange={e => setConfirmAmounts(prev => ({ ...prev, [a.id]: e.target.value }))} style={{ width: 80 }} /></label>
+                    )}
+                    {a.card.currencyConfirmRequired && (
+                      <label> Type the order currency ({a.card.confirmCurrency}): <input value={confirmCurrencies[a.id] ?? ''} onChange={e => setConfirmCurrencies(prev => ({ ...prev, [a.id]: e.target.value }))} style={{ width: 60 }} /></label>
                     )}
                   </div>
                 )}

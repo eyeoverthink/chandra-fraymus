@@ -13,10 +13,12 @@
  */
 import { ORDER_RE } from './customer-context.js';
 
-const CUR_WORD = String.raw`(?:dollars?|bucks|euros?|pounds?|quid|usd|eur|gbp|cad|aud|nzd|chf|kwd|yen|jpy|dólares|dolares|dolar|dólar|pesos?|libras?|francs?|francos?|reais|real|dollari|sterline|sterlina|euro|kronor|kroner|złotych|zloty)`;
+const CUR_WORD = String.raw`(?:dollars?|bucks|euros?|pounds?|quid|usd|eur|gbp|cad|aud|nzd|chf|kwd|yen|jpy|dólares|dolares|dolar|dólar|pesos?|libras?|francs?|francos?|reais|real|dollari|sterline|sterlina|euro|kronor|kroner|złotych|zloty|rupees?|yuan|rmb|cny|inr|mxn|riyals?|dinars?|dirhams?|shekels?|baht|lira|rubles?)`;
 // a number as people write money: 5, 5.50, 5,50, 1,000, 1.000,00, 1 000; with a k suffix 5k = 5000 (round-19 review)
 const NUM = String.raw`\d{1,3}(?:[,.  ]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?`;
-const DIGIT_MONEY = new RegExp(String.raw`(?:[$€£¥]\s?(${NUM})(\s?k\b)?)|(?:(${NUM})(\s?k)?\s?${CUR_WORD}\b)|(?:\b(?:usd|eur|gbp|cad|aud|chf)\s?(${NUM})(\s?k\b)?)|(?:(?<![\w.,$€£¥])(\d+(?:[.,]\d{1,2})?)\s?k\b)|(?:(?<![\w.,])(${NUM})\s?[€£¥$](?!\d))`, 'gi');
+// round 20: the rupee, peso, won, rouble, lira, shekel and baht signs read as money too (a currency check then decides)
+const SIGN = '[$€£¥₹₱₩₽₺₪฿]';
+const DIGIT_MONEY = new RegExp(String.raw`(?:${SIGN}\s?(${NUM})(\s?k\b)?)|(?:(${NUM})(\s?k)?\s?${CUR_WORD}\b)|(?:\b(?:usd|eur|gbp|cad|aud|chf|inr|jpy|cny|mxn)\s?(${NUM})(\s?k\b)?)|(?:(?<![\w.,$€£¥₹₱₩₽₺₪฿])(\d+(?:[.,]\d{1,2})?)\s?k\b)|(?:(?<![\w.,])(${NUM})\s?${SIGN}(?!\d))`, 'gi');
 const CENTS_AFTER = /^\s*(?:and\s+|y\s+|et\s+|und\s+|e\s+)?(\d{1,2})\s*(?:cents?|c\b|centavos?|c[ée]ntimos?|centimes?|centesimi|cent)\b/i;
 /** "1,000" → 1000, "1.000,00" → 1000, "5,50" → 5.5, "1 000" → 1000. */
 export function moneyNumber(raw) {
@@ -57,9 +59,236 @@ function wordValue(phrase) {
   return total + cur;
 }
 
-/** See the module comment. */
+// ── Round 20 (r20-agent.md §A, controller rulings 1 and 2) ────────────────────────────────────────────────────────────
+// Digits in any script (Arabic-Indic ٥٠, fullwidth ５０, Devanagari ५०, Bengali, Thai, math digits ...) and the fullwidth
+// currency signs and separators are folded to ASCII before an amount is read: "refund ٥٠ dollars" asked for 50, not the
+// whole order. Only digits, signs and separators are folded; letters keep their form (a fullwidth "ｙｅｓ" is still not a yes).
+const FOLD_CHARS = /[\p{Nd}＄￥￡￠，．％٪٫٬]/gu;
+const ND = /^\p{Nd}$/u;
+export function foldDigits(text) {
+  return String(text ?? '').replace(FOLD_CHARS, ch => {
+    if (ch >= '0' && ch <= '9' && ch.length === 1) return ch;
+    if (ch === '٫') return '.';
+    if (ch === '٬') return ',';
+    if (ch === '٪') return '%';
+    const k = ch.normalize('NFKC');
+    if (k !== ch && k.length === 1 && /[0-9$¥£¢,.%]/.test(k)) return k;
+    // a decimal digit's value is its place in its run of ten (Unicode keeps every script's 0-9 contiguous)
+    const cp = ch.codePointAt(0); let n = 0;
+    while (n < 60 && ND.test(String.fromCodePoint(cp - 1 - n))) n++;
+    return String(n % 10);
+  });
+}
+
+// Refund REASONS that carry a negation word are not hesitation ("it never arrived", "didn't come", "hasn't shown up"):
+// they are taken out before any negation / withdrawal check (ruling 1; M29 was a false hold on the commonest refund reason).
+const REASON_VERB = String.raw`(?:want(?:ed)? (?:it|them|this|that)|need(?:ed)? (?:it|them)|arrived?|arriving|came|come|coming|shown up|showed up|show up|turned up|turn up|got here|gotten here|get here|delivered|received?|reached (?:me|us)|shipped|worked|work|working|fit|fits|got (?:it|them|my \p{L}+|the \p{L}+|anything)|get (?:it|them|my \p{L}+|the \p{L}+|anything)|gotten (?:it|them|my \p{L}+|the \p{L}+|anything))`;
+const REASON_RE = new RegExp(String.raw`(?<![\p{L}])(?:never|has never|have never|hasn'?t|has not|haven'?t|have not|didn'?t|did not|doesn'?t|does not|not yet|still not|still hasn'?t|still haven'?t|still didn'?t)\s+(?:even\s+|yet\s+|been\s+)?${REASON_VERB}(?![\p{L}])`, 'giu');
+export function stripReasons(text) { return String(text ?? '').replace(/[’]/g, "'").replace(REASON_RE, ' '); }
+
+// Currencies a customer can name (signs, ISO codes, words). Each family lists the order currencies it can mean ("$" and
+// "dollars" are any dollar; "¥" is yen or yuan). The order's currency is the truth: a family that cannot mean it holds.
+const CUR_FAMILIES = [
+  ['USD', ['USD'], /(?<![\p{L}])(?:usd|us\$|us dollars?)(?![\p{L}])/iu],
+  ['dollars', ['USD', 'CAD', 'AUD', 'NZD', 'SGD', 'HKD'], /(?<![\p{L}$])\$|(?<![\p{L}])(?:dollars?|bucks|d[óo]lar(?:es)?|dollari|доллар\p{L}*)(?![\p{L}])/iu],
+  ['CAD', ['CAD'], /(?<![\p{L}])(?:cad|c\$)(?![\p{L}])/iu],
+  ['AUD', ['AUD'], /(?<![\p{L}])(?:aud|a\$)(?![\p{L}])/iu],
+  ['NZD', ['NZD'], /(?<![\p{L}])nzd(?![\p{L}])/iu],
+  ['EUR', ['EUR'], /€|(?<![\p{L}])(?:eur|euros?|евро)(?![\p{L}])/iu],
+  ['GBP', ['GBP'], /£|(?<![\p{L}])(?:gbp|pounds?|quid|libras?|sterlin[ag]|sterline)(?![\p{L}])/iu],
+  ['JPY', ['JPY'], /円|(?<![\p{L}])(?:jpy|yen)(?![\p{L}])/iu],
+  ['yen/yuan', ['JPY', 'CNY'], /¥/u],
+  ['CNY', ['CNY'], /元|(?<![\p{L}])(?:cny|rmb|yuan|renminbi)(?![\p{L}])/iu],
+  ['INR', ['INR', 'PKR', 'NPR', 'LKR'], /₹|(?<![\p{L}])(?:inr|rupees?|rupaye|rupiya|rs\.?(?=\s?\d))(?![\p{L}])/iu],
+  ['pesos', ['MXN', 'ARS', 'CLP', 'COP', 'PHP', 'UYU', 'DOP', 'CUP'], /₱|(?<![\p{L}])(?:mxn|ars|clp|cop|pesos?)(?![\p{L}])/iu],
+  ['CHF', ['CHF', 'XOF', 'XAF'], /(?<![\p{L}])(?:chf|francs?|francos?|franken)(?![\p{L}])/iu],
+  ['kronor', ['SEK', 'NOK', 'DKK', 'ISK'], /(?<![\p{L}])(?:sek|nok|dkk|kronor|kroner|kronur|krona|krone)(?![\p{L}])/iu],
+  ['PLN', ['PLN'], /(?<![\p{L}])(?:pln|złotych|zlotych|zloty|złoty|zł)(?![\p{L}])/iu],
+  ['BRL', ['BRL'], /(?<![\p{L}])(?:brl|reais|r\$)/iu],
+  ['KRW', ['KRW'], /₩|(?<![\p{L}])krw(?![\p{L}])/iu],
+  ['RUB', ['RUB'], /₽|(?<![\p{L}])(?:rub|rubles?|roubles?|рубл\p{L}*)(?![\p{L}])/iu],
+  ['TRY', ['TRY'], /₺|(?<![\p{L}])(?:lira|liras|lire)(?![\p{L}])/iu],
+  ['ILS', ['ILS'], /₪|(?<![\p{L}])(?:ils|shekels?|sheqels?)(?![\p{L}])/iu],
+  ['THB', ['THB'], /฿|(?<![\p{L}])(?:thb|baht)(?![\p{L}])/iu],
+  ['dinars', ['KWD', 'BHD', 'JOD', 'IQD', 'RSD', 'DZD', 'TND', 'LYD'], /(?<![\p{L}])(?:kwd|bhd|jod|dinars?)(?![\p{L}])/iu],
+  ['dirhams', ['AED', 'MAD'], /(?<![\p{L}])(?:aed|dirhams?|dhs?)(?![\p{L}])/iu],
+  ['riyals', ['SAR', 'QAR', 'OMR', 'IRR', 'YER'], /(?<![\p{L}])(?:sar|qar|riyals?|rials?)(?![\p{L}])/iu],
+];
+/** The currencies a text names: [{ label, codes }] (signs, codes and words; digits folded first). */
+export function statedCurrencies(text) {
+  const t = foldDigits(String(text ?? '').slice(0, 4000)).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
+  return CUR_FAMILIES.filter(([, , re]) => re.test(t)).map(([label, codes]) => ({ label, codes }));
+}
+/** Families in `text` that cannot mean `orderCurrency` (unknown order currency: anything but a dollar). */
+export function foreignCurrencies(text, orderCurrency = null) {
+  const oc = orderCurrency ? String(orderCurrency).toUpperCase() : 'USD';
+  return statedCurrencies(text).filter(f => !f.codes.includes(oc));
+}
+
+const PART_LABEL = 'a part of the order (an item or a fee), not the order';
+// Anything other than one plain amount, or the whole order with no qualifier, is UNCLEAR (ruling 1): it goes to a person.
+// round 20 review: number words (no currency needed) and fractions in the reply languages, Hindi and Russian. Articles that are
+// also "one" (a, un, una, ein, um ...) and English look-alikes (once, due, do, teen, das, sei, cent, real) are left out.
+const NUMBER_WORDS = ['two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven', 'twelve', 'fifteen', 'twenty', 'thirty', 'forty', 'fifty', 'sixty', 'seventy', 'eighty', 'ninety', 'hundred', 'thousand',
+  'dos', 'tres', 'cuatro', 'cinco', 'seis', 'siete', 'ocho', 'nueve', 'diez', 'veinte', 'treinta', 'cuarenta', 'cincuenta', 'cien', 'ciento',
+  'deux', 'trois', 'quatre', 'cinq', 'sept', 'huit', 'neuf', 'dix', 'vingt', 'trente', 'quarante', 'cinquante', 'soixante', 'mille',
+  'zwei', 'drei', 'vier', 'fünf', 'funf', 'sechs', 'sieben', 'acht', 'neun', 'zehn', 'zwanzig', 'dreißig', 'fünfzig', 'hundert', 'tausend',
+  'quattro', 'cinque', 'sette', 'otto', 'nove', 'dieci', 'venti', 'trenta', 'cinquanta', 'cento', 'duas', 'sete', 'oito', 'dez', 'vinte', 'cem',
+  'chaar', 'paanch', 'panch', 'chhe', 'saat', 'aath', 'bees', 'pachaas', 'pachas', 'sau', 'hazaar', 'hazar',
+  'два', 'две', 'три', 'четыре', 'пять', 'шесть', 'семь', 'восемь', 'девять', 'десять', 'двадцать', 'тридцать', 'пятьдесят', 'сто', 'тысяча', 'тысячу'];
+const NUMBER_WORD_ANY = new RegExp('(?<![\\p{L}])(?:' + NUMBER_WORDS.join('|') + ')(?![\\p{L}])', 'iu');
+const FRACTION_ANY = /(?<![\p{L}])(?:fifty[\s-]?fifty|50\s?\/\s?50|two[\s-]thirds?|three[\s-]quarters?|(?:a|one)[\s-](?:third|quarter|fifth|tenth|hundredth)|thirds?|quarters?|fifths?|tenths?|hundredths?|the (?:rest|remainder|balance)|remainder|what(?:'s| is) left|tercio|tercera parte|cuarto|quinto|d[ée]cimo|un quart|quart|tiers|cinqui[èe]me|dixi[èe]me|drittel|viertel|f[üu]nftel|zehntel|terzo|quarto|ter[çc]o|aadha|aadhi|aadhe|adha|adhi|tihai|chauthai|половин\p{L}*|треть|трети|четверть|четверти)(?![\p{L}])/iu;
+const UNCLEAR = [
+  ['a vague amount', /(?<![\p{L}])(?:a few|a couple(?: of)?|couple of|a fiver|fiver|a tenner|tenner|a grand|a portion|something back|some (?:money|cash|dollars|bucks|euros|of (?:it|the|my|this|that|them))|some back|refund\p{L}*\s+(?:me\s+|us\s+)?some)(?![\p{L}])/iu],
+  [PART_LABEL, /(?<![\p{L}])(?:one of (?:the|my|them|these|those|your)|(?:only|just) (?:one|1)|(?:one|single|a single) (?:item|piece|unit)|(?:only|just) the (?!(?:order|whole|full|entire|refund|money)(?![\p{L}]))\p{L}+|(?:the|for|my|of) (?:shipping|postage|delivery|handling|restocking)(?: (?:fee|cost|charge)s?)?|(?:shipping|postage|delivery|handling|restocking) (?:fee|cost|charge)s?|tax(?:es)?|the (?:item|items|product|products) (?:that|which))(?![\p{L}])/iu],
+  ['an exclusion (all but, except, less)', /(?<![\p{L}])(?:all but|except(?:ing)?|excluding|exclude|minus|less|other than|apart from|aside from|without the|but not the|deduct\p{L}*|subtract\p{L}*)(?![\p{L}])/iu],
+  ['a per-item or repeated amount', /(?<![\p{L}])(?:per\s+(?!(?:your|the|our|my|policy|cent|week|month|l|il|lo|la|i|gli|le|un|una|favore)(?![\p{L}]))\p{L}+|each|apiece|a piece|twice|thrice|two times|three times|\d+\s?times|double(?!-?\s?check)|x\s?\d|\d\s?x)(?![\p{L}])/iu],
+  ['an amount or count written in words', NUMBER_WORD_ANY],
+  ['a fraction of the order', FRACTION_ANY],
+  // REVIEW2 (ruling A, also with one stated amount): conditions, repeats, additions and "what is left to pay" change the amount
+  ['a condition (if, unless, when, in case)', /(?<![\p{L}])(?:if|unless|when|whenever|in case|as long as|provided(?: that)?|only after|once it|sauf si|a condition que|wenn|falls|sofern|solo se|a meno che|если|agar|jab)(?![\p{L}])/iu],
+  ['a repeat or an addition (again, also, plus, keep)', /(?<![\p{L}])(?:again|also|as well|plus|on top|additionally|extra|keep(?:ing)?|kept|another|de nuevo|otra vez|tambi[ée]n|encore|aussi|noch ?mal|nochmal|wieder|auch|ancora|di nuovo|anche|de novo|tamb[ée]m|снова|ещё|еще|тоже|также|phir se|dobara)(?![\p{L}])/iu],
+  ['what the customer wants to pay, not the refund (down to, so I only pay)', /(?<![\p{L}])(?:down to|bring it (?:down )?to|so (?:that )?i (?:only )?pay|i (?:only )?(?:want to )?pay|only pay|leave me (?:with|paying)|net of|reduce(?:d)? to)(?![\p{L}])/iu],
+  ['a per-item amount in another language (each)', /(?<![\p{L}])(?:cada (?:uno|una|um|uma)|cada|chacun(?:e)?|pi[èe]ce|jeweils|pro st[üu]ck|ciascuno|ciascuna|l'?uno|каждый|каждую|каждое|за штуку|har ek|pratyek)(?![\p{L}])/iu],
+  ['an amount in cents', /(?<![\p{L}])(?:cents?|centavos?|c[ée]ntimos?|centimes?|centesimi|pennies|penny|paise|kopeks?|kopecks?)(?![\p{L}])|¢/iu],
+  ['a thousands separator that could be a decimal point', /\d[.,]\d{3}(?!\d)/u],
+];
+// ── Round 20, fourth fix round (ruling 1): ONE SHARED REFUND TEMPLATE MATCHER ─────────────────────────────────────────────────
+// A refund request is read only through complete sentence templates of its language (en, es, fr, de, it, pt, ru, Hindi), start to
+// end, after the order id (-> "ord"), greetings and polite words are removed. Two kinds, one matcher (matchRefundTemplate):
+//   AMOUNT       "refund <amount> [currency] (on|for|from) ORD" and its equivalents, with at most one closed-list reason clause;
+//   WHOLE-ORDER  "refund ORD", "I want a full refund for ORD" ... with at most one closed-list reason clause.
+// There is no modifier word list: anything that does not fit a template in full (an item, a condition, a repeat, "each", "minus",
+// a second amount, any digit, symbol or emoji left over) is not a template, and the money gate sends it to a person. A reason clause
+// never removes another word: "refund the broken item" is not a template.
+const tpl = (core, reason) => new RegExp(`^(?:(?:${reason}) )?(?:${core})(?: (?:${reason}))?$`, 'u');
+const A = 'zamountz';   // the amount slot (the customer's amount token is replaced by it; a turn already holding it is no template)
+const EN_SUBJ = String.raw`(?:(?:it|ord|they|the order|my order|this order|the package|my package|the parcel|my parcel|the delivery) )`;
+// the order as English names it: "ord", "my order", "the whole order ord", "my last order" (resolved from the customer's history)
+const EN_ORDER = String.raw`(?:(?:my|the|this) )?(?:(?:whole|entire|last|latest|previous|most recent) )?(?:(?:order|purchase)(?: ord)?|ord)`;
+const EN_AMT_ORDER = String.raw`(?:on|for|from) (?:(?:my|the|this) )?(?:order )?ord`;
+const REASONS = {
+  en: String.raw`(?:(?:because|as|since|cause) )?${EN_SUBJ}?(?:never (?:arrived|came|showed up|turned up|got here)|(?:has|have)nt (?:arrived|come|shown up)|(?:has|have) not arrived|(?:didnt|did not) (?:arrive|come|work|fit)|(?:doesnt|does not) (?:work|fit)|(?:arrived|came) (?:damaged|broken|late)|(?:was|is|were|are) (?:damaged|broken|late|faulty|defective)|(?:was|is) the wrong (?:item|order|size)|i (?:didnt|did not|dont|do not) want it|i never (?:got|received) it)`,
+  es: String.raw`(?:(?:porque|ya que|pues) )?(?:(?:el pedido|mi pedido|el paquete) )?(?:nunca (?:me )?(?:llego|ha llegado)|no (?:me )?(?:llego|ha llegado)|todavia no (?:me )?ha llegado|(?:llego|vino) (?:danado|danada|roto|rota|tarde)|esta (?:danado|danada|roto|rota)|no funciona|(?:era|es) el articulo equivocado)`,
+  fr: String.raw`(?:(?:car|parce que|parce quelle|parce quil) )?(?:(?:elle|il|la commande|le colis) )?(?:nest jamais arrivee?|jamais arrivee?|nest pas arrivee?|est arrivee? (?:endommagee?|cassee?|en retard)|arrivee? (?:endommagee?|cassee?|en retard)|ne fonctionne pas|je ne lai jamais recue?)`,
+  de: String.raw`(?:(?:(?:weil|da) )?(?:(?:sie|die bestellung|das paket|es) )?(?:kam (?:beschadigt|kaputt|zu spat) an|ist (?:nie|nicht) angekommen|nie angekommen|ist (?:beschadigt|kaputt|defekt)(?: angekommen)?|funktioniert nicht|beschadigt|kaputt)|(?:weil|da) (?:sie|die bestellung|das paket|es) (?:nie|nicht|beschadigt|kaputt|zu spat) angekommen ist|(?:weil|da) (?:sie|die bestellung|das paket|es) (?:kaputt|beschadigt|defekt) ist|(?:weil|da) (?:sie|die bestellung|das paket|es) nicht funktioniert)`,
+  it: String.raw`(?:(?:perche|poiche) )?(?:(?:e|lordine e|il pacco e|lordine|il pacco) )?(?:arrivat[oa] (?:danneggiat[oa]|rott[oa]|in ritardo)|non e mai arrivat[oa]|mai arrivat[oa]|non e arrivat[oa]|non funziona)`,
+  pt: String.raw`(?:(?:porque|pois) )?(?:(?:o pedido|a encomenda) )?(?:chegou (?:danificad[oa]|quebrad[oa]|atrasad[oa])|nunca chegou|nao chegou|ainda nao chegou|nao funciona)`,
+  ru: String.raw`(?:(?:потому что|так как) )?(?:(?:он|она|оно|товар|заказ|посылка) )?(?:сломан|сломана|повреждён|поврежден|повреждена|(?:так и )?не (?:пришёл|пришел|пришла|пришло|дошёл|дошел|дошла|дошло)|пришёл сломанным|пришел сломанным|не работает)`,
+  hi: String.raw`(?:kyunki )?(?:(?:order|saman|item|parcel) )?(?:(?:abhi tak |kabhi )?nahi (?:aaya|aya|mila)|kharab (?:aaya|aya|hai|nikla)|toota (?:hua )?(?:aaya|aya|hai)|late (?:aaya|aya)|kaam nahi karta)`,
+};
+const WHOLE_CORES = {
+  en: [String.raw`(?:(?:can|could|would|will) you |(?:i would like|id like|i want|i need)(?: you)? to |(?:i )?(?:want|need) you to )?(?:issue |process )?refund(?: me)?(?: (?:it all|all of it|everything))?(?: (?:for|on))?(?: ${EN_ORDER})?(?: in full)?`,
+    String.raw`(?:(?:can|could|would|will) you )?refund (?:it|this|that)`,
+    String.raw`(?:i would like|id like|i want|i need|can i (?:get|have)|could i (?:get|have)|may i (?:get|have)|please give me|give me) (?:a |my )?(?:full )?refund(?: (?:for|on|of) ${EN_ORDER})?`,
+    String.raw`(?:(?:i would like|id like|i want|i need|can i (?:get|have)|could i (?:get|have)) )?(?:my )?money back(?: (?:for|on) ${EN_ORDER})?`,
+    String.raw`(?:a )?full refund(?: (?:for|on) ${EN_ORDER})?`,
+    String.raw`ord (?:full )?refund`],
+  es: [String.raw`(?:(?:quiero|quisiera|necesito|me gustaria|solicito) )?(?:un |el |mi )?reembolso(?: (?:completo|total))?(?: (?:del|de mi|de el|de la|para el|para mi|de|por el|por mi) (?:pedido|orden|compra))?(?: ord)?`,
+    String.raw`(?:(?:pueden|puede|podrian|podria) )?(?:me )?(?:reembolsa|reembolse|reembolsen|reembolsar|reembolsarme|reembolsame|reembolsenme|reembolseme|devuelvanme el dinero|devuelveme el dinero|devolverme el dinero)(?: (?:el|mi|la) (?:pedido|orden|compra))?(?: (?:completo|entero))?(?: ord)?`],
+  fr: [String.raw`(?:je (?:voudrais|veux|souhaite|souhaiterais|demande) )?(?:etre rembourse(?:e)?|(?:un |le )?remboursement(?: (?:complet|integral|total))?)(?: (?:pour|de) (?:la |ma )?commande)?(?: ord)?`,
+    String.raw`(?:(?:pouvez vous|pourriez vous) )?(?:remboursez|rembourser|remboursez moi|me rembourser)(?: (?:la|ma) commande)?(?: ord)?`],
+  de: [String.raw`(?:(?:ich (?:mochte|hatte gerne|will)|ich bitte um|bitte um) )?(?:eine |die )?(?:(?:volle|vollstandige) )?(?:ruckerstattung|erstattung)(?: (?:fur|der|von) (?:die |meine |der |meiner )?(?:ganze |gesamte )?bestellung)?(?: (?:fur|der|von))?(?: ord)?`,
+    String.raw`(?:konnen sie )?(?:erstatten sie|erstatte)(?: mir)?(?: (?:die|meine) (?:ganze |gesamte )?bestellung)?(?: ord)?(?: zuruck)?`,
+    String.raw`(?:ich (?:mochte|will) )?(?:mein )?geld zuruck(?: fur (?:die )?bestellung)?(?: ord)?`],
+  it: [String.raw`(?:(?:vorrei|voglio|chiedo) )?(?:il |un )?rimborso(?: (?:completo|totale))?(?: (?:dellordine|del mio ordine|per lordine|per il mio ordine|dellacquisto))?(?: ord)?`,
+    String.raw`(?:(?:potete|puoi) )?(?:rimborsatemi|rimborsami|rimborsate|rimborsare|rimborsarmi)(?: (?:lordine|il mio ordine))?(?: ord)?`],
+  pt: [String.raw`(?:(?:quero|gostaria de|preciso de|peco) )?(?:o |um )?reembolso(?: (?:total|completo))?(?: (?:do pedido|da encomenda|do meu pedido|da minha encomenda|da compra))?(?: ord)?`,
+    String.raw`(?:(?:podem|pode) )?(?:reembolsem|reembolse|reembolsar)(?: me)?(?: (?:o pedido|a encomenda|o meu pedido))?(?: ord)?`],
+  ru: [String.raw`(?:(?:прошу|хочу) )?(?:верните|вернуть|верни)(?: мне)? (?:деньги|оплату)(?: (?:за|по) (?:заказ|заказу|покупку))?(?: ord)?`,
+    String.raw`(?:(?:прошу|хочу|оформите) )?(?:полный )?возврат(?: денег| средств)?(?: (?:за|по) (?:заказ|заказу|покупку))?(?: ord)?`],
+  hi: [String.raw`ord (?:ka |ki )?(?:pura |poora )?refund (?:kar do|karo|kar dijiye|chahiye|kijiye)`,
+    String.raw`(?:mujhe |mera )?(?:pura |poora )?refund (?:chahiye|kar do|karo)(?: ord)?`,
+    String.raw`ord (?:ke )?(?:paise|paisa) wapas (?:karo|kar do|chahiye|kijiye)`],
+};
+const AMOUNT_CORES = {
+  en: [String.raw`(?:(?:can|could|would|will) you |(?:i would like|id like|i want|i need)(?: you)? to |(?:i )?(?:want|need) you to )?(?:issue |process )?refund(?: me)? ${A} ${EN_AMT_ORDER}`,
+    String.raw`(?:i would like|id like|i want|i need|can i (?:get|have)|could i (?:get|have)|please give me|give me) (?:a refund of ${A}|${A} back) ${EN_AMT_ORDER}`,
+    String.raw`ord refund ${A}`],
+  es: [String.raw`(?:(?:pueden|puede|podrian|podria) )?(?:me )?(?:reembolsa|reembolse|reembolsen|reembolsar|reembolsarme|reembolsame|reembolsenme|reembolseme|devuelvanme|devuelveme|devolverme) ${A} (?:del|de|en|por|para|sobre) (?:(?:el|la|mi) )?(?:(?:pedido|orden|compra) )?ord`,
+    String.raw`(?:quiero|quisiera|necesito|solicito) (?:un )?reembolso de ${A} (?:del|de|en|por|para) (?:(?:el|la|mi) )?(?:(?:pedido|orden|compra) )?ord`],
+  fr: [String.raw`(?:(?:pouvez vous|pourriez vous) )?(?:me )?(?:remboursez(?: moi)?|rembourser) ${A} (?:sur|pour|de) (?:(?:la|ma) )?(?:commande )?ord`,
+    String.raw`je (?:voudrais|veux|souhaite|demande) (?:un remboursement de|etre remboursee? de) ${A} (?:sur|pour|de) (?:(?:la|ma) )?(?:commande )?ord`],
+  de: [String.raw`(?:konnen sie )?(?:erstatten sie|erstatte)(?: mir)? ${A} (?:fur|von|auf) (?:(?:die|meine|der|meiner) )?(?:bestellung )?ord(?: zuruck)?`,
+    String.raw`ich (?:mochte|will|hatte gerne) ${A} (?:fur|von) (?:(?:die|meine|der|meiner) )?(?:bestellung )?ord (?:zuruck|erstattet|zuruckerstattet)`],
+  it: [String.raw`(?:(?:potete|puoi) )?(?:rimborsatemi|rimborsami|rimborsate|rimborsare|rimborsarmi) ${A} (?:(?:per|su|sul|del|di)(?: il)?(?: mio)? (?:ordine )?|(?:sull|dell|per l)ordine )ord`,
+    String.raw`(?:vorrei|voglio|chiedo) (?:un |il )?rimborso di ${A} (?:(?:per|su|sul|del|di)(?: il)?(?: mio)? (?:ordine )?|(?:sull|dell|per l)ordine )ord`],
+  pt: [String.raw`(?:(?:podem|pode) )?(?:reembolsem|reembolse|reembolsar)(?: me)? ${A} (?:do|da|no|na|pelo|pela|de|para o|para a) (?:(?:meu|minha) )?(?:(?:pedido|encomenda|compra) )?ord`,
+    String.raw`(?:quero|gostaria de|preciso de) (?:um |o )?reembolso de ${A} (?:do|da|no|na|pelo|pela|de) (?:(?:meu|minha) )?(?:(?:pedido|encomenda|compra) )?ord`],
+  ru: [String.raw`(?:(?:прошу|хочу) )?(?:верните|вернуть|верни)(?: мне)? ${A} (?:за|по) (?:(?:заказ|заказу|покупку) )?ord`,
+    String.raw`(?:(?:прошу|хочу|оформите) )?возврат ${A} (?:за|по) (?:(?:заказ|заказу|покупку) )?ord`],
+  hi: [String.raw`ord (?:ka |ki |ke |par |pe )?${A} (?:ka )?refund (?:karo|kar do|kar dijiye|kijiye|chahiye)`,
+    String.raw`(?:mujhe )?ord (?:ka|ke|par|pe) ${A} (?:ka )?refund chahiye`,
+    String.raw`ord (?:ke |ka )?${A} wapas (?:karo|kar do|kijiye|chahiye)`],
+};
+const TEMPLATES = Object.fromEntries(Object.keys(REASONS).map(l => [l, tpl(WHOLE_CORES[l].join('|'), REASONS[l])]));
+// reasons that name a part of the order ("one item was missing") explain a stated AMOUNT; they are never a whole-order reason
+const AMOUNT_REASONS = {
+  en: String.raw`(?:(?:because|as|since|cause) )?(?:(?:one|an|a) (?:item|part|piece) (?:was|is) missing|(?:something|part of it|part of the order) (?:was|is) missing|(?:one|an|a) (?:item|part|piece) (?:was|is|arrived|came) (?:damaged|broken))`,
+  es: String.raw`(?:(?:porque|ya que) )?(?:falta(?:ba)? un (?:articulo|producto)|(?:llego|vino) un (?:articulo|producto) (?:danado|roto))`,
+  fr: String.raw`(?:(?:car|parce que|parce quil) )?(?:il manqu(?:e|ait) un article|un article (?:manque|manquait|est arrive casse))`,
+  de: String.raw`(?:(?:weil|da) )?(?:ein artikel (?:fehlt|fehlte|kam kaputt an))`,
+  it: String.raw`(?:(?:perche|poiche) )?(?:manca(?:va)? un articolo|un articolo (?:e arrivato rotto|mancava|manca))`,
+  pt: String.raw`(?:(?:porque|pois) )?(?:falt(?:ou|a|ava) um (?:item|produto)|um (?:item|produto) chegou (?:quebrado|danificado))`,
+  ru: String.raw`(?:(?:потому что|так как) )?(?:не хватает (?:одного )?товара|один товар (?:сломан|не пришёл|не пришел))`,
+  hi: String.raw`(?:kyunki )?(?:ek item (?:nahi aaya|kharab (?:aaya|hai)|missing (?:hai|tha)))`,
+};
+// "just" / "only" right before the amount restates it ("refund just $5 on ord"); it changes nothing, so the slot allows it
+const ONLY = String.raw`(?:(?:just|only|solo|solamente|seulement|nur|apenas|so|только|sirf) )?`;
+const AMOUNT_TEMPLATES = Object.fromEntries(Object.keys(REASONS).map(l => [l, tpl(AMOUNT_CORES[l].join('|').split(A).join(ONLY + A), `${REASONS[l]}|${AMOUNT_REASONS[l]}`)]));
+// greetings, polite words and ONE closed complaint opener, removed before matching (whole tokens only)
+const POLITE_RE = new RegExp(String.raw`(?<![\p{L}])(?:please|pls|plz|kindly|thanks|thank you|thx|hi|hello|hey|dear team|good (?:morning|afternoon|evening)|this is (?:ridiculous|unacceptable|outrageous|terrible)|por favor|gracias|hola|buenos dias|buenas tardes|esto es inaceptable|sil vous plait|s il vous plait|svp|merci|bonjour|cest inadmissible|bitte|danke|hallo|guten tag|das ist unverschamt|per favore|grazie|ciao|buongiorno|obrigad[oa]|ola|bom dia|пожалуйста|спасибо|здравствуйте|namaste|ji)(?![\p{L}])`, 'giu');
+// the amount token: a sign, an ISO code or a currency word with a plain number (no thousands separator: "1.500" is never read).
+// Russian, Hindi and the other languages' currency words count. A bare number is not an amount (round 9: its meaning is unclear).
+const T_NUM = String.raw`\d{1,7}(?:[.,]\d{2})?(?![.,]?\d)`;
+const T_CUR = String.raw`(?:dollars?|bucks|usd|eur|euros?|gbp|pounds?|cad|aud|jpy|yen|inr|rupees?|rupaye|d[óo]lares|d[óo]lar|reais|доллар(?:ов|а|ы)?|евро|рубл(?:ей|я|ь))`;
+const T_MONEY = new RegExp(String.raw`(?<![\p{L}\p{N}.,])(?:([$€£¥₹₽])\s?(${T_NUM})|(${T_NUM})\s?([$€£¥₹₽])|(${T_NUM})\s?(${T_CUR})(?![\p{L}])|(usd|eur|gbp|cad|aud|inr|jpy)\s?(${T_NUM}))`, 'giu');
+/**
+ * The one refund template a customer turn matches, or null (round 20, fourth fix round, ruling 1). Shared by the amount and the
+ * whole-order paths, the chat agent and the money gate.
+ *   → { lang, kind: 'amount' | 'whole', amount (a number, or null for the whole order), money (the amount as written, or null),
+ *       orderId (the order the turn names, upper case, or null) }
+ * A turn over 400 characters is never read (null): it is not cut and then decided.
+ */
+export function matchRefundTemplate(text) {
+  const raw = String(text ?? '');
+  if (!raw.trim() || raw.length > 400) return null;
+  let t = foldDigits(raw).toLowerCase();
+  if (t.includes(A)) return null;
+  const ids = [...new Set((t.match(new RegExp(ORDER_RE.source, 'gi')) || []).map(x => x.toUpperCase()))];
+  if (ids.length > 1) return null;
+  t = t.replace(new RegExp(ORDER_RE.source, 'gi'), ' ord ');
+  const money = [...t.matchAll(T_MONEY)];
+  let amount = null, written = null;
+  if (money.length > 1) return null;
+  if (money.length === 1) {
+    const m = money[0]; written = m[0];
+    amount = moneyNumber(m[2] ?? m[3] ?? m[5] ?? m[8]);
+    t = t.slice(0, m.index) + ` ${A} ` + t.slice(m.index + m[0].length);
+  }
+  // a bare number with no sign or currency word ("refund 99 on ORD") is not an amount here: the digit stays and fails every template
+  if (amount != null && !(Number.isFinite(amount) && amount > 0)) return null;
+  t = t.normalize('NFD').replace(/(?<=[a-z])[̀-ͯ]+/g, '').normalize('NFC').replace(/[’‘'`´]/g, '');
+  // a digit, symbol or emoji left anywhere is never part of a template (only letters, spaces and . , ! ? ; : - ¿ ¡ may be there)
+  if (/\d/.test(t) || /[^\p{L}\s.,!?;:\-¿¡]/u.test(t)) return null;
+  t = t.replace(/[.,!?;:\-¿¡]+/g, ' ').replace(POLITE_RE, ' ').replace(/\s+/g, ' ').trim();
+  if (!t) return null;
+  const set = amount != null ? AMOUNT_TEMPLATES : TEMPLATES;
+  for (const [lang, re] of Object.entries(set)) {
+    if (re.test(t)) return { lang, kind: amount != null ? 'amount' : 'whole', amount: amount != null ? Math.round(amount * 100) / 100 : null, money: written, orderId: ids[0] || null };
+  }
+  return null;
+}
+/** The whole-order template a request matches: { lang } or null (round 20, REVIEW2 ruling A; now the shared matcher). */
+export function wholeOrderTemplate(text) {
+  const m = matchRefundTemplate(text);
+  return m && m.kind === 'whole' ? { lang: m.lang } : null;
+}
+
+/** See the module comment. `unclear`: the labels of every unclear shape in the text (round 20). */
 export function customerAmounts(text) {
-  const t = String(text ?? '').slice(0, 4000).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
+  const t = foldDigits(String(text ?? '').slice(0, 4000)).replace(new RegExp(ORDER_RE.source, 'gi'), ' ');
+  const unclear = UNCLEAR.filter(([, re]) => re.test(t)).map(([label]) => label);
   const amounts = [];
   for (const m of t.matchAll(DIGIT_MONEY)) {
     const raw = m[1] ?? m[3] ?? m[5] ?? m[7] ?? m[8];
@@ -75,7 +304,11 @@ export function customerAmounts(text) {
     const v = wordValue(m[1].trim());
     if (v != null && v > 0) amounts.push(v);
   }
-  return { amounts: [...new Set(amounts)], partial: PARTIAL.test(t), words, negated: NEGATION.test(t) };
+  // an item or a fee named next to one plain amount is the reason for that amount ("$5, one item was missing"); with no amount
+  // it is a request for part of the order
+  const uniq = [...new Set(amounts)];
+  const unclearOut = uniq.length ? unclear.filter(u => u !== PART_LABEL) : unclear;
+  return { amounts: uniq, partial: PARTIAL.test(t), words, negated: NEGATION.test(stripReasons(t)), unclear: unclearOut };
 }
 
 /** Does this message take back or negate an order action? A take-back phrase, or a negation that governs a money / cancel
@@ -86,7 +319,7 @@ const NEG_WORD = String.raw`(?:don'?t|do not|doesn'?t|does not|didn'?t|did not|n
 const NEG_GOVERNS = new RegExp(String.raw`(?<![\p{L}])${NEG_WORD}(?:\s+[\p{L}'’]+){0,3}?\s+${ACTION_VERB}(?![\p{L}])`, 'iu');
 const TAKE_BACK = /(?<![\p{L}])(?:never ?mind|forget (?:it|that|about it)|changed my mind|actually,? no|no,? (?:wait|thanks|thank you)|olv[ií]dalo|mejor no|laissez tomber|vergiss es|doch nicht|lascia (?:stare|perdere)|deixa pra l[áa])(?![\p{L}])/iu;
 export function negatesAction(text) {
-  const t = String(text ?? '').slice(0, 4000);
+  const t = stripReasons(String(text ?? '').slice(0, 4000));
   return TAKE_BACK.test(t) || NEG_GOVERNS.test(t);
 }
 

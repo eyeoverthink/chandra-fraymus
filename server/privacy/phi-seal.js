@@ -863,6 +863,240 @@ export function detectPhi(text, opts = {}) {
   }
   return mergeSpans(spans).map(sp => ({ ...sp, value: orig.slice(sp.start, sp.end) }));
 }
+// ── Round 20 (r20-agent.md §E, controller ruling 6): OCR, voice, Rx-label and image-metadata shapes (phi mode) ──────────────
+// A spaced OCR email ("j.smith @ gmail . com"), an Rx label (the Rx number, a "LAST, FIRST M" name in capitals, drug + dose, the
+// prescriber), a lower-case name after "pt:" followed by an age or id, a surname spelled letter by letter, an OCR phone with letters
+// for digits ("(S55) 2l2-9876"), and image metadata pasted as text (an exiftool dump, XMP properties). phi mode only.
+const R20_EMAIL = /(?<![\p{L}\p{N}._%+-])[A-Za-z0-9][A-Za-z0-9._%+-]{0,63}\s*(?:@|\(at\)|\[at\])\s*[A-Za-z0-9-]{1,63}(?:\s*(?:\.|\(dot\)|\[dot\])\s*[A-Za-z]{2,24}){1,3}(?![\p{L}\p{N}])/gu;
+// round 20 review: the Rx label word may stand alone ("RX 0048213-07") and the number may carry a fill suffix ("-07", "/02")
+// round 20, fourth round (ruling 3): "℞ No.", "Prescription #:", "Rx No:", "RX NO.:", "Rx Nr.", "Rx Number -", "Script No." and the like,
+// followed by an id that may carry a short prefix ("44-701239", "A-339201") or a fill suffix ("-07")
+const R20_RX_NUM = /(?<![\p{L}])(?:℞|rx|r\/x|r×|r ×|prescription|script)\s*(?:#|no\.?|nr\.?|n[°º]|number|num\.?)?\s*[:.\-]?\s*[:.]?\s*((?:[A-Za-z]{1,3}-?|\d{1,4}-)?\d{4,14}(?:\s?[-\/]\s?\d{1,4})?)(?![\p{N}])/giu;
+const R20_RX_CTX = /(?<![\p{L}])(?:℞|rx\s*(?:#|no\.?|nr\.?|number|:)|prescription\s*(?:no\.?|number|:)|script\s*(?:#|no\.?)|r\/x|r×|r[x×]\s+\d|prescription\s*#|qty|quantity|refills?|sig\s*:|disp(?:ense[d]?)?\s*[:#]|prescriber|pharmacy|pharmacist|\bndc\b)/iu;
+const R20_CAPS_NAME = /(?<![\p{L}\p{N}])(\p{Lu}[\p{Lu}'’-]{1,30}),\s*(\p{Lu}[\p{Lu}'’-]{1,30})(?:\s+\p{Lu}\.?(?![\p{L}]))?/gu;
+const R20_PRESCRIBER = /(?<![\p{L}])(?:[Dd][Rr]\.?|[Dd]octor|[Pp]rescriber\s*:?|[Pp]rescribed\s+by\s*:?|MD\s*:)\s+((?:\p{Lu}\.\s?){0,3}\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}[\p{L}'’-]+)?)/gu;
+const R20_DRUG_DOSE = /(?<![\p{L}])\p{L}[\p{L}-]{2,30}\s+\d+(?:\.\d+)?\s?(?:mg|mcg|µg|g|ml|units?|iu|meq|%)(?:\s?(?:tab(?:let)?s?|cap(?:sule)?s?|er|xr|sr|dr|odt))?(?![\p{L}])/giu;
+const R20_PT_NAME = /(?<![\p{L}])(?:[Pp][Tt]|[Pp]atient|[Pp][Tt]\.?\s+[Nn]ame|[Pp]atient\s+[Nn]ame|[Nn]ame|[Nn]ombre|[Pp]aciente|[Cc]lient|[Cc]aller)\s*:\s*(\p{Ll}[\p{L}'’-]+(?:\s+\p{L}[\p{L}'’-]+){0,2})(?=\s*(?:,|;|\(|\s-\s)\s*(?:\d|dob\b|d\.o\.b|mrn\b|age[ds]?\b|y\/?o\b|years?\b|yrs?\b|male\b|female\b))/gu;
+const R20_SPELLED_CUE = /(?<![\p{L}])(?:last\s+name|surname|first\s+name|family\s+name|name|spelled|spelt|spelling)\s*(?:is|was|:|-)?\s*(?:it'?s\s+|that'?s\s+)?(\p{L}(?:[ .-]{1,2}\p{L}){2,})(?![\p{L}\p{N}])/giu;
+const R20_SPELLED_RUN = /(?<![\p{L}\p{N}])\p{L}(?:[ .-]\p{L}){4,}(?![\p{L}\p{N}])/gu;
+const R20_OCR_PHONE = /(?<![\p{L}\p{N}])\(?[\dOoIlSB]{3}\)?[ .-]?[\dOoIlSB]{3}[ .-][\dOoIlSB]{4}(?![\p{L}\p{N}])/gu;
+const R20_META_MARK = /(?:\bexif|\bxmp\b|x:xmpmeta|rdf:RDF|\bgps\s?(?:latitude|longitude|position|altitude)|\bserial\s?number\b|\bexiftool\b|\bcamera\s?(?:model|make)|\bIFD\d?\b|\btEXt\b|\biTXt\b)/i;
+const R20_META_LINE = /(?<![\p{L}])(artist|author|creator|by-?line|copyright(?:\s+notice)?|owner(?:\s+name)?|camera\s+owner(?:\s+name)?|xp\s?(?:author|comment|subject|title|keywords)|image\s?description|description|user\s?comment|comment|caption(?:-abstract)?|headline|keywords|(?:body\s+|camera\s+|internal\s+|lens\s+)?serial\s?(?:number|no\.?)|gps\s?(?:latitude|longitude|position|altitude|coordinates|date\s?stamp|time\s?stamp|dest\p{L}*)|location|city|sub-?location|province-?state|country|credit)\s*[:=]\s*([^\n\r]{1,300})/giu;
+const R20_XMP_ATTR = /\b(?:dc|exif|exifEX|aux|tiff|photoshop|xmp|Iptc4xmpCore|xmpRights)\s*:\s*(creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline|CaptionWriter)\s*=\s*"([^"]{1,300})"/g;
+const R20_XMP_ELEM = /<((?:dc|exif|exifEX|aux|tiff|photoshop|Iptc4xmpCore|xmpRights):(?:creator|description|title|subject|rights|GPS\w+|SerialNumber|BodySerialNumber|LensSerialNumber|OwnerName|CameraOwnerName|Artist|Copyright|ImageDescription|UserComment|Credit|City|State|Country|Location|Headline))\b[^>]{0,200}>([\s\S]{1,2000}?)<\/\1>/g;
+const r20MetaType = label => /artist|author|creator|by-?line|owner|copyright|credit|caption\s?writer/i.test(label) ? 'NAME' : /gps|location|city|state|country/i.test(label) ? 'ADDRESS' : 'META';
+const R20_RX_PT = /(?<![\p{L}])(?:[Pp][Tt]|[Pp]atient|[Nn]ame)\s*[:.]\s*(\p{Lu}[\p{L}'’-]+,\s*\p{Lu}[\p{L}'’-]+(?:\s+\p{Lu}\.?(?![\p{L}]))?)/gu;
+const R20_STACK_CTX = /(?<![\p{L}])(?:℞|rx|r\/x|r×|pharmacy|pharmacie|farmacia|apotheke|qty|quantity|refills?|sig\s*:|ndc|prescriber)(?![\p{L}])/iu;
+const R20_STACK_NOT = /(?<![\p{L}])(?:take|tablet|tablets|capsule|capsules|daily|twice|mouth|food|water|dr|doctor|md|do|not|use|before|after|by|exp|expires|discard|store|keep|warning|caution|generic|brand|for|with|the|and)(?![\p{L}])/iu;
+function r20Spans(s, mode) {
+  if (mode !== 'phi') return [];
+  const out = [];
+  const push = (start, end, type, extra = {}) => { if (end > start) out.push({ start, end, type, value: s.slice(start, end), ...extra }); };
+  const group = (m, i, type, extra) => { const v = m[i]; if (!v) return; const st = m.index + m[0].lastIndexOf(v); push(st, st + v.length, type, extra); };
+  if (/@|\(at\)|\[at\]/.test(s)) for (const m of s.matchAll(R20_EMAIL)) if (/\s|\(|\[/.test(m[0])) push(m.index, m.index + m[0].length, 'EMAIL');
+  const rx = R20_RX_CTX.test(s);
+  for (const m of s.matchAll(R20_RX_NUM)) {
+    group(m, 1, 'MRN');
+    // REVIEW2: "Prescription #A-339201 for Okafor, Chidi", "rx 5520193 for tom baker, take ...": the name after "for" is the patient
+    const after = s.slice(m.index + m[0].length, m.index + m[0].length + 80);
+    const f = /^\s+for\s+((?:\p{L}[\p{L}'’.-]*)(?:(?:,\s*|\s+)\p{L}[\p{L}'’.-]*){0,2})/u.exec(after);
+    if (f) {
+      let keep = '';
+      for (const part of f[1].split(/(,\s*|\s+)/)) { if (/^(?:,\s*|\s+)$/.test(part)) { keep += part; continue; } if (R20_STACK_NOT.test(part) || COMMON.has(part.toLowerCase())) break; keep += part; }
+      keep = keep.replace(/[,\s]+$/, '');
+      if (keep.length >= 2) { const st = m.index + m[0].length + f[0].indexOf(f[1]); push(st, st + keep.length, 'NAME', { positional: true }); }
+    }
+  }
+  // a STACKED label (OCR of a pharmacy label: surname, first name, Rx number on separate lines): near a line with Rx / Pharmacy /
+  // Qty / Refills, a short line of one to three capitalised words with no digits and no label word is a name line
+  if (s.includes('\n') && R20_STACK_CTX.test(s)) {
+    const lines = s.split('\n'); let at = 0; const starts = lines.map(l => { const o = at; at += l.length + 1; return o; });
+    const ctxIdx = lines.map((l, i) => (R20_STACK_CTX.test(l) ? i : -1)).filter(i => i >= 0);
+    lines.forEach((line, i) => {
+      if (!ctxIdx.some(c => Math.abs(c - i) <= 4)) return;
+      const t = line.trim();
+      if (!t || t.length > 40 || /\d/.test(t) || R20_STACK_CTX.test(t) || R20_STACK_NOT.test(t)) return;
+      const words = t.split(/\s+/);
+      if (words.length > 3 || !words.every(w => /^\p{Lu}[\p{L}'’.-]*$/u.test(w)) || words.some(w => COMMON.has(w.toLowerCase().replace(/[.]/g, '')))) return;
+      const st = starts[i] + line.indexOf(t); push(st, st + t.length, 'NAME', { positional: true });
+    });
+  }
+  if (rx) {
+    // round 20, fourth round: "Pt: Halvorsen, Ingrid" / "Patient: Okafor, Chidi" on an Rx label (capitalised, not all capitals)
+    for (const m of s.matchAll(R20_RX_PT)) group(m, 1, 'NAME', { positional: true });
+    for (const m of s.matchAll(R20_CAPS_NAME)) push(m.index, m.index + m[0].length, 'NAME', { positional: true });
+    for (const m of s.matchAll(R20_PRESCRIBER)) group(m, 1, 'NAME', { positional: true });
+    for (const m of s.matchAll(R20_DRUG_DOSE)) push(m.index, m.index + m[0].length, 'CLINICAL');
+  }
+  for (const m of s.matchAll(R20_PT_NAME)) {
+    const words = m[1].split(/\s+/);
+    if (words.some(w => COMMON.has(w.toLowerCase()) || FUNCTION_WORDS.has(w.toLowerCase()))) continue;
+    group(m, 1, 'NAME', { positional: true });
+  }
+  for (const m of s.matchAll(R20_SPELLED_CUE)) group(m, 1, 'NAME', { positional: true });
+  // a spelled run of 5-25 single letters with at least 3 different letters (not padding like "x x x x")
+  for (const m of s.matchAll(R20_SPELLED_RUN)) { const ls = m[0].replace(/[ .-]/g, ''); if (ls.length <= 25 && new Set(ls.toLowerCase()).size >= 3) push(m.index, m.index + m[0].length, 'NAME', { positional: true }); }
+  if (/[OoIlSB]/.test(s)) for (const m of s.matchAll(R20_OCR_PHONE)) {
+    const v = m[0], digits = (v.match(/\d/g) || []).length;
+    if (digits >= 6 && /[OoIlSB]/.test(v) && (/^\(/.test(v) || PHONE_WORD.test(s.slice(Math.max(0, m.index - LABEL_WINDOW), m.index)))) push(m.index, m.index + v.length, 'PHONE');
+  }
+  if (R20_META_MARK.test(s)) {
+    for (const m of s.matchAll(R20_META_LINE)) { const v = m[2].trim(); if (v.length < 2) continue; const st = m.index + m[0].length - m[2].length + (m[2].length - m[2].trimStart().length); push(st, st + v.length, r20MetaType(m[1]), r20MetaType(m[1]) === 'NAME' ? { positional: true } : {}); }
+    for (const m of s.matchAll(R20_XMP_ATTR)) group(m, 2, r20MetaType(m[1]), r20MetaType(m[1]) === 'NAME' ? { positional: true } : {});
+    for (const m of s.matchAll(R20_XMP_ELEM)) {
+      // the text inside the property (rdf:li items), not the tags
+      const inner = m[2], base = m.index + m[0].indexOf('>') + 1;
+      for (const t of inner.matchAll(/>([^<>]{1,600})</g)) { if (t[1].trim()) { const st = base + t.index + 1 + (t[1].length - t[1].trimStart().length); push(st, st + t[1].trim().length, r20MetaType(m[1]), r20MetaType(m[1]) === 'NAME' ? { positional: true } : {}); } }
+      if (!/[<>]/.test(inner) && inner.trim()) { const st = base + (inner.length - inner.trimStart().length); push(st, st + inner.trim().length, r20MetaType(m[1])); }
+    }
+  }
+  return out;
+}
+
+// Image metadata inside a base64 image (round 20, fourth fix round, ruling 2; phi mode): an image is REBUILT from the parts known
+// to be picture data, never cleaned by deleting the parts known to be bad. Anything not on a keep-list is dropped, and nothing after
+// the image's end marker survives.
+//   PNG   IHDR (first), PLTE, tRNS, IDAT, IEND, plus gAMA / sRGB / cHRM for colour; nothing after IEND (an IEND is added if missing)
+//   JPEG  SOI, DQT, DHT, SOFn, DRI, SOS with its entropy-coded data (RSTn and stuffed bytes inside it), EOI; every APPn and COM is
+//         dropped, and nothing after EOI
+//   GIF   header, screen descriptor, colour tables, image descriptors with their data, a well-formed graphic control extension and
+//         the plain NETSCAPE2.0 loop block; every other extension (comments, plain text, XMP) and anything after the trailer is dropped
+//   WebP  VP8, VP8L, VP8X (its ICC / EXIF / XMP flags cleared), ALPH, ANIM, ANMF
+//   TIFF, HEIC / HEIF / AVIF (any ISO-BMFF ftyp) and an image that cannot be read: not rebuilt here, so removed in phi mode
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const PNG_KEEP = new Set(['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND', 'gAMA', 'sRGB', 'cHRM']);
+const PNG_IEND = Buffer.from([0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]);
+function rebuildPng(buf) {
+  const keep = [PNG_SIG]; let pos = 8, ihdr = false, end = false, idat = false;
+  while (pos + 12 <= buf.length) {
+    const len = buf.readUInt32BE(pos), type = buf.toString('latin1', pos + 4, pos + 8);
+    if (!/^[A-Za-z]{4}$/.test(type) || pos + 12 + len > buf.length) break;
+    if (pos === 8 && (type !== 'IHDR' || len !== 13)) return null;
+    if (type === 'IHDR') ihdr = true;
+    if (type === 'IDAT') idat = true;
+    if (PNG_KEEP.has(type)) keep.push(buf.subarray(pos, pos + 12 + len));
+    pos += 12 + len;
+    if (type === 'IEND') { end = true; break; }
+  }
+  if (!ihdr || !idat) return null;
+  if (!end) keep.push(PNG_IEND);
+  return Buffer.concat(keep);
+}
+const JPEG_KEEP = m => m === 0xdb || m === 0xc4 || m === 0xdd || (m >= 0xc0 && m <= 0xcf && m !== 0xc8 && m !== 0xcc);
+const JPEG_SOF = m => m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc;
+function rebuildJpeg(buf) {
+  const keep = [Buffer.from([0xff, 0xd8])]; let pos = 2, sof = false, sos = false;
+  while (pos + 1 < buf.length) {
+    if (buf[pos] !== 0xff) break;   // not a marker where one must be: the rest is not read
+    const m = buf[pos + 1];
+    if (m === 0xff) { pos++; continue; }   // fill byte
+    if (m === 0xd9) break;                  // EOI: nothing after it is kept
+    if ((m >= 0xd0 && m <= 0xd7) || m === 0x01 || m === 0xd8) { pos += 2; continue; }   // stray RSTn / TEM / SOI outside a scan
+    if (pos + 4 > buf.length) break;
+    const len = buf.readUInt16BE(pos + 2);
+    if (len < 2 || pos + 2 + len > buf.length) break;
+    if (m === 0xda) {
+      // the scan header, then entropy-coded data up to the next marker that is not a stuffed 0x00, a RSTn or a fill byte
+      let p = pos + 2 + len;
+      while (p + 1 < buf.length && !(buf[p] === 0xff && buf[p + 1] !== 0x00 && buf[p + 1] !== 0xff && !(buf[p + 1] >= 0xd0 && buf[p + 1] <= 0xd7))) p++;
+      if (p + 1 >= buf.length) p = buf.length;
+      keep.push(buf.subarray(pos, p)); sos = true; pos = p; continue;
+    }
+    if (JPEG_KEEP(m)) { keep.push(buf.subarray(pos, pos + 2 + len)); if (JPEG_SOF(m)) sof = true; }
+    pos += 2 + len;
+  }
+  if (!sof || !sos) return null;
+  keep.push(Buffer.from([0xff, 0xd9]));
+  return Buffer.concat(keep);
+}
+function rebuildGif(buf) {
+  if (buf.length < 13) return null;
+  let pos = 13;
+  const flags = buf[10];
+  if (flags & 0x80) pos += 3 * (1 << ((flags & 7) + 1));
+  if (pos > buf.length) return null;
+  const keep = [buf.subarray(0, pos)]; let image = false;
+  const subBlocksEnd = p => { while (p < buf.length && buf[p] !== 0) p += buf[p] + 1; return p < buf.length ? p + 1 : -1; };
+  while (pos < buf.length) {
+    const b = buf[pos];
+    if (b === 0x3b) break;
+    if (b === 0x21) {
+      const label = buf[pos + 1];
+      const end = subBlocksEnd(pos + 2);
+      if (end < 0) break;
+      // kept: a graphic control extension of its fixed shape, and the plain NETSCAPE2.0 loop block (3-byte sub-block)
+      if (label === 0xf9 && buf[pos + 2] === 4 && end === pos + 8) keep.push(buf.subarray(pos, end));
+      else if (label === 0xff && buf[pos + 2] === 11 && buf.toString('latin1', pos + 3, pos + 14) === 'NETSCAPE2.0' && buf[pos + 14] === 3 && buf[pos + 15] === 1 && end === pos + 19) keep.push(buf.subarray(pos, end));
+      pos = end; continue;
+    }
+    if (b === 0x2c) {
+      if (pos + 10 > buf.length) break;
+      let p = pos + 10;
+      const f = buf[pos + 9];
+      if (f & 0x80) p += 3 * (1 << ((f & 7) + 1));
+      const end = subBlocksEnd(p + 1);
+      if (end < 0) break;
+      keep.push(buf.subarray(pos, end)); image = true; pos = end; continue;
+    }
+    break;   // anything else is not read
+  }
+  if (!image) return null;
+  keep.push(Buffer.from([0x3b]));
+  return Buffer.concat(keep);
+}
+const WEBP_KEEP = new Set(['VP8 ', 'VP8L', 'VP8X', 'ALPH', 'ANIM', 'ANMF']);
+function rebuildWebp(buf) {
+  const keep = []; let pos = 12, picture = false;
+  while (pos + 8 <= buf.length) {
+    const type = buf.toString('latin1', pos, pos + 4), len = buf.readUInt32LE(pos + 4), padded = len + (len & 1);
+    if (!/^[A-Za-z0-9 ]{4}$/.test(type) || pos + 8 + len > buf.length) break;
+    if (WEBP_KEEP.has(type)) {
+      const c = Buffer.from(buf.subarray(pos, Math.min(buf.length, pos + 8 + padded)));
+      if (type === 'VP8X' && c.length > 8) c[8] &= ~0x2c;   // ICC profile, EXIF and XMP flags off (those chunks are dropped)
+      if (type === 'VP8 ' || type === 'VP8L' || type === 'ANMF') picture = true;
+      keep.push(c);
+    }
+    pos += 8 + padded;
+  }
+  if (!picture) return null;
+  const body = Buffer.concat(keep), head = Buffer.from('RIFF0000WEBP', 'latin1');
+  head.writeUInt32LE(body.length + 4, 4);
+  return Buffer.concat([head, body]);
+}
+/** The kind of image a buffer starts with, or null. */
+function imageKind(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 4) return null;
+  if (buf.length >= 12 && buf.toString('latin1', 4, 8) === 'ftyp') return 'heif';
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(PNG_SIG)) return 'png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpeg';
+  if (/^GIF8[79]a$/.test(buf.toString('latin1', 0, 6))) return 'gif';
+  if (buf.length >= 12 && buf.toString('latin1', 0, 4) === 'RIFF' && buf.toString('latin1', 8, 12) === 'WEBP') return 'webp';
+  const bo = buf.toString('latin1', 0, 2);
+  if ((bo === 'II' && buf.readUInt16LE(2) === 42) || (bo === 'MM' && buf.readUInt16BE(2) === 42)) return 'tiff';
+  return null;
+}
+const KIND_LABEL = { heif: 'HEIC / HEIF image', tiff: 'TIFF image', png: 'PNG image', jpeg: 'JPEG image', gif: 'GIF image', webp: 'WebP image' };
+/** Rebuild an image from its known-good parts (phi mode): a Buffer, { refused } (removed), or null (not an image). */
+export function stripImageMetadata(buf) {
+  const kind = imageKind(buf);
+  if (!kind) return null;
+  const rebuilt = kind === 'png' ? rebuildPng(buf) : kind === 'jpeg' ? rebuildJpeg(buf) : kind === 'gif' ? rebuildGif(buf) : kind === 'webp' ? rebuildWebp(buf) : null;
+  if (rebuilt) return rebuilt;
+  return { refused: kind === 'heif' || kind === 'tiff' ? KIND_LABEL[kind] : `unreadable ${KIND_LABEL[kind]}` };
+}
+/** base64 or base64url, normalised before decoding: whitespace removed, the URL-safe alphabet mapped, missing padding added; a
+ *  last character with spare bits set decodes like the canonical one. → { buf, flavour } or null (not base64). */
+export function decodeB64Loose(run) {
+  let r = String(run ?? '').replace(/\s+/g, '');
+  const url = /[-_]/.test(r), std = /[+/]/.test(r);
+  if (url && std) return null;
+  r = r.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '');
+  if (!r || !/^[A-Za-z0-9+/]+$/.test(r) || r.length % 4 === 1) return null;
+  r += '='.repeat((4 - (r.length % 4)) % 4);
+  return { buf: Buffer.from(r, 'base64'), flavour: url ? 'base64url' : 'base64' };
+}
+const imageRemoved = what => `[image removed: ${what} (author, GPS, serial and other metadata) cannot be rebuilt safely here; send it as JPEG or PNG]`;
+
 function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null, skipFormats = false } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
@@ -892,6 +1126,8 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   // round-8: order / ticket / tracking numbers are not PHI (ORD-48213, "ticket A12345678", UPS 1Z…): a generic id,
   // member-id or bare-number guess there is dropped unless a health label is near
   for (let i = spans.length - 1; i >= 0; i--) if (notPhiId(s, spans[i])) spans.splice(i, 1);
+  // round 20: OCR / voice / Rx-label / image-metadata shapes (phi mode), after the order-number filter (a device "serial" is PHI here)
+  try { spans.push(...r20Spans(s, mode)); } catch (_) { /* a fault here never stops the seal */ }
   // names written in any case after an introduction or a relation word
   for (const m of s.matchAll(INTRO_ANY)) {
     const lead = m[1].toLowerCase();
@@ -1095,12 +1331,10 @@ const B64_RUN = /(?<![A-Za-z0-9+/=_.\-])[A-Za-z0-9+/_\-]{24,}={0,2}(?![A-Za-z0-9
 /** The text a base64 run decodes to, when it is canonical base64 of readable UTF-8 (text, JSON, HL7, XML); else null. */
 export function b64Flavour(run) { const r = String(run); const std = /[+/]/.test(r), url = /[-_]/.test(r); return std && url ? null : url ? 'base64url' : 'base64'; }
 export function decodeTextB64(run) {
-  const enc = b64Flavour(run);
-  if (!enc) return null;
-  let buf;
-  try { buf = Buffer.from(run, enc); } catch (_) { return null; }
-  if (buf.length < 12 || buf.toString(enc).replace(/=+$/, '') !== String(run).replace(/=+$/, '')) return null;
-  const text = buf.toString('utf8');
+  // round 20, fourth round (ruling 2): normalised before decoding (a non-canonical last character, missing padding, base64url)
+  const d = decodeB64Loose(run);
+  if (!d || d.buf.length < 12) return null;
+  const text = d.buf.toString('utf8');
   if (text.includes('�')) return null;
   let ctrl = 0, letters = 0;
   for (const ch of text) { const c = ch.codePointAt(0); if (c < 32 && c !== 9 && c !== 10 && c !== 13) ctrl++; else if (/\p{L}/u.test(ch)) letters++; }
@@ -1137,14 +1371,35 @@ export function createPhiSeal({ mode = 'pii', subject = null, terms = [], clinic
   // round 19 (r19-agent.md §C): a base64 attachment (FHIR Attachment.data, a data: URI, a pasted blob) that decodes to text
   // (plain text, JSON, HL7, XML) is decoded, sealed inside with the same session, and put back as base64 of the sealed text, so the
   // payload keeps its shape and no identifier rides through encoded. Binary (an image, a key) is left as it is. Two levels deep (nested base64), base64url included.
-  const sealEmbedded = (s, depth) => {
+  const sealEmbedded = (s0, depth) => {
+    // REVIEW2: a line-wrapped (MIME, 76-column) base64 image data URL is joined first, so the image is recognised and stripped
+    let s = depth === 0 && /data:image\//i.test(s0) ? s0.replace(/(data:image\/[\w.+-]+;base64,)([A-Za-z0-9+/=]+(?:[ \t]*\r?\n[ \t]*[A-Za-z0-9+/=]+)+)/g, (m, p, b) => p + b.replace(/\s+/g, '')) : s0;
+    // round 20, fourth round (ruling 2): in phi mode every data:image URL is rebuilt from its known-good parts (base64 normalised
+    // first) or removed; an SVG is text and is read below like any base64 text, unless it does not decode (then it is removed too)
+    if (depth === 0 && mode === 'phi' && /data:image\//i.test(s)) {
+      s = s.replace(/data:image\/([\w.+-]+)((?:;[\w.+-]+=[^;,\s]*)*);base64,([A-Za-z0-9+/=_-]*)/gi, (m, sub, params, b) => {
+        if (/^svg/i.test(sub)) return decodeTextB64(b) != null ? m : imageRemoved('an SVG image that cannot be read');
+        const d = decodeB64Loose(b);
+        const r = d && d.buf.length ? stripImageMetadata(d.buf) : null;
+        if (Buffer.isBuffer(r)) return 'data:image/' + sub + params + ';base64,' + r.toString('base64');
+        return imageRemoved(r && r.refused ? r.refused : 'an image that cannot be read (' + sub + ')');
+      });
+    }
     // nested base64 (a base64 JSON whose field is base64 again) is followed two levels deep, no further
     if (depth > 1 || s.length < 24 || !/[A-Za-z0-9+/_\-]{24}/.test(s)) return s;
     let n = 0;
     return s.replace(B64_RUN, run => {
       if (++n > 64 || run.length > 4_000_000) return run;
       const inner = decodeTextB64(run);
-      if (inner == null) return run;
+      if (inner == null) {
+        // round 20 (phi mode): an image payload keeps its picture data but loses its metadata (author, GPS, serial, comments)
+        if (mode !== 'phi') return run;
+        // round 20, fourth round (ruling 2): normalised, then rebuilt from known-good parts; one that cannot be rebuilt is removed
+        const d = decodeB64Loose(run); if (!d) return run;
+        const stripped = stripImageMetadata(d.buf);
+        if (stripped && stripped.refused) return imageRemoved(stripped.refused);
+        return Buffer.isBuffer(stripped) && !stripped.equals(d.buf) ? stripped.toString(d.flavour) : run;
+      }
       const sealed = sealText(inner, {}, depth + 1);
       if (sealed === inner) return run;
       const enc = b64Flavour(run), out = Buffer.from(sealed, 'utf8').toString(enc);

@@ -300,9 +300,9 @@ export function createCommandService({ db, registry, graph, recipes, voice, broa
 
   // fraymus-os runs belong to 'local' and fleet.decideApproval finds the approval by its owner, so the owner stays
   // 'local'; the token that decided goes into the signed receipt (auth) and the person is recorded as decidedBy.
-  async function decideAgentApproval(stepId, approval, decision, { by = 'local', auth = null, confirmAmount = null } = {}) {
+  async function decideAgentApproval(stepId, approval, decision, { by = 'local', auth = null, confirmAmount = null, confirmCurrency = null } = {}) {
     if (!['approve', 'deny'].includes(decision)) { const error = new Error('decision must be approve or deny'); error.status = 400; throw error; }
-    const outcome = await fleet.decideApproval('local', approval.approvalId, decision === 'approve', auth, { confirmAmount });
+    const outcome = await fleet.decideApproval('local', approval.approvalId, decision === 'approve', auth, { confirmAmount, confirmCurrency });
     // round-19 review: a money call the customer withdrew, or did not state exactly, is not approved by a plain yes — the step stays
     // waiting and the reply says why (the bulk approve counts it as not done)
     if (outcome && outcome.ok === false && (outcome.needsConfirmAmount || outcome.withdrawn)) {
@@ -672,7 +672,7 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
     return { cancelled: true, turnId };
   }
 
-  function decide(stepId, decision, { by = 'local', auth = null, confirmAmount = null } = {}) {
+  function decide(stepId, decision, { by = 'local', auth = null, confirmAmount = null, confirmCurrency = null } = {}) {
     const step = db.prepare('SELECT id, tool, status FROM fraymus_os_tool_steps WHERE id = ?').get(stepId);
     if (!step) {
       const error = new Error('approval not found');
@@ -685,7 +685,7 @@ ${attachments.describe(files)}`, signal, sources, agentModel, pins);
       throw error;
     }
     const agentApproval = agentApprovalFor(stepId);
-    if (agentApproval) return decideAgentApproval(stepId, agentApproval, decision, { by, auth, confirmAmount });
+    if (agentApproval) return decideAgentApproval(stepId, agentApproval, decision, { by, auth, confirmAmount, confirmCurrency });
     if (decision === 'deny') {
       updateTool.run('denied', JSON.stringify({ executed: false, decidedBy: by }), Date.now(), stepId);
       return { id: stepId, status: 'denied', executed: false, decidedBy: by };

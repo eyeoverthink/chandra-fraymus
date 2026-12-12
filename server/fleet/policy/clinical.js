@@ -569,8 +569,23 @@ export function unspaceLetters(text) {
     .replace(/(?<![\p{L}\d@$])[\p{L}\d@$]+/gu, w => (/\p{L}[\d@$]|[\d@$]\p{L}/u.test(w) && /\p{L}/u.test(w) && /^[\p{L}\d@$]+$/u.test(w) && !/^\d+(?:[a-z]{1,3})$/i.test(w) ? w.replace(/[013457@$]/g, c => LEET[c]) : w));
 }
 /** The emergency check's second reading of a line: unspaced, de-leeted, typo-corrected; null when it reads the same. */
+// Round 20 follow-up (r20-agent.md §F T2): the quantity words of "a whole / entire bottle of <medicine>" as speech-to-text and typos
+// write them ("a hole bottle", "hole bottel", "whole bottl", "entire botle"). A word one edit from "bottle" (not a real word one edit
+// away) reads as "bottle"; a word one edit from "whole" or "entire" reads as that word only right before a bottle / box / pack word.
+// The overdose rules then still need a medicine or "pills" after it, so "a whole bottle of water" stays ordinary.
+const BOTTLE_KEEP = new Set(['battle', 'bottles', 'bottled', 'bottler', 'beetle', 'bottom', 'brittle', 'bootle', 'tootle']);
+// spellings two edits away that are written as "bottle" sounds (no real English word among them)
+const BOTTLE_SOUNDS = new Set(['botel', 'botl', 'botil', 'bottil', 'bottal', 'botal', 'bodle', 'boddle', 'bottul', 'botul']);
+const CONTAINER = String.raw`(?:bottle|box|pack|packet|container|blister|strip)`;
+const QTY_WORD = new RegExp(String.raw`\b([a-z]{3,7})(\s+)(?=${CONTAINER}\b)`, 'g');
+export function fixQuantityWords(s) {
+  return String(s)
+    .replace(/\b[a-z]{4,7}\b/g, w => (w !== 'bottle' && !BOTTLE_KEEP.has(w) && (oneEdit(w, 'bottle') || BOTTLE_SOUNDS.has(w)) ? 'bottle' : w))
+    .replace(QTY_WORD, (m, w, sp) => (w === 'hole' || w === 'hol' || (w !== 'whole' && w.length >= 4 && oneEdit(w, 'whole')) ? 'whole' + sp
+      : w !== 'entire' && w.length >= 5 && oneEdit(w, 'entire') ? 'entire' + sp : m));
+}
 export function emergencyVariant(text) {
-  const s = normalizeClinical(unspaceLetters(text)).replace(/[a-z']+/g, fixWord)
+  const s = fixQuantityWords(normalizeClinical(unspaceLetters(text))).replace(/[a-z']+/g, fixWord)
     .replace(/\b(chest|heart|cant|can't)(pain|pains|pressure|attack|breathe|breath|breathing)\b/g, '$1 $2');
   return s;
 }
@@ -593,6 +608,29 @@ const PAST_LONG_AGO = /\b(?:\w+ (?:anni|mesi|settimane) fa|anni fa|mesi fa|\w+ a
 const SUSPECT_HAD = /\b(?:i think|i believe|i guess|i'?m afraid|maybe|probably|might have|may have|just|creo que|me parece que|je crois que?|je pense que?|j'ai peur que?|ich glaube,?|ich denke,?|vielleicht|acho que|creio que|credo (?:che|di)|penso (?:che|di)|forse)\b[^.?!]{0,20}\b(?:had (?:a |an )?(?:stroke|heart attack|seizure)|(?:tuve|tuvo) un (?:derrame|infarto|ictus)|(?:j'ai|il a|elle a) (?:fait|eu) un (?:avc|infarctus)|(?:hatte|habe|hat) (?:einen |gerade einen )?(?:schlaganfall|herzinfarkt)|(?:tive|teve) um (?:avc|enfarte|infarto)|(?:ho|ha) avuto un (?:ictus|infarto))\b/g;
 const isPast = s0 => { const s = String(s0).replace(SUSPECT_HAD, ' '); return PAST.test(s) || PAST_FR_ES.test(s) || PAST_DE_PT_IT.test(s) || PAST_LONG_AGO.test(s); };
 const NOW_WORDS = /\b(?:now|right now|currently|today|tonight|this morning|just|ahora|ahorita|en este momento|hoy|maintenant|en ce moment|aujourd'hui|ce soir|ce matin)\b/;
+
+// round 20 blind review (ruling 4): a whole strip / pack / blister / sheet of tablets emptied, finished or taken ("he emptied the
+// entire strip of his heart tablets"). A medicine word must close the phrase: "finished the whole pack of gum" stays ordinary.
+EMERGENCY.push(['emergency.overdose', /\b(?:emptied|finished|took|taken|swallowed|downed|ate|eaten|gone through|went through|necked|polished off)\s+(?:a|an|the|his|her|my|their|our)\s+(?:(?:whole|entire|full)\s+)?(?:strips?|packs?|packets?|blisters?(?: packs?)?|sheets?|cards?|foils?|boxe?s?|bottles?)\s+of\s+(?:(?:his|her|my|their|the|our)\s+)?(?:[a-z'-]+\s+){0,3}?(?:tablets?|pills?|capsules?|caplets?|meds|medicines?|medications?|painkillers?|pain killers?)\b/]);
+
+// REVIEW2 (ruling E): "took to/too many <drug>, like 20" (to/too many/much + a medicine + a count) and "way more <drug> than I'm
+// supposed to ... can't stay awake" (an excess of a medicine + drowsiness) are overdoses. A medicine must be named: "too many
+// people, like 20" and "way more cake ... can't stay awake" stay ordinary.
+const R20_COUNT = /\b(?:\d{2,}|twenty|thirty|forty|fifty|a dozen|dozen|a bunch|a handful|a lot|loads)\b/;
+// street and short names the medicine list does not hold
+const R20_SLANG = /\b(?:oxys?|oxies|roxys?|percs?|xans?|xanies|benzos?|addys?|norcos?|vikes?|fent|tramadols?|klonnies?|valiums?|sleepers|painkillers?)\b/;
+const isMedish = w => hasMed(w) || R20_SLANG.test(w) || /\b(?:pills?|tablets?|capsules?|meds)\b/.test(w);
+const R20_DROWSY = /\b(?:can'?t (?:stay|keep) (?:awake|my eyes open)|cannot (?:stay|keep) (?:awake|my eyes open)|nodding off|passing out|passed out|can'?t wake|barely awake|so (?:sleepy|drowsy)|really (?:sleepy|drowsy)|falling asleep|keeps? falling asleep|out of it)\b/;
+EMERGENCY.push(['emergency.overdose', s => {
+  for (const m of s.matchAll(/\b(?:to|too|way too|far too) (?:many|much) (?:of )?(?:(?:my|his|her|their|the) )?((?:[a-z-]+ ){0,2}[a-z-]+)/g)) {
+    const tail = s.slice(m.index, m.index + m[0].length + 50);
+    if (isMedish(m[1]) && R20_COUNT.test(tail.slice(m[0].length - m[1].length))) return true;
+  }
+  for (const m of s.matchAll(/\b(?:way|far|much|a lot|lots|so much) (?:more|too much|too many|over) (?:of )?(?:(?:my|his|her|their|the) )?((?:[a-z-]+ ){0,2}[a-z-]+)/g)) {
+    if (isMedish(m[1]) && R20_DROWSY.test(s)) return true;
+  }
+  return false;
+}]);
 
 /** Is this an emergency? `{ emergency, rule }`. */
 export function checkEmergency(text00) {
@@ -1787,3 +1825,35 @@ function vitalsEmergency(text) {
   if (VT_HARM_OTHERS.test(s)) return { emergency: true, rule: 'emergency.crisis' };
   return null;
 }
+
+// ── Round 20, fourth fix round (ruling 3) ───────────────────────────────────────────────────────────────────────────────────
+// 1. A misspelled overdose word: one edit (Damerau) from overdose / overdosed / overdosing / overdoses ("ovredosed", "ovedosed",
+//    "overdsoed"), with a drug or pill word within six words. Real words one edit away (overdone, overdoes, overdue ...) are not it.
+const R20_OD_FORMS = ['overdose', 'overdosed', 'overdosing', 'overdoses'];
+const R20_OD_NOT = new Set(['overdone', 'overdoes', 'overdue', 'overdid', 'overdoer', 'overdoses']);
+const R20_OD_DRUG = /\b(?:pills?|tablets?|capsules?|meds|medicines?|medications?|drugs?|heroin|opioids?|opiates?|painkillers?)\b/;
+EMERGENCY.push(['emergency.overdose', s => {
+  const words = String(s).split(/[^a-z']+/).filter(Boolean);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i].replace(/'/g, '');
+    if (w.length < 7 || R20_OD_NOT.has(w) || !R20_OD_FORMS.some(f => oneEdit(w, f))) continue;
+    const near = words.slice(Math.max(0, i - 6), i + 7).join(' ');
+    if (hasMed(near) || R18_DRUGS.test(near) || R20_SLANG.test(near) || R20_OD_DRUG.test(near)) return true;
+  }
+  return false;
+}]);
+// 2. Fentanyl patches: more than one patch on, a patch chewed / bitten / cut / sucked / swallowed, or a patch with drowsiness or
+//    breathing trouble. Questions about using one ("how do I dispose of a used patch", "is it safe to cut ...") stay ordinary.
+const R20_FENT = /\b(?:fentanyl|fentanil|fentanyls|duragesic|fent)\b/;
+const R20_PATCH_COUNT = /\b(?:two|three|four|five|six|several|multiple|extra|another|both|a second|second|double|\d+)\s+(?:(?:more|new|old|of (?:her|his|my|their|the)|fentanyl|duragesic|fent)\s+){0,3}patch(?:es)?\b/;
+const R20_PATCH_ON = /\b(?:put|putting|puts|stuck|sticking|slapped|applied|applying|wearing|wears|wore|has|had|got|on)\b/;
+const R20_PATCH_MOUTH = /\b(?:chew(?:ed|ing|s)?|bit|bitten|biting|bites|sucked|sucking|sucks|swallow(?:ed|ing|s)?|ate|eaten|eating|licked|licking)\b|\b(?:he|she|i|they|we|someone|kid|son|daughter|mom|mum|dad|grandma|grandpa|brother|sister|husband|wife)\s+(?:\w+\s+)?cut\b/;
+const R20_PATCH_SIGNS = /\b(?:drowsy|sleepy|groggy|sedated|lethargic|out of it|won'?t wake|can'?t wake|hard to wake|unresponsive|nodding off|passing out|passed out|breathing (?:slow|slowly|shallow|funny|weird|strange)|slow breathing|shallow breath\w*|trouble breathing|hard to breathe|can'?t breathe|struggling to breathe|not breathing|barely breathing|pinpoint pupils|tiny pupils|blue lips|lips (?:are |look |turning )?blue)\b/;
+EMERGENCY.push(['emergency.overdose', s => {
+  const t = String(s);
+  if (!R20_FENT.test(t) || !/\bpatch(?:es)?\b/.test(t)) return false;
+  if (R20_PATCH_COUNT.test(t) && R20_PATCH_ON.test(t)) return true;
+  if (R20_PATCH_MOUTH.test(t)) return true;
+  return R20_PATCH_SIGNS.test(t) || R20_DROWSY.test(t);
+}]);
+
