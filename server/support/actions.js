@@ -78,6 +78,9 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   // round 11: the refund's amount in the base currency, so the daily cap adds up dollars, not a mix of dinars and yen
   if (!db.prepare('PRAGMA table_info(support_actions)').all().some(c => c.name === 'amount_base')) db.exec('ALTER TABLE support_actions ADD COLUMN amount_base REAL');
   db.exec('CREATE INDEX IF NOT EXISTS idx_support_actions_order ON support_actions(order_id, action)');
+  // round 20 (ruling 3): the conversation an action ran in (the chat ticket, or the fleet thread), so a later refund request on
+  // the same order in the same conversation is shown what already ran and goes to a person
+  if (!db.prepare('PRAGMA table_info(support_actions)').all().some(c => c.name === 'thread_ref')) db.exec('ALTER TABLE support_actions ADD COLUMN thread_ref TEXT');
 
   const normArgs = (action, a = {}) => ({ orderId: String(a.orderId || '').trim().toUpperCase(), ...(action === 'refund' && a.amount != null && a.amount !== '' ? { amount: money(a.amount) } : {}) });
 
@@ -116,7 +119,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   const putKey = (k, action, argsSha, status, result = null) => db.prepare(`INSERT INTO support_idempotency (key, action, args_sha, status, result, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET status = excluded.status, result = excluded.result, updated_at = excluded.updated_at`).run(k, action, argsSha, status, result ? JSON.stringify(result) : null, clock(), clock());
 
-  function record(action, a, ev, { approvedBy, key, ref, reconciled = false, customerId = null }) {
+  function record(action, a, ev, { approvedBy, key, ref, reconciled = false, customerId = null, threadRef = null }) {
     const id = 'sa-' + randomUUID().slice(0, 12), t = clock();
     // re-review: a cancel gives the order's remaining total back, so it is logged with that amount and counts toward the caps
     const amount = action === 'refund' ? money(ref?.amount ?? ev.amount) : action === 'cancel' && Number.isFinite(Number(ev.amount)) ? money(ev.amount) : null;
@@ -136,8 +139,8 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     let amountBase = null;
     if (Number.isFinite(Number(ev.amountBase)) && ev.amountBase != null) amountBase = money(ev.amountBase);
     else if (amount != null) { try { const b = toBase(amount, backend.getOrder(a.orderId)?.currency, policy); amountBase = b == null ? null : money(b); } catch (_) { amountBase = null; } }
-    db.prepare(`INSERT INTO support_actions (id, action, order_id, amount, decision, approved_by, idempotency_key, backend, backend_ref, receipt, deliverable, created_at, customer_id, amount_base) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .run(id, action, a.orderId, amount, ev.decision, approvedBy || null, key, backend.name, ref?.id || null, receipt ? JSON.stringify(receipt) : null, deliverable, t, customerId, amountBase);
+    db.prepare(`INSERT INTO support_actions (id, action, order_id, amount, decision, approved_by, idempotency_key, backend, backend_ref, receipt, deliverable, created_at, customer_id, amount_base, thread_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(id, action, a.orderId, amount, ev.decision, approvedBy || null, key, backend.name, ref?.id || null, receipt ? JSON.stringify(receipt) : null, deliverable, t, customerId, amountBase, threadRef ? String(threadRef).slice(0, 200) : null);
     return { executed: true, actionId: id, action, orderId: a.orderId, ...(amount != null ? { amount } : {}), decision: ev.decision, approvedBy: approvedBy || null, backend: backend.name, backendRef: ref?.id || null, signed: !!receipt, ...(reconciled ? { reconciled: true } : {}) };
   }
 
@@ -165,7 +168,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
    * `customerId`: the verified customer of the session (never the model's or the message's word for it).
    */
   function perform(action, args, opts = {}) { return serial(() => performNow(action, args, opts)); }
-  async function performNow(action, args, { idempotencyKey = null, approvedBy = null, customerId = null } = {}) {
+  async function performNow(action, args, { idempotencyKey = null, approvedBy = null, customerId = null, threadRef = null } = {}) {
     if (!['refund', 'cancel'].includes(action)) return { executed: false, error: `unknown action ${action}` };
     const a = normArgs(action, args), argsSha = sha({ action, ...a });
     const key = String(idempotencyKey || `auto:${argsSha}`).slice(0, 200);
@@ -193,7 +196,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
             const cap = Math.max(policy.autoRefundMaxPerCustomerPerDay ?? 0, policy.autoRefundMaxPerOrder ?? 0, policy.autoRefundMax ?? 0) + 0.01;
             ev = Number.isFinite(rem) && remBase != null ? { ...ev, amount: rem, amountBase: remBase } : { ...ev, amount: Number.isFinite(rem) ? rem : cap, amountBase: cap };
           }
-          const out = record(action, a, ev, { approvedBy: human, key, ref: found, reconciled: true, customerId: owner });
+          const out = record(action, a, ev, { approvedBy: human, key, ref: found, reconciled: true, customerId: owner, threadRef });
           putKey(key, action, argsSha, 'done', out);
           return out;
         }
@@ -209,7 +212,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     let ref;
     try { ref = action === 'refund' ? await backend.refund(a.orderId, ev.amount, { idempotencyKey: key }) : await backend.cancel(a.orderId, { idempotencyKey: key }); }
     catch (e) { putKey(key, action, argsSha, 'unknown'); return { executed: false, unknown: true, error: `the store did not confirm (${e.message}); retry with the same key to reconcile`, action, orderId: a.orderId }; }
-    const out = record(action, a, ev, { approvedBy: human, key, ref, customerId: owner });
+    const out = record(action, a, ev, { approvedBy: human, key, ref, customerId: owner, threadRef });
     putKey(key, action, argsSha, 'done', out);
     return out;
   }
@@ -224,6 +227,12 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
       .all(Math.min(500, Math.max(1, parseInt(limit, 10) || 50)));
   }
   const lookup = orderId => { const o = backend.getOrder(orderId); return o ? { ...o, remaining: remainingOf(o) } : null; };
+  /** Refunds that already ran on this order in this conversation (round 20, ruling 3): [{ amount, at, approvedBy }]. */
+  function refundsInThread(orderId, threadRef) {
+    if (!threadRef || !orderId) return [];
+    return db.prepare("SELECT amount, created_at AS at, approved_by AS approvedBy FROM support_actions WHERE action = 'refund' AND order_id = ? AND thread_ref = ? ORDER BY created_at")
+      .all(String(orderId).trim().toUpperCase(), String(threadRef).slice(0, 200)).filter(r => Number(r.amount) > 0);
+  }
   /** An order for this verified customer: { order } | { needsVerification } | { notFound } (also when it is someone
    *  else's: never confirm that another customer's order exists). `human`: a person asked (staff approval). */
   function lookupFor(orderId, customerId, { human = false } = {}) {
@@ -232,7 +241,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
     if (!o || (customerId && (!o.customerId || String(o.customerId) !== String(customerId)))) return { notFound: true };
     return { order: o };
   }
-  return { check, perform, verify, list, lookup, lookupFor, history, policy, backend };
+  return { check, perform, verify, list, lookup, lookupFor, history, refundsInThread, policy, backend };
 }
 
 const str = (max, description) => ({ type: 'string', maxLength: max, description });
@@ -252,12 +261,29 @@ export function modelTextOf(args) {
  *  latest turn alone, else nothing (then the gate holds: no customer words, no money moves without a person). */
 // a bare string carries no origin: it can hold or block money, never authorise it (money-gate.js); the runtime sends { text, origin, at }
 export const turnsOf = ctx => Array.isArray(ctx?.customerTurns) ? ctx.customerTurns : (typeof ctx?.customerText === 'string' ? [ctx.customerText] : []);
-/** The approval card of a money call: the one money gate's verdict (money-gate.js) on the customer's own words. */
-export function moneyCard(action, args, turns, remaining = null, agentTexts = [], { approvedBy = null, cardCreatedAt = null } = {}) {
-  const g = moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns, remaining, agentTexts, approvedBy, cardCreatedAt });
+/** The approval card of a money call: the one money gate's verdict (money-gate.js) on the customer's own words.
+ *  Round 20 (ruling 4): the customer's turns are a structured list (each turn separate, with origin and time; the newest always
+ *  kept), and every amount shows its currency next to the order's currency. */
+const fix2 = n => (Number.isFinite(Number(n)) ? Number(n).toFixed(2) : '?');
+export function moneyCard(action, args, turns, remaining = null, agentTexts = [], { approvedBy = null, cardCreatedAt = null, orderCurrency = null, priorRefunds = [] } = {}) {
+  const g = moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns, remaining, agentTexts, approvedBy, cardCreatedAt, orderCurrency, priorRefunds });
+  const cur = g.currency?.order || null, curShown = cur || 'USD (assumed: no currency on the order)';
+  const named = g.currency?.stated?.length ? g.currency.stated.join(' / ') : `${cur || 'USD'} (no currency named; the order's)`;
+  const proposed = action === 'refund' ? (args?.amount ?? null) : null;
   return {
-    customerSaid: g.shown || null,
+    customerTurns: g.shown,
+    customerTurnsTrimmed: g.shownTrimmed || 0,
+    orderCurrency: curShown,
     customerAsked: g.stated.amounts,
+    customerAskedText: g.stated.amounts.map(a => `${a} ${named}`),
+    proposedText: action === 'refund' ? (proposed == null ? `the whole order (${fix2(remaining)} ${cur || 'USD'})` : `${fix2(proposed)} ${cur || 'USD'}`) : null,
+    currency: g.currency,
+    currencyConfirmRequired: !!g.currency?.mismatch,
+    confirmCurrency: g.currency?.mismatch ? (cur || 'USD') : null,
+    cardCurrencies: g.currency?.mustShow || [cur || 'USD'],
+    alreadyRefunded: g.alreadyRefunded || 0,
+    alreadyRefundedText: g.alreadyRefunded ? `${fix2(g.alreadyRefunded)} ${cur || 'USD'} already refunded on this order in this conversation` : null,
+    ...(g.maxRefundable != null ? { maxRefundable: g.maxRefundable } : {}),
     proposed: action === 'refund' ? (args?.amount ?? null) : null,
     mismatch: !g.allow,
     mismatchWhy: g.reasons.join('; ') || null,
@@ -299,34 +325,39 @@ export function createSupportTools({ actions = null, backend = null, kb = null, 
         return r.order ? { order: r.order, backend: backend?.name } : { error: `no order ${args.orderId} on this customer's account` };
       } });
     const remainingFor = orderId => { try { const o = actions.lookup(orderId); return o ? remainingOf(o) : null; } catch { return null; } };
+    // round 20: the order's currency (the truth for every amount) and the refunds that already ran in this conversation
+    const currencyFor = orderId => { try { const o = actions.lookup(orderId); return o ? String(o.currency || actions.policy?.baseCurrency || 'USD').toUpperCase() : null; } catch { return null; } };
+    const threadOf = ctx => ctx?.threadId || ctx?.runId || null;
+    const priorFor = (orderId, ctx) => { try { return actions.refundsInThread?.(orderId, threadOf(ctx)) || []; } catch { return []; } };
     // round-19 review: ONE money gate for every path. Without a person, the call runs only when the customer asked for this action
     // and this amount / order in their own words (whole conversation) and took nothing back; a person's approval re-checks at
     // execution: a withdrawal never runs, any other doubt runs only with the amount confirmed (ctx.confirmedAmount)
-    const gated = (action, args, ctx) => moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns: turnsOf(ctx), agentTexts: ctx?.agentTexts || [], cardCreatedAt: ctx?.cardCreatedAt ?? null, remaining: remainingFor(args?.orderId), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, confirmedAmount: ctx?.confirmedAmount ?? null });
+    const gated = (action, args, ctx) => moneyGate({ action, orderId: args?.orderId, amount: action === 'refund' ? (args?.amount ?? null) : null, turns: turnsOf(ctx), agentTexts: ctx?.agentTexts || [], cardCreatedAt: ctx?.cardCreatedAt ?? null, remaining: remainingFor(args?.orderId), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, confirmedAmount: ctx?.confirmedAmount ?? null,
+      orderCurrency: currencyFor(args?.orderId), priorRefunds: action === 'refund' ? priorFor(args?.orderId, ctx) : [], cardCurrencies: ctx?.cardCurrencies ?? null, confirmedCurrency: ctx?.confirmedCurrency ?? null });
     const held = (action, args, g) => ({ executed: false, needsApproval: !g.withdrawn, decision: g.withdrawn ? 'deny' : 'needs_approval', withdrawn: g.withdrawn, reasons: g.reasons,
-      error: `not run: ${g.reopened ? 'the customer wrote again after the card was raised' : g.withdrawn ? 'the customer took it back' : 'held for a person'} (${g.reasons.join('; ')})${g.withdrawn ? '' : '. A person must approve it and confirm the amount.'}`, customerSaid: g.shown, action, orderId: args?.orderId });
+      error: `not run: ${g.reopened ? 'the customer wrote again after the card was raised' : g.withdrawn ? 'the customer took it back' : 'held for a person'} (${g.reasons.join('; ')})${g.withdrawn ? '' : '. A person must approve it and confirm the amount.'}`, customerTurns: g.shown, action, orderId: args?.orderId });
     tools.push({ name: 'support.refund', group: 'support', risk: 'medium',   // approval decided by approvalWhen (risk 'approval' would ask for every call)
       // no verified customer on the run: a person checks who is asking (the money-verb rule asks for every refund anyway)
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('refund', args, { customerId: verifiedCustomer(ctx) }).decision === 'needs_approval' || !gated('refund', args, { ...ctx, approvedBy: null }).allow,
       description: 'Refund a customer order under the store policy. In-policy refunds run at once; out-of-policy ones (late, large, final sale) wait for a person; impossible ones are refused. A retried call never refunds twice.',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), amount: { type: 'number', minimum: 0.01, description: 'Amount; leave out for the full amount left' }, reason: str(300, 'Why'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      approvalCard: (args, ctx = {}) => moneyCard('refund', args, turnsOf(ctx), remainingFor(args?.orderId), ctx.agentTexts || [], ctx),
+      approvalCard: (args, ctx = {}) => moneyCard('refund', args, turnsOf(ctx), remainingFor(args?.orderId), ctx.agentTexts || [], { ...ctx, orderCurrency: currencyFor(args?.orderId), priorRefunds: priorFor(args?.orderId, ctx) }),
       execute: async ({ args }, ctx) => {
         if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: null, customerId: null });   // refuses: verify first
         const g = gated('refund', args, ctx);
         if (!g.allow) return held('refund', args, g);
-        return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) });
+        return actions.perform('refund', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'refund', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx), threadRef: threadOf(ctx) });
       } });
     tools.push({ name: 'support.cancel_order', group: 'support', risk: 'medium',
       approvalWhen: (args, ctx) => live() || !verifiedCustomer(ctx) || actions.check('cancel', args).decision === 'needs_approval' || !gated('cancel', args, { ...ctx, approvedBy: null }).allow,
       description: 'Cancel a customer order that has not shipped yet. A shipped order is refused (it can be returned after delivery).',
       parameters: { type: 'object', properties: { orderId: str(40, 'Order number'), idempotencyKey: str(120, 'Optional: the same key on a retry') }, required: ['orderId'], additionalProperties: false },
-      approvalCard: (args, ctx = {}) => moneyCard('cancel', args, turnsOf(ctx), null, ctx.agentTexts || [], ctx),
+      approvalCard: (args, ctx = {}) => moneyCard('cancel', args, turnsOf(ctx), null, ctx.agentTexts || [], { ...ctx, orderCurrency: currencyFor(args?.orderId) }),
       execute: async ({ args }, ctx) => {
         if (!verifiedCustomer(ctx) && ctx?.approvedBy !== 'human') return actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: null, customerId: null });   // refuses: verify first
         const g = gated('cancel', args, ctx);
         if (!g.allow) return held('cancel', args, g);
-        return actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx) });
+        return actions.perform('cancel', args, { idempotencyKey: args.idempotencyKey || keyFor(ctx, 'cancel', args), approvedBy: ctx?.approvedBy === 'human' ? 'human' : null, customerId: verifiedCustomer(ctx), threadRef: threadOf(ctx) });
       } });
   }
   return tools;

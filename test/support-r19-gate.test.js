@@ -97,7 +97,8 @@ test('fleet tool: "yes do it" / "ok" never supply an amount; a withdrawal never 
   assert.equal(ok.r.executed, true);
   const card = refundCard({ orderId: 'ORD-1001', amount: 5 }, ['please refund $5 on ORD-1001', 'never mind']);
   assert.equal(card.withdrawn, true);
-  assert.match(card.customerSaid, /never mind/);
+  // round 20 (ruling 4): the customer's turns are a structured list, never one joined string
+  assert.ok(card.customerTurns.some(t => /never mind/.test(t.text)));
 });
 
 test('withdrawal / hesitation cues after a request (and inside it) stop the money, in many languages', () => {

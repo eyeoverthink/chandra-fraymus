@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { detectLanguageWithModel, say } from './language.js';
 import { answerQuestion } from './answer.js';
 import { ORDER_RE } from './customer-context.js';
-import { customerAmounts, negatesAction } from './amounts.js';
+import { customerAmounts, negatesAction, foldDigits } from './amounts.js';
 import { moneyGate } from './money-gate.js';
 
 export const INTENTS = Object.freeze(['question', 'refund', 'cancel', 'status', 'human']);
@@ -28,7 +28,7 @@ export function classifyMessages(text) {
 export function checkIntent(raw, text) {
   let j = {};
   try { j = JSON.parse(String(raw).match(/\{[\s\S]*\}/)?.[0] || '{}'); } catch (e) { console.error('[support] intent JSON:', e.message); }
-  const t = String(text || '');
+  const t = foldDigits(String(text || ''));   // round 20: digits in any script read as ASCII
   let intent = INTENTS.includes(j.intent) ? j.intent : 'question';
   const named = t.match(ORDER_RE)?.[0]?.toUpperCase() || null;
   // a question that names no order is a question about the policy, not an action on an order (2026-12-08: the pool read
@@ -119,22 +119,27 @@ function baseAgent({ actions, context, chat, answer }) {
     const order = found.order;
     if (intent === 'status') return done('status', say('status', lang, { order: orderId, status: order.status }), { orderId });
     const act = intent === 'cancel' ? 'cancel' : 'refund';
+    // round 20: the refunds that already ran on this order in this ticket (ruling 3)
+    const priorRefunds = act === 'refund' ? (actions.refundsInThread?.(orderId, tid) || []) : [];
+    const ranText = priorRefunds.length ? `; a refund already ran on this order in this conversation (${priorRefunds.map(r => Number(r.amount).toFixed(2)).join(' + ')} ${order.currency || 'USD'})` : '';
     // a refund whose amount cannot be read safely is never guessed as the whole order: a person decides
     if (act === 'refund' && amountUnclear) {
       // the person sees both amounts (round 19): what the customer wrote and what the request read
-      const why = mismatch ? `the amount is unclear: ${mismatch.why}${mismatch.customer?.length ? `; the customer wrote ${mismatch.customer.join(' / ')}` : ''}${mismatch.proposed != null ? `; the request read ${mismatch.proposed}` : ''}` : 'the amount is unclear';
-      return done('escalated', say('needsApproval', lang, { order: orderId, why }), { orderId, action: mismatch ? { executed: false, mismatch } : null });
+      const why = (mismatch ? `the amount is unclear: ${mismatch.why}${mismatch.customer?.length ? `; the customer wrote ${mismatch.customer.join(' / ')}` : ''}${mismatch.proposed != null ? `; the request read ${mismatch.proposed}` : ''}` : 'the amount is unclear') + ranText;
+      return done('escalated', say('needsApproval', lang, { order: orderId, why }), { orderId, action: mismatch ? { executed: false, mismatch, alreadyRefunded: priorRefunds } : null });
     }
     // the one money gate (money-gate.js): the customer asked for this action and this amount / order in their own words, and
     // took nothing back since; any doubt goes to a person with the customer's text shown
-    const gate = moneyGate({ action: act, orderId, amount, turns, agentTexts, remaining: order.remaining ?? null, orderReferenced: fromMemory });
+    // round 20: the order's currency is the truth (ruling 2), and the refunds that already ran on this order in this ticket go in
+    // (ruling 3): a correction after a refund ran is never a second automatic refund
+    const gate = moneyGate({ action: act, orderId, amount, turns, agentTexts, remaining: order.remaining ?? null, orderReferenced: fromMemory, orderCurrency: order.currency || actions.policy?.baseCurrency || null, priorRefunds });
     if (!gate.allow) {
       const why = `${gate.withdrawn ? 'the customer took it back' : 'held for a person'}: ${gate.reasons.join('; ')}`;
       return done('escalated', act === 'refund' ? say('needsApproval', lang, { order: orderId, why }) : say('human', lang), { orderId, action: { executed: false, gate } });
     }
     const key = `${tid}:${act}:${orderId}:${amount ?? 'all'}`;
-    let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId });
-    if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId });   // one retry, same key: reconciles
+    let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid });
+    if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid });   // one retry, same key: reconciles
     if (r.executed) return act === 'refund' ? done('refunded', say('refunded', lang, { amount: Number(r.amount).toFixed(2), order: orderId }), { orderId, action: r }) : done('cancelled', say('cancelled', lang, { order: orderId }), { orderId, action: r });
     if (r.needsApproval) return done('escalated', say('needsApproval', lang, { order: orderId, why: r.reasons.join('; ') }), { orderId, action: r });
     return done('refused', say('refused', lang, { order: orderId, why: (r.reasons || [r.error || 'it could not be done']).join('; ') }), { orderId, action: r });
