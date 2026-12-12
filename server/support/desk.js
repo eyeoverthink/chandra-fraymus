@@ -23,7 +23,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { say, LANGS } from './language.js';
-import { guardInbound, recordInboundGuard, createInboundSeal, GUARD_FAILED } from '../fleet/inbound.js';
+import { guardInbound, recordInboundGuard, createInboundSeal, GUARD_FAILED, recordSubjectSafety, subjectSafetyHold } from '../fleet/inbound.js';
 import { failSafeLine, customerCountries, FAILSAFE_TEXTS } from '../fleet/policy/clinical.js';
 
 const now = () => Date.now();
@@ -33,6 +33,10 @@ const HELD = new Set(['needs_person', 'emergency']);
 // round 29 (gap 3): at most this many pending money cards per customer per rolling hour; more go into one combined staff note
 export const deskCardsPerHour = () => Math.max(1, Number(process.env.CHANDRA_DESK_CARDS_PER_HOUR) || 3);
 const HOUR = 3_600_000;
+// round 30 (gap 1): the longest message the desk reads (the guard reads all of it); a longer one goes to a person unread by the model
+export const deskMaxChars = () => Math.max(4000, Number(process.env.CHANDRA_DESK_MAX_CHARS) || 100_000);
+// what the agent (and so the model) is given of a message: the guarded, sealed text, cut at this length
+const AGENT_CHARS = 4000;
 
 export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry = null }) {
   if (!db || !agent || !fleet) throw new Error('createDesk needs db, agent and fleet');
@@ -135,7 +139,15 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
   async function message({ customer, text, ticketId = null, attachments = [], images = [], origin = 'customer' }) {
     const cid = customer && customer.id != null ? str(customer.id, 120).trim() : '';
     if (!cid) throw Object.assign(new Error('a verified customer is required: send { customer: { id }, text }'), { status: 400 });
-    const body = str(text, 4000);
+    // round 30 (gap 1): the guard reads the whole message (it was cut at 4,000 characters first, so an emergency after a long paste
+    // was never read); only the guarded, sealed text, cut at AGENT_CHARS, reaches the agent. A message longer than deskMaxChars() is
+    // guarded on its head and tail and then read by a person: no part of it reaches the model and nothing runs.
+    const full = String(text ?? '');
+    const max = deskMaxChars();
+    const tooLong = full.length > max;
+    const body = tooLong ? `${full.slice(0, Math.floor(max / 2))}
+[... ${full.length - max} characters not shown ...]
+${full.slice(-Math.floor(max / 2))}` : full;
     const files = (Array.isArray(attachments) ? attachments.length : 0) + (Array.isArray(images) ? images.length : 0);
     if (!body.trim() && !files) throw Object.assign(new Error('send { customer: { id }, text }'), { status: 400 });
     let t = ticketId ? load(ticketId) : null;
@@ -163,7 +175,11 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
 
     // round 29 (gap 1): once a ticket had an emergency or a check-in, money on it is frozen: refunds and cancels become staff cards
     if (g.emergency || g.checkIn) t.state = { ...(t.state || {}), safety: { kind: g.emergency ? 'emergency' : 'check-in', rule: g.rule || null, at: now() } };
-    const frozen = t.status === 'emergency' || !!t.state?.safety || g.checkIn;
+    // round 30 (gap 1): and for the customer, on every ticket and channel, for the freeze window (subject_safety_log)
+    if (g.emergency || g.checkIn) recordSubjectSafety(db, cid, { kind: g.emergency ? 'emergency' : 'check-in', rule: g.rule || null, threadId: t.thread_id });
+    const customerHold = subjectSafetyHold(db, cid);
+    const frozen = t.status === 'emergency' || !!t.state?.safety || g.checkIn || !!customerHold;
+    const safetyKind = t.state?.safety?.kind || customerHold?.kind || 'safety';
     // ruling 2: an emergency turn gets the emergency reply, the ticket is flagged and handed to a person, nothing else runs
     if (g.emergency) {
       t.status = 'emergency';
@@ -183,9 +199,23 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
       return { ticketId: t.id, threadId: t.thread_id, reply: g.reply, outcome: 'needs_person', emergency: false, failSafe: true, lang: g.lang || 'en', cards: [] };
     }
 
+    // round 30 (gap 1): a message over the desk's limit is read by a person (the safety line, a hand-off; nothing runs)
+    if (tooLong) {
+      const pc0 = customerCountries(contact);
+      const l0 = LANGS.includes(g.lang) && FAILSAFE_TEXTS.texts[g.lang] ? g.lang : null;
+      const reply = `${failSafeLine(l0, pc0.length ? pc0 : (clinicCountry || process.env.CHANDRA_CLINIC_COUNTRY || null))}
+
+${say('human', LANGS.includes(g.lang) ? g.lang : lang0)}`;
+      if (t.status !== 'emergency') t.status = 'needs_person';
+      t.note = str(`TOO LONG: the message had ${full.length} characters (the desk reads at most ${max}); the guard read its head and tail, no part of it went to the model and nothing ran. A person must read it.`, 400);
+      save(t);
+      fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply);
+      return { ticketId: t.id, threadId: t.thread_id, reply, outcome: 'needs_person', emergency: false, tooLong: true, lang: g.lang || 'en', cards: [] };
+    }
+
     let r;
     if (g.sealedText.trim()) {
-      try { r = await agent.handle({ customerId: cid, text: g.sealedText, state: t.state || {}, ticketId: t.id, origin: g.origin, moneyFrozen: frozen }); }
+      try { r = await agent.handle({ customerId: cid, text: g.sealedText.slice(0, AGENT_CHARS), state: t.state || {}, ticketId: t.id, origin: g.origin, moneyFrozen: frozen }); }
       catch (e) { console.error('[desk] the desk failed, handed to a person:', e.message); return handoff(t, `the desk failed on this message (${str(e.message, 200)}); nothing ran`, t.state?.lang || lang0); }
     } else r = { reply: '', outcome: 'attachment', lang: t.state?.lang || 'en', state: t.state, action: null };
     let cards;
@@ -213,7 +243,7 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
       const line = failSafeLine(l, pc.length ? pc : (clinicCountry || process.env.CHANDRA_CLINIC_COUNTRY || null));
       reply = reply ? `${line}\n\n${reply}` : line;
       if (t.status !== 'emergency') t.status = 'needs_person';
-      t.note = str(`MONEY FROZEN (${t.state?.safety?.kind || 'safety'} earlier on this ticket): the request became a staff card and the customer was given the safety line again.${t.note ? ` ${t.note}` : ''}`, 400);
+      t.note = str(`MONEY FROZEN (${safetyKind} earlier on this ticket or another ticket of this customer): the request became a staff card and the customer was given the safety line again.${t.note ? ` ${t.note}` : ''}`, 400);
     }
     // round 26 (ruling 2): the judge said "emergency" but no rule or cue word backs it: the check-in (with the country's number) comes
     // first, the request went on as usual above (cards and refunds included), and the ticket is flagged for a person to glance at

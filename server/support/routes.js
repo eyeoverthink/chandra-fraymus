@@ -80,7 +80,8 @@ export function installSupportRoutes(app, deps = {}) {
   }));
   app.delete('/api/support/kb/docs/:id', route(async (req, res) => res.json({ removed: (await get()).kb.removeDoc(req.params.id) })));
   app.post('/api/support/answer', route(async (req, res) => {
-    const q = str(req.body?.question, 2000).trim();
+    // round 30 (gap 1): the guard reads the whole question (up to 100,000 characters); the answerer gets the sealed text's first 2,000
+    const q = str(req.body?.question, 100_000).trim();
     if (!q) return res.status(400).json({ error: 'send { question }' });
     // round 24 (ruling 1): the one inbound pipeline first. An emergency is answered with the emergency referral and nothing else runs
     // or is stored (the guard log keeps the sealed line); otherwise only the sealed text reaches the answerer and support_tickets.
@@ -91,7 +92,7 @@ export function installSupportRoutes(app, deps = {}) {
     // round 26 (ruling 4): the judge-down fail-safe, as on the desk, the fleet and MCP: the safety line, a person reads it, nothing
     // is answered or remembered this turn
     if (g.failSafe) return res.json({ status: 'needs_person', emergency: false, failSafe: true, reply: g.reply, lang: g.lang, citations: [] });
-    const out = await s.answer(g.sealedText, { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null });
+    const out = await s.answer(g.sealedText.slice(0, 2000), { customerId: req.body?.customerId ? str(req.body.customerId, 120) : null });
     // round 26 (ruling 2): a judge "yes" with nothing to corroborate it: the check-in first, then the answer as usual (the guard log
     // row carries rule judge.check_in for a person to glance at)
     if (g.checkIn) return res.json({ ...out, reply: [g.reply, out?.reply].filter(Boolean).join('\n\n'), checkIn: true, flagged: true });

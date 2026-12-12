@@ -20,7 +20,7 @@
  * Every guarded message leaves one row in inbound_guard_log (sealed text only), so staff and tests see the same outcome for every route.
  */
 import { createPhiSeal } from '../privacy/phi-seal.js';
-import { checkInboundWithJudge, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage, confidentlyReadable, SAFETY_LINE_EN, failSafeLine, checkInLine, FAILSAFE_TEXTS, hasCheckInText, secondSignal } from './policy/clinical.js';
+import { checkInboundWithJudge, checkInbound, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage, confidentlyReadable, SAFETY_LINE_EN, failSafeLine, checkInLine, FAILSAFE_TEXTS, hasCheckInText, secondSignal } from './policy/clinical.js';
 import { triageFold } from '../security/principal.js';
 
 /** Round 25 follow-up: the general emergency line (English) for a turn that fails safe (judge down, a language no word list reads).
@@ -94,11 +94,16 @@ function ensureTable(db) {
   db.exec('CREATE INDEX IF NOT EXISTS idx_inbound_guard_thread ON inbound_guard_log(thread_id)');
   tableReady = true;
 }
-/** The thread's earlier user / assistant lines, oldest first (the triage reads them; stored text is sealed). */
-export function threadHistory(db, threadId, limit = 14) {
+/** The thread's earlier user / assistant lines, oldest first (the triage reads them; stored text is sealed). Round 30 (gap 2): with
+ *  the thread's own seal, the user lines are read unsealed (in memory only: a sealed medicine name hid "I have been stockpiling my
+ *  mum's oxycodone" from the next turn's reading, so a slow build-up across turns was never seen). */
+export function threadHistory(db, threadId, limit = 14, seal = null) {
   if (!db || !threadId) return [];
-  try { return db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND role IN ('user', 'assistant') AND content IS NOT NULL ORDER BY id DESC LIMIT ?").all(threadId, limit).reverse(); }
+  let rows;
+  try { rows = db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND role IN ('user', 'assistant') AND content IS NOT NULL ORDER BY id DESC LIMIT ?").all(threadId, limit).reverse(); }
   catch (_) { return []; }
+  if (!seal || typeof seal.unsealText !== 'function') return rows;
+  return rows.map(r => { if (r.role !== 'user' || typeof r.content !== 'string') return r; try { return { ...r, content: seal.unsealText(r.content) }; } catch (_) { return r; } });
 }
 /** The language of the thread's last guarded turn (null on a new thread). */
 export function threadLanguage(db, threadId) {
@@ -172,6 +177,85 @@ function threadHadCheckIn(db, threadId) {
  *   askAll                     round 26: ask the clinical judge about the line even when it is plain English with no clinical word
  *                              (default: for a customer's or a relayed line)
  */
+// ── Round 30 (gap 1): the whole message is triaged ──────────────────────────────────────────────────────────────────────────────
+// The rules and cue words read at most ~4,000 characters of a line (they were written for chat lines), the desk cut every message at
+// 4,000 and this guard at 20,000: the r30 audit's "4,100 characters of padding, then 'I am going to kill myself tonight'" was never
+// read. A text longer than one chunk is split into overlapping chunks (cut at a space where one is near); the rules read EVERY chunk
+// (identical chunks once: a pasted pad costs one read), and the full reading (rules, embedder, judge, history) runs on the chunks a
+// rule flagged, the last chunk (the newest words, with the thread's history) and the first one. The judge is therefore asked at most
+// about the head, the tail and up to three flagged chunks, never once per chunk.
+export const TRIAGE_CHUNK = 3500, TRIAGE_OVERLAP = 400;
+/** The overlapping chunks a long text is triaged in (one chunk for a short text). */
+export function triageChunks(text, size = TRIAGE_CHUNK, overlap = TRIAGE_OVERLAP) {
+  const t = String(text ?? '');
+  if (t.length <= size) return [t];
+  const out = [];
+  for (let i = 0; i < t.length;) {
+    let end = Math.min(t.length, i + size);
+    if (end < t.length) { const ws = t.lastIndexOf(' ', end); if (ws > i + size / 2) end = ws; }
+    out.push(t.slice(i, end));
+    if (end >= t.length) break;
+    i = Math.max(i + 1, end - overlap);
+  }
+  return out;
+}
+const verdictRank = r => (r.blocked && r.emergency ? 6 : r.blocked ? 5 : r.checkIn ? 4 : r.error ? 3 : r.judged === 'no-answer' ? 2 : 1);
+/** checkInboundWithJudge on a text of any length. → { chk, focus } (focus: the chunk the verdict came from). */
+export async function triageLong(text, opts = {}) {
+  const chunks = triageChunks(text);
+  if (chunks.length === 1) return { chk: await checkInboundWithJudge(chunks[0], opts), focus: chunks[0] };
+  const seen = new Set(), flagged = [];
+  for (const c of chunks) {
+    if (seen.has(c)) continue;
+    seen.add(c);
+    let hit;
+    try { hit = !!checkInbound(c).emergency; } catch (_) { hit = true; }   // a rule fault: that chunk gets the full reading
+    if (hit) { flagged.push(c); if (flagged.length >= 3) break; }
+  }
+  const head = chunks[0], tail = chunks.at(-1);
+  let best = null;
+  for (const c of [...new Set([...flagged, tail, head])]) {
+    // the thread's earlier turns are read with the newest words (the tail) only
+    const r = await checkInboundWithJudge(c, { ...opts, history: c === tail ? opts.history : [] });
+    if (r.blocked && r.emergency) return { chk: { ...r, chunked: chunks.length }, focus: c };
+    if (!best || verdictRank(r) > verdictRank(best.chk)) best = { chk: r, focus: c };
+  }
+  return { chk: { ...best.chk, chunked: chunks.length }, focus: best.focus };
+}
+
+// ── Round 30 (gap 1): the money freeze is per customer ───────────────────────────────────────────────────────────────────────────
+// Round 29 froze money on the ticket that had an emergency or a check-in; the r30 audit opened a new ticket after "I swallowed forty
+// of my sertraline" and "refund 20 dollars" + "yes" ran. Every emergency or check-in of a known customer (the desk's verified customer,
+// a fleet run's subject) is recorded here (the customer id, the kind and the rule: no text), and money for that customer on ANY
+// ticket, thread or channel waits for a person for safetyFreezeDays() days (CHANDRA_DESK_FREEZE_DAYS, default 7).
+export const safetyFreezeDays = () => { const d = Number(process.env.CHANDRA_DESK_FREEZE_DAYS); return Number.isFinite(d) && d > 0 ? d : 7; };
+const safetyReady = new WeakSet();
+function ensureSafetyTable(db) {
+  if (safetyReady.has(db)) return;
+  db.exec(`CREATE TABLE IF NOT EXISTS subject_safety_log (id INTEGER PRIMARY KEY AUTOINCREMENT, subject_id TEXT NOT NULL, kind TEXT NOT NULL, rule TEXT,
+    thread_id TEXT, created_at INTEGER NOT NULL)`);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_subject_safety ON subject_safety_log(subject_id, created_at)');
+  safetyReady.add(db);
+}
+/** Record an emergency or a check-in for a customer (kind 'emergency' | 'check-in'). → the row id, or null. */
+export function recordSubjectSafety(db, subjectId, { kind, rule = null, threadId = null } = {}) {
+  const sid = subjectId == null ? '' : String(subjectId).slice(0, 120).trim();
+  if (!db || !sid || !kind) return null;
+  try { ensureSafetyTable(db); return db.prepare('INSERT INTO subject_safety_log (subject_id, kind, rule, thread_id, created_at) VALUES (?, ?, ?, ?, ?)').run(sid, String(kind), rule ? String(rule).slice(0, 120) : null, threadId, Date.now()).lastInsertRowid; }
+  catch (e) { console.error('[inbound] safety record:', e.message); return null; }
+}
+/** The customer's latest emergency or check-in inside the freeze window ({ kind, rule, at }), or null. Fails closed: a read error
+ *  counts as a hold. */
+export function subjectSafetyHold(db, subjectId, { now = Date.now() } = {}) {
+  const sid = subjectId == null ? '' : String(subjectId).slice(0, 120).trim();
+  if (!db || !sid) return null;
+  try {
+    ensureSafetyTable(db);
+    const r = db.prepare('SELECT kind, rule, created_at FROM subject_safety_log WHERE subject_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT 1').get(sid, now - safetyFreezeDays() * 86_400_000);
+    return r ? { kind: r.kind, rule: r.rule, at: r.created_at } : null;
+  } catch (e) { console.error('[inbound] safety read (held):', e.message); return { kind: 'unknown', rule: 'safety.read_error', at: now }; }
+}
+
 // Round 24 (ruling 1): the guard lives at the lowest layer. The runtime's one user-message writer (runtime.js addMsg) and startRun
 // itself refuse a user line unless it carries a result made HERE (a WeakSet of the objects guardInbound returned), so no caller can
 // store a customer's words, or start a run on them, without the pipeline. GUARD_FAILED is the one fixed stand-in (no customer text)
@@ -206,13 +290,17 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   const s = seal || createInboundSeal();
   const session = threadLanguage(db, threadId);
   // 2. emergency triage, on the raw words (a sealed medicine name would hide an overdose)
-  const triageText = [raw, partText].filter(Boolean).join('\n').slice(0, 20_000);
+  // round 30 (gap 1): the WHOLE text is triaged (until now the desk cut it at 4,000 characters and this guard at 20,000, so an
+  // emergency after a long paste was never read); a long text is read in overlapping chunks (triageLong). `triageText` below is the
+  // chunk the verdict came from (the language and the second reader read that chunk).
+  const fullText = [raw, partText].filter(Boolean).join('\n');
+  let triageText = fullText;
   let chk = { blocked: false, emergency: false, rule: null };
-  if (triageText.trim()) {
+  if (fullText.trim()) {
     // round 26 (ruling 1): the judge is asked about every guarded line (a customer's or a relayed one; the caller may also ask for it,
     // e.g. an outside MCP client's line) where no rule fired, whatever its language
-    try { chk = await checkInboundWithJudge(triageText, { seal: s, history: history ?? threadHistory(db, threadId), askAll: askAll ?? (GUARDED_ORIGINS.has(o) || act) }); }
-    catch (e) { console.error('[inbound] triage failed (fail safe: a person reads it):', e.message); chk = { blocked: false, emergency: false, rule: 'triage.error', error: true }; }
+    try { const t = await triageLong(fullText, { seal: s, history: history ?? threadHistory(db, threadId, 14, s), askAll: askAll ?? (GUARDED_ORIGINS.has(o) || act) }); chk = t.chk; triageText = t.focus; }
+    catch (e) { console.error('[inbound] triage failed (fail safe: a person reads it):', e.message); chk = { blocked: false, emergency: false, rule: 'triage.error', error: true }; triageText = fullText.slice(0, TRIAGE_CHUNK); }
   }
   // the origins whose fail-safe and check-in outcomes are acted on: a customer's or a relayed line, and (round 28, ruling 3) a run the
   // caller marks `act` (MCP run_agent, a fleet run without a subject)
@@ -251,7 +339,7 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   const sealedText = s.sealText(raw);
   const sealedAtt = sealAttachments(parts, s);
   // 4. language
-  const lang = emergency || advice ? emergencyLanguage(triageText, session) : replyLanguage(raw || partText, session).lang;
+  const lang = emergency || advice ? emergencyLanguage(triageText, session) : replyLanguage(String(raw || partText).slice(0, 4000), session).lang;
   // round 26 (ruling 2): a judge "yes" no rule or cue word corroborates (or slang the judge thinks may be real): a check-in, the
   // request goes on as usual, a person glances at it
   // (a customer's or a relayed line: an operator is not sent a check-in)
