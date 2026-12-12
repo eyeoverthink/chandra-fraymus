@@ -1,5 +1,6 @@
+import { messageReadGate } from '../security/read-gate.js';
 import {
-  startRun, decideApproval, cancelRun, listAgents, getAgent,
+  startGuardedRun, decideApproval, cancelRun, listAgents, getAgent,
   saveAgentManifest, resetAgentManifest, listThreads, getThread,
   getQueueStatus, reloadManifests, fleetToolNames, modelPoolStatus, searchSharedTools, listSharedTools, lastModelCall, getStaffAlerts,
 } from './runtime.js';
@@ -51,20 +52,23 @@ export function installFleetRoutes(app) {
     res.json({ removed });
   }));
 
-  app.get('/api/fleet/threads', route((req, res) => {
+  // round 23 (ruling 3): threads hold customer and patient messages (desk tickets among them), so reading them takes the findings
+  // read gate (a token, the operator secret or Chandra's own page), like the desk's ticket routes; a tokenless loopback GET is refused
+  const threadRead = messageReadGate('Fleet threads');
+  app.get('/api/fleet/threads', threadRead, route((req, res) => {
     // Authenticated principal owns threads; query userId only for unauthenticated loopback.
     const userId = req.principal?.userId || req.query.userId || 'local';
     res.json({ threads: listThreads(userId) });
   }));
 
-  app.get('/api/fleet/threads/:id', route((req, res) => {
+  app.get('/api/fleet/threads/:id', threadRead, route((req, res) => {
     const userId = req.principal?.userId || req.query.userId || 'local';
     const thread = getThread(userId, req.params.id);
     if (!thread) return res.status(404).json({ error: 'Thread not found' });
     res.json(thread);
   }));
 
-  app.post('/api/fleet/runs', route((req, res) => {
+  app.post('/api/fleet/runs', route(async (req, res) => {
     const { agentId, message, threadId, model } = req.body;
     if (!agentId || !message) return res.status(400).json({ error: 'agentId and message required' });
     // round-8 security audit: a message up to the 1 MB body limit reached the PHI seal and the clinical rules; capped
@@ -75,7 +79,9 @@ export function installFleetRoutes(app) {
     // Authenticated principal owns the run (and Agency Frame gate). Body userId is only for unauthenticated loopback.
     const p = req.principal;
     const userId = p?.userId || req.body.userId || 'local';
-    const result = startRun(userId, agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}) });
+    // round 23 (ruling 1): a customer's / patient's message goes through the one inbound pipeline (the desk's too); attachments sealed
+    const files = { ...(Array.isArray(req.body.attachments) ? { attachments: req.body.attachments.slice(0, 10) } : {}), ...(Array.isArray(req.body.images) ? { images: req.body.images.slice(0, 10) } : {}) };
+    const result = await startGuardedRun(userId, agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}), ...files });
     res.status(201).json(result);
   }));
 

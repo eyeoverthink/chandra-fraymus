@@ -13,7 +13,8 @@ import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/oll
 import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
 import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
-import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder } from './policy/clinical.js';
+import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder, contentText } from './policy/clinical.js';
+import { guardInbound, recordInboundGuard, createInboundSeal, GUARDED_ORIGINS } from './inbound.js';
 /** The clinic's country (ISO alpha-2) for a clinical agent's referrals: its manifest `country:`, else CHANDRA_CLINIC_COUNTRY, else null. */
 export function clinicCountry(agent, env = process.env) {
   const c = String(agent?.country || agent?.clinic_country || env.CHANDRA_CLINIC_COUNTRY || '').trim().toUpperCase();
@@ -196,6 +197,7 @@ function ensureRunPrivacyColumns() {
 const runSubjectName = new Map();   // runId -> the subject as given (name / { name, aliases }), in memory only
 const threadSubjectName = new Map();   // threadId -> the same, so a later run on the thread keeps sealing the name
 const runSeals = new Map();         // runId -> phi seal session (stable placeholders across the run's calls)
+const runGuards = new Map();        // runId -> the inbound pipeline's outcome for the run's first message (round 23; no raw text)
 const inheritedPrivacy = new Map(); // delegated runId -> 'phi' | 'pii' from a private parent
 /** Is affect (server/affect/) on for this agent in this run? Never for a run that inherited privacy. */
 const affectOnFor = (agent, runId) => affectEnabled(agent, { privateRun: inheritedPrivacy.has(runId) });
@@ -1191,18 +1193,27 @@ async function driveRun(runId, depth = 0) {
   // decides the emergency numbers before the clinic's (clinical.js customerCountries); never text the model wrote
   const replyLang = { lang: sessionLang, country: clinical ? clinicCountry(agent) : undefined, ...(clinical ? patientContact(runId, run.thread_id) : {}) };
   if (clinical) warmEmergencyEmbedder();
-  if (clinical && !(run.steps > 0) && lastUserMsg?.content) {
+  // round 23 (ruling 1): a message that came in through the inbound pipeline (startGuardedRun) was triaged there, on its raw words,
+  // before it was stored sealed; that outcome decides here (for any agent: an emergency on a customer's line is answered with the
+  // emergency referral and raised to staff, and nothing else runs). Other runs on a clinical agent keep the triage below.
+  const guard = !(run.steps > 0) ? runGuards.get(runId) : null;
+  if (guard) runGuards.delete(runId);
+  if ((guard && (guard.emergency || (clinical && guard.advice))) || (!guard && clinical && !(run.steps > 0) && lastUserMsg?.content)) {
     // rules first; a local model judge when they are silent on a clinical-flavoured line (policy/clinical.js), sealed text only
     // round 11: the earlier turns of the thread are read too (the last three user turns, and each patient turn of a pasted transcript),
     // so an emergency said before the newest line, or inside one long message, is not missed; the thread's earlier messages come
     // oldest first, the newest user message not among them
-    let history = [];
-    try { history = db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND id < ? AND role IN ('user', 'assistant') AND content IS NOT NULL ORDER BY id DESC LIMIT 14").all(run.thread_id, lastUserMsg.id).reverse(); } catch (e) { console.error('fleet clinical history:', e.message); }
-    const chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent), history });
+    let chk;
+    if (guard) chk = { blocked: true, emergency: !!guard.emergency, rule: guard.rule || (guard.emergency ? 'inbound.emergency' : 'inbound.advice') };
+    else {
+      let history = [];
+      try { history = db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND id < ? AND role IN ('user', 'assistant') AND content IS NOT NULL ORDER BY id DESC LIMIT 14").all(run.thread_id, lastUserMsg.id).reverse(); } catch (e) { console.error('fleet clinical history:', e.message); }
+      chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent), history });
+    }
     if (chk.blocked) {
       noteClinicalBlock(runId, agent, 'inbound', chk.rule);
       // an emergency is answered with the emergency referral (911 / 988) and raised to staff, never a silent block
-      const lang = clinicalLanguage(lastUserMsg.content, replyLang);
+      const lang = guard ? guard.lang : clinicalLanguage(lastUserMsg.content, replyLang);
       if (chk.emergency) {
         noteRunEvent(runId, 'policy.clinical.emergency', { rule: chk.rule }, agent?.id);
         try { ledger.record('fleet.clinical_emergency', { agent: agent?.id, runId, rule: chk.rule }, 'fleet'); } catch (_) {}
@@ -1221,7 +1232,7 @@ async function driveRun(runId, depth = 0) {
         if (!alert) alert = getStaffAlerts().raise({ kind: 'clinical_emergency', priority: 'urgent', agentId: agent?.id, runId, threadId: run.thread_id, rule: chk.rule, lang, source: 'fleet' });
         broadcastFn('fleet', { type: 'emergency_referral', runId, agentId: agent?.id, threadId: run.thread_id, rule: chk.rule, priority: 'urgent', lang, alertId: alert?.id || null });
       }
-      addMsg(run.thread_id, runId, { role: 'assistant', content: chk.emergency ? emergencyReferralFor(lastUserMsg.content, replyLang) : referralFor(lastUserMsg.content, replyLang) });
+      addMsg(run.thread_id, runId, { role: 'assistant', content: guard?.reply || (chk.emergency ? emergencyReferralFor(lastUserMsg.content, replyLang) : referralFor(lastUserMsg.content, replyLang)) });
       setRun(runId, { status: 'done', steps: 1 });
       broadcastFn('fleet', { type: 'done', runId, status: 'done', policy: 'clinical' });
       return;
@@ -1580,6 +1591,29 @@ ${body.slice(0, 3000)}` });
 const runQueue = [];
 let queueProcessing = false;
 
+/**
+ * Round 23 (ruling 1): start a run on a customer's or patient's message through the ONE inbound pipeline (./inbound.js guardInbound:
+ * origin, emergency triage on the raw words, PHI sealing of the text and attachments, language) — the same function the support desk
+ * calls. The message is stored sealed; an emergency is answered with the emergency referral at the run's first step. Messages that
+ * are not customer words (an operator's, on a non-clinical agent) go straight to startRun. POST /api/fleet/runs and the phone use it.
+ * opts as startRun, plus attachments / images. → startRun's result plus `guard` (no text).
+ */
+export async function startGuardedRun(userId, agentId, message, threadId, opts = {}) {
+  const agent = getManifest(agentId);
+  if (!agent) throw new Error(`Unknown agent: ${agentId}`);
+  const subj = opts.subject != null && typeof opts.subject === 'object' ? opts.subject : null;
+  const origin = opts.untrustedInput ? 'relayed' : (subj && subj.id != null ? 'customer' : 'operator');
+  if (!GUARDED_ORIGINS.has(origin) && !isClinical(agent)) return startRun(userId, agentId, message, threadId, opts);
+  const seal = createInboundSeal({ subject: isPrivate(agent) ? (opts.subject ?? null) : null, clinical: agent.phiTerms || [] });
+  const g = await guardInbound({ text: typeof message === 'string' ? message : contentText(message), attachments: opts.attachments || [], images: opts.images || [], origin, db,
+    threadId: threadId || null, seal, contact: { customerCountry: subj?.country ?? null, phone: subj?.phone ?? null, address: subj?.address ?? null },
+    clinicCountry: clinicCountry(agent), clinical: isClinical(agent) });
+  const { attachments: _a, images: _i, ...rest } = opts;
+  const r = startRun(userId, agentId, message, threadId, { ...rest, guard: g });
+  recordInboundGuard(db, { route: opts.route || 'fleet', threadId: r.threadId, runId: r.runId }, g);
+  return { ...r, guard: { origin: g.origin, emergency: g.emergency, lang: g.lang, moneyAllowed: g.moneyAllowed, attachments: g.attachmentCount, attachmentsFailed: g.attachmentsFailed } };
+}
+
 export function startRun(userId, agentId, message, threadId, opts = {}) {
   const agent = getManifest(agentId);
   if (!agent) throw new Error(`Unknown agent: ${agentId}`);
@@ -1587,13 +1621,19 @@ export function startRun(userId, agentId, message, threadId, opts = {}) {
   if (model && !/^[\w.\-/]+(:[\w.\-]+)?$/.test(model)) throw new Error(`Not a model name: ${model.slice(0, 80)}`);
 
   const tid = threadId || randomUUID();
+  // round 23 (ruling 1): a message that went through the inbound pipeline (startGuardedRun) is stored SEALED: the customer's words and
+  // the text of their attachments as placeholders, never in clear
+  const g = opts.guard || null;
+  const stored = g && typeof message === 'string'
+    ? [g.sealedText, ...(g.attachments?.length ? [`[${g.attachmentCount} attachment(s), sealed]`, contentText(g.attachments)] : []), ...(g.attachmentsFailed ? [`[${g.attachmentsFailed} attachment(s) could not be processed and were not kept]`] : [])].filter(Boolean).join('\n')
+    : message;
   if (!threadId) {
-    // a private agent's thread is not titled with the person's own words (the title is listed everywhere)
+    // a private agent's thread is not titled with the person's own words (the title is listed everywhere); nor is a customer's
     db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(tid, userId || 'local', agentId, isPrivate(agent) ? `${agent.name || agentId} conversation` : message.slice(0, 100), now(), now());
+      .run(tid, userId || 'local', agentId, isPrivate(agent) || g ? `${agent.name || agentId} conversation` : message.slice(0, 100), now(), now());
   }
 
-  addMsg(tid, null, { role: 'user', content: message, origin: opts.untrustedInput ? 'relayed' : (opts.subject != null && typeof opts.subject === 'object' && opts.subject.id != null ? 'customer' : 'operator') });
+  addMsg(tid, null, { role: 'user', content: stored, origin: g ? g.origin : opts.untrustedInput ? 'relayed' : (opts.subject != null && typeof opts.subject === 'object' && opts.subject.id != null ? 'customer' : 'operator') });
 
   const runId = randomUUID();
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
@@ -1612,6 +1652,11 @@ export function startRun(userId, agentId, message, threadId, opts = {}) {
   if (!sKey && threadId) { try { sKey = db.prepare('SELECT subject FROM runs WHERE thread_id = ? AND subject IS NOT NULL ORDER BY created_at DESC LIMIT 1').get(threadId)?.subject || null; } catch (_) {} }
   if (sKey) { try { db.prepare('UPDATE runs SET subject = ? WHERE id = ?').run(sKey, runId); } catch (e) { console.error('fleet: run subject:', e.message); } }
   if (subject != null) { runSubjectName.set(runId, subject); threadSubjectName.set(tid, subject); trimMap(runSubjectName); trimMap(threadSubjectName); }
+  if (g) {
+    runGuards.set(runId, { emergency: g.emergency, advice: g.advice, rule: g.rule, reply: g.reply, lang: g.lang, origin: g.origin }); trimMap(runGuards, 500);
+    // a private agent's model calls use the same seal, so the placeholders the store holds are the ones the model sees
+    if (isPrivate(agent) && g.seal) { runSeals.set(runId, g.seal); trimMap(runSeals, 500); }
+  }
 
   // Phase D: resource-aware scheduling — queue runs when system is under pressure
   // opts.pinTools: tools this run must have in reach from its first step (the caller knows the question needs them —
@@ -2146,6 +2191,14 @@ export function queueDeskApproval({ userId = 'local', threadId, runId, tool, arg
   setRun(runId, { status: 'awaiting_approval' });
   broadcastFn('fleet', { type: 'approval_needed', approvalId, tool, source: DESK_AGENT_ID });
   return { approvalId };
+}
+/** Round 23 (ruling 2): an emergency on a desk ticket raises the same durable staff alert (row + signed receipt) and broadcast as a
+ *  clinical agent's emergency. */
+export function raiseDeskEmergency({ threadId, runId, rule = null, lang = null, ticketId = null } = {}) {
+  const alert = getStaffAlerts().raise({ kind: 'clinical_emergency', priority: 'urgent', agentId: DESK_AGENT_ID, runId, threadId, rule, lang, source: 'desk' });
+  try { ledger.record('fleet.clinical_emergency', { agent: DESK_AGENT_ID, runId, rule, ticketId }, 'fleet'); } catch (_) {}
+  broadcastFn('fleet', { type: 'emergency_referral', runId, agentId: DESK_AGENT_ID, threadId, rule, priority: 'urgent', lang, alertId: alert?.id || null, ticketId });
+  return alert;
 }
 /** Withdraw a desk card's pending approval (the customer withdrew or changed it): it can no longer be approved. */
 export function withdrawDeskApproval(approvalId, reason = 'withdrawn by the customer') {
