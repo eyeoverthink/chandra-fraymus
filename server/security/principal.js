@@ -24,12 +24,15 @@ const CONFUSABLE = new Map(Object.entries({
 }));
 /** The confusable skeleton of a name: what two different-looking-alike strings have in common. */
 // Round 26 (ruling 1): a capital I and a lower-case l look the same in most fonts ('dr.Iee' passed for a second person
-// next to 'dr.lee' because lower-casing first made the I an i). Capital I folds to l BEFORE the case fold; 0/O, 1/l
-// and rn/m fold below.
+// next to 'dr.lee' because lower-casing first made the I an i). Capital I (and its Greek and Cyrillic twins) folds to l
+// before the case fold, and i to l after it; 0/O, 1/l and rn/m fold below.
 export function nameSkeleton(by) {
   let s = String(by ?? '').replace(IGNORABLE, '').normalize('NFKC').replace(IGNORABLE, '').replace(/[IΙІӀ]/g, 'l').toLowerCase();
   s = s.normalize('NFD').replace(/[\u0300-\u036f]/g, '');                         // accents: 'alicé' reads as 'alice'
   s = [...s].map(ch => CONFUSABLE.get(ch) ?? ch).join('');
+  // round 26: i, I and l are one letter here, so 'ALICE', 'alice' and 'aIice' agree (folding only capital I to l
+  // would split 'ALICE' from 'alice')
+  s = s.replace(/i/g, 'l');
   return s.replace(/rn/g, 'm').replace(/vv/g, 'w').replace(/cl/g, 'd').trim().replace(/[\s_-]+/g, ' ');
 }
 const SHARED_SKELETONS = new Set([...SHARED_IDS].map(nameSkeleton));
