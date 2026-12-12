@@ -545,7 +545,9 @@ export function scanRepo(root, opts = {}) {
   coverage.inventoryHashPrefix = INVENTORY_HASH_PREFIX;
   coverage.options = scanOptionsOf(opts);
   coverage.optionsHash = optionsHashOf(coverage.options, publicData.tables, publicEntries.entries.map(d => d.id));
-  coverage.publicEntries = publicEntries.entries.map(d => ({ ...d, matched: authEntries.filter(e => e.declared?.id === d.id).length }));
+  // round 26 (ruling 2): each declaration carries the code hash of the entries it covers (their resolved handlers and
+  // middleware chains); an approval holds the hash it was given for, and a different one resets it
+  coverage.publicEntries = publicEntries.entries.map(d => { const covered = authEntries.filter(e => e.declared?.id === d.id); return { ...d, matched: covered.length, bind: covered.length ? publicEntryBind(covered) : null }; });
   coverage.publicData = { file: PUBLIC_DATA_FILE, tables: publicData.tables, found: publicData.found, ...(publicData.error ? { error: publicData.error } : {}) };
   coverage.partialScan = partialScanReasons(opts, { timedOut, fileLimit: skipStats.byReason?.['file limit reached'] || 0, budget });
   coverage.hashedFiles = listed.all.length;
@@ -561,8 +563,9 @@ export function scanRepo(root, opts = {}) {
   if (authUnknown.length) notes.unshift(`auth unknown: ${authUnknown.length} endpoint(s) are reached through a mount the scanner could not resolve (${authUnknown.slice(0, 3).map(u => `${u.method} ${u.path} at ${u.file}:${u.line}: ${u.why}`).join('; ')}${authUnknown.length > 3 ? '; ...' : ''}): access control there is not assessed`);
   if (coverage.codeTotal && coverage.codeAnalysed < coverage.codeTotal) notes.unshift(`coverage: ${coverage.codeAnalysed} of ${coverage.codeTotal} code files analysed (${Object.entries(coverage.byLanguage).filter(([, v]) => v.skipped && CODE_LANGS.has(v.lang)).map(([k, v]) => `${k}: ${v.skipped} not analysed${v.supported ? '' : ', language unsupported'}`).join('; ')}): a clean result covers only what was read`);
   const stats = { root: abs, filesScanned: analysed, likelySafe: likely, filesSkipped, failures, ms: ended - started, dependencies: depsInfo.packages ?? null, advisorySnapshot: depsInfo.snapshot ?? null, semgrep: semgrepInfo };
-  const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped });
-  return { findings, scannedFiles, sinkSites: [...sinkSites], skipped, counts, byRule, stats, coverage, history: history ? { ran: history.ran, found: history.findings.length } : null, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes, coverage) };
+  const { entryResults, entryCounts } = entryResultsOf(authEntries, findings);
+  const sarif = toSarif(findings, { root: abs, version: SCANNER_VERSION, startedAt, endedAt: new Date(ended).toISOString(), notes, extraRuns, skipped, entries: entryResults });
+  return { findings, scannedFiles, sinkSites: [...sinkSites], skipped, counts, entryCounts, entryResults, byRule, stats, coverage, history: history ? { ran: history.ran, found: history.findings.length } : null, notes, sarif, summary: summarize(findings, counts, byRule, stats, notes, coverage, entryResults) };
 }
 
 const HASH_FULL_MAX = 32 * 1024 * 1024;
@@ -657,6 +660,8 @@ export function readPublicEntries(abs) {
   }
   return { entries, errors };
 }
+/** Round 26 (ruling 2): the code hash of the entries a declaration covers (each entry's `bind`, with its place). */
+export const publicEntryBind = (entries) => createHash('sha256').update(`chandra-public-entry-bind/1\n${entries.map(e => `${e.file}\u0000${e.method}\u0000${e.path}\u0000${e.bind || 'unbound'}`).sort().join('\n')}`).digest('hex').slice(0, 24);
 const declPath = (p) => String(p || '').replace(/\/+$/, '').toLowerCase() || '/';
 /**
  * Mark the inventory entries a declaration names (same method, same path). Only an entry that is a gap or unknown for
@@ -749,9 +754,38 @@ export function coverageOf(analysedFiles, skipped) {
   return { byLanguage, codeAnalysed, codeTotal, ratio: codeTotal ? Math.round((codeAnalysed / codeTotal) * 1000) / 1000 : null };
 }
 
-export function summarize(findings, counts, byRule, stats, notes = [], coverage = null) {
+// ── round 26 (ruling 3): entry points that are not cleared are results of their own ─────────────────────────────────
+// An entry that is a gap (with no finding of its own at that line), authz-unknown, unknown or unmodelled is a SARIF
+// result (chandra/entry-*), with a level and its HIPAA tags, and counts toward the CLI's --fail-on. They are not main
+// findings: the findings list and its counts are unchanged.
+const ENTRY_RESULT = {
+  gap: { ruleId: 'chandra/entry-gap', severity: 'high', what: 'a gap: protected data with no gate that always runs, or a role, tenant or identity problem' },
+  'authz-unknown': { ruleId: 'chandra/entry-authz-unknown', severity: 'high', what: 'authz-unknown: a signed-in caller names a record by id and nothing ties it to the caller, so authorization was not assessed' },
+  unknown: { ruleId: 'chandra/entry-unassessed', severity: 'medium', what: 'unknown: the scanner could not tell whether a gate covers it, so access control was not assessed' },
+  unmodelled: { ruleId: 'chandra/entry-unassessed', severity: 'medium', what: 'unmodelled: a way in the scanner recognises but has no model for, so access control was not assessed' },
+};
+export function entryResultsOf(entries, findings) {
+  const findingAt = new Set((findings || []).filter(f => f.tier !== 'likely-safe').map(f => `${f.file}:${f.line}`));
+  const entryResults = [];
+  for (const e of entries || []) {
+    const spec = ENTRY_RESULT[e.state]; if (!spec) continue;
+    if (e.state === 'gap' && findingAt.has(`${e.file}:${e.line}`)) continue;            // its finding is the result
+    const name = e.label || [e.kind, e.method, e.path].filter(Boolean).join(' ');
+    entryResults.push({ ruleId: spec.ruleId, severity: spec.severity, state: e.state, file: e.file, line: e.line, message: `${name} is ${spec.what}: ${String(e.why || '').slice(0, 300)}`, snippet: '' });
+  }
+  const entryCounts = Object.fromEntries(SEVERITY_ORDER.map(s => [s, 0]));
+  for (const r of entryResults) entryCounts[r.severity]++;
+  return { entryResults, entryCounts };
+}
+
+export function summarize(findings, counts, byRule, stats, notes = [], coverage = null, entryResults = []) {
   const lines = [];
   lines.push(`security.scan: ${findings.length} finding(s) in ${stats.filesScanned} file(s), ${stats.ms} ms${stats.likelySafe ? ` (${stats.likelySafe} of them likely safe, listed last)` : ''}`);
+  if (entryResults.length) {
+    const by = entryResults.reduce((m, r) => { m[r.state] = (m[r.state] || 0) + 1; return m; }, {});
+    lines.push(`entry points not cleared: ${Object.entries(by).map(([k, v]) => `${v} ${k}`).join(', ')} (each a SARIF result; counted by --fail-on)`);
+    for (const r of entryResults.slice(0, 5)) lines.push(`  [${r.state}] ${r.file}:${r.line} ${r.message.slice(0, 160)}`);
+  }
   if (coverage?.codeTotal && coverage.codeAnalysed < coverage.codeTotal) lines.push(`coverage: ${coverage.codeAnalysed} of ${coverage.codeTotal} code files analysed; findings and "no findings" cover only those`);
   lines.push(SEVERITY_ORDER.map(s => `${s} ${counts[s]}`).join('  |  '));
   const top = Object.entries(byRule).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([k, v]) => `${k} x${v}`);
