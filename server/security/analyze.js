@@ -1800,8 +1800,12 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   // credential check makes it gated; patient data with no check is a gap (a finding); anything else is unmodelled.
   let apiHandled = false;
   if (/(?:^|\/)(?:api|functions)\//.test(relPath) && !/(?:^|\/)app\/(?:[^/]+\/)*route\.[cm]?[jt]sx?$/.test(relPath) && !/(?:^|\/)_[^/]*$/.test(relPath)) {
-    const dm = /\bexport\s+default\b|\bmodule\.exports\s*=(?!=)/.exec(flat);
-    if (dm && !mask[dm.index]) {
+    const dm = /\bexport\s+default\b(?!\s*\{)|\bmodule\.exports\s*=(?!=)(?!\s*\{)/.exec(flat);
+    const exprM0 = dm ? flat.slice(dm.index + dm[0].length, dm.index + dm[0].length + 120).match(/^\s*([A-Za-z_$][\w$]*)\s*;?\s*(?:$|\n)/) : null;
+    const dd0 = dm ? (model.defs?.get('<default>') || []).find(d => d.file === relPath && d.body != null) || (exprM0 ? defOf(exprM0[1]) : null) : null;
+    // a library's api/ helper is not an endpoint: the default export must take a request (req, request, event, ctx ...)
+    const handlerish = !dd0 || dd0.params == null || /\b(?:req|request|res|response|event|evt|ctx|context|c)\b|\{|:\s*(?:Request|NextApiRequest|NextRequest|VercelRequest|HandlerEvent|IncomingMessage)\b/i.test(String(dd0.params));
+    if (dm && !mask[dm.index] && handlerish) {
       apiHandled = true;
       const urlPath = '/' + relPath.replace(/^(?:.*?\/)?(?:pages\/)?((?:netlify\/)?(?:api|functions)\/.*)$/, '$1').replace(/\.[cm]?[jt]sx?$/, '').replace(/\/index$/, '');
       const exprM = flat.slice(dm.index + dm[0].length, dm.index + dm[0].length + 120).match(/^\s*([A-Za-z_$][\w$]*)\s*;?\s*(?:$|\n)/);
