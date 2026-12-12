@@ -27,6 +27,7 @@ export function dynamicRowLine(d) {
   return `Dynamic run ${d.runId} by ${d.by || 'unknown'} on ${when}: ${c['verified-refused'] || 0} verified refused, ${c['verified-open'] || 0} verified open, ${c['public-by-design'] || 0} public by design, ${c.inconclusive || 0} inconclusive, ${c['not-probed'] || 0} not probed. Bound to code ${String(d.codeHash || '').slice(0, 12)}, image ${String(d.image || '').slice(7, 19)}, fixtures ${String(d.fixtureHash || '').slice(0, 12)}.${d.allVerified ? ' Every route was verified refused or public by design.' : ''}`;
 }
 
+export const MIN_DYNAMIC_REASON = 20;
 export const dynamicRunBody = (root, reason, s) => ({ root, reason: String(reason || '').trim(), scanId: s?.scanId ?? null, codeHash: s?.codeHash ?? null });
 export const dynamicRunHeaders = (token) => ({ authorization: `Bearer ${String(token || '').trim()}` });
-export const canRunDynamic = ({ token, reason, scanId }) => !!(String(token || '').trim() && String(reason || '').replace(/\s+/g, '').length >= 20 && scanId);
+export const canRunDynamic = ({ token, reason, scanId }) => !!(String(token || '').trim() && String(reason || '').replace(/\s+/g, '').length >= MIN_DYNAMIC_REASON && scanId);

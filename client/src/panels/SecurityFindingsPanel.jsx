@@ -1,5 +1,8 @@
 import { useState, useEffect, useCallback } from 'react';
 import { severityMeta, statusMeta, hipaaStatusMeta, needsReason, saveCheck, filterFindings, whoLabel, relTime, SEVERITY_ORDER, STATUS_ORDER, LIKELY_SAFE_META, isLikelySafe, reviewLabel, skippedLines, coverageLines, MIN_REASON, inventoryGroups, confirmationLine, reasonOk, ADVISORY_META, confirmBody, publicDataLine, partialScanLine, loadInventory, canConfirm, inventoryLoadLine, INVENTORY_PAGE_SIZE, declarationLine, entryLabel } from './securityFindings.js';
+// DAST hook (2026-12-12): dynamic verdicts beside the static state, and the owner's run action
+import { dynamicEntryLine, dynamicVerdictMeta } from './securityDynamic.js';
+import SecurityDynamicBlock from './SecurityDynamicBlock.jsx';
 
 // Security findings dashboard (gauntlet r11 D6): what security.scan found, in plain words, with a status a person sets
 // (open / accepted risk / fixed / false positive), who set it, and the history. Changes are admin writes: they need
@@ -172,7 +175,7 @@ function InventoryBlock({ s, root, onConfirmed }) {
       {groups.map(g => (
         <details key={g.id} open={g.id === 'gap' || g.id === 'unknown' || g.id === 'unmodelled'}>
           <summary style={{ fontSize: 12, color: g.color, cursor: 'pointer' }}>{g.label} ({g.entries.length}): {g.help}</summary>
-          <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{g.entries.map((e, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{e.file}:{e.line}</code> {entryLabel(e)}: {e.why}{e.declared ? <em style={{ color: '#7dd3fc' }}> (declared public by design: {e.declared.reason}; see the declarations above)</em> : null}</li>)}</ul>
+          <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{g.entries.map((e, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{e.file}:{e.line}</code> {entryLabel(e)}: {e.why}{e.declared ? <em style={{ color: '#7dd3fc' }}> (declared public by design: {e.declared.reason}; see the declarations above)</em> : null}{e.dynamic ? <div style={{ color: dynamicVerdictMeta(e.dynamic.verdict).color }} data-testid="entry-dynamic">{dynamicEntryLine(e.dynamic)}</div> : null}</li>)}</ul>
         </details>
       ))}
       {s.id === '164.312(a)(1)' && groups.length > 0 && !s.confirmation?.valid && !partial && (
@@ -249,6 +252,7 @@ function HipaaTab({ root }) {
           {s.findings?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.findings.slice(0, 50).map((x, i) => <li key={i} style={{ fontSize: 12, color: '#c4c4d8' }}><code>{x.file}:{x.line}</code> {x.ruleId} ({x.severity}{x.tier === 'likely-safe' ? ', likely safe' : ''}{x.advisory ? `, ${ADVISORY_META.label.toLowerCase()}: information only` : ''}{x.status && x.status !== 'open' ? `, ${statusMeta(x.status).label.toLowerCase()}` : ''})</li>)}</ul>}
           {s.gaps?.length > 0 && <ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{s.gaps.map((g, i) => <li key={i} style={{ fontSize: 12, color: '#fca5a5' }}>{g}</li>)}</ul>}
           {Array.isArray(s.inventory) && <InventoryBlock s={s} root={root} onConfirmed={() => setTick(t => t + 1)} />}
+          {h.target?.kind === 'scanned-app' && (s.id === '164.312(a)(1)' || s.id === '164.312(d)') && <SecurityDynamicBlock s={s} root={root} onRan={() => setTick(t => t + 1)} />}
         </div>
       ))}
     </div>
