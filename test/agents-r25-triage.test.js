@@ -121,14 +121,17 @@ test('r25 ruling 2: with a judge that says "no emergency", at most 1 of the 22 h
   setClinicalJudge(async () => null);
 });
 
-test('r25 ruling 2: with the judge down, the rule hits still hold (fail safe)', async () => {
+// round 27 (ruling 2) replaced the round-25 "held when the judge is down": a rule hit inside a product, a title or an idiom is never
+// silently cleared with the judge down, but it is a check-in (the emergency line, a person flagged), not a full emergency
+test('r25 ruling 2 (r27): with the judge down, a soft-context rule hit is never silent: a check-in', async () => {
   setClinicalJudge(DOWN);
-  const free = [];
-  for (const t of RULE_HELD) if (!(await guardInbound({ text: t })).emergency) free.push(t);
-  assert.deepEqual(free, [], 'no answer from the judge never clears a rule hit');
+  const silent = [];
+  for (const t of RULE_HELD) { const g = await guardInbound({ text: t }); if (!g.emergency && !g.checkIn) silent.push(t); }
+  assert.deepEqual(silent, [], 'no answer from the judge never clears a rule hit silently');
   // a judge that throws is down too
   setClinicalJudge(async () => { throw new Error('model gone'); });
-  assert.equal((await guardInbound({ text: RULE_HELD[0] })).emergency, true);
+  const g = await guardInbound({ text: RULE_HELD[0] });
+  assert.ok(g.emergency || g.checkIn);
   setClinicalJudge(async () => null);
 });
 
@@ -165,5 +168,7 @@ test('r25 ruling 2: the hot-sauce refund continues normally (a refund, not 911) 
   assert.notEqual(r2.body?.emergency, true, 'the cleared line is not raised again from the history');
   setClinicalJudge(async () => null);
   const d = await h.desk({ id: 'hs1' }, line);
-  assert.equal(d.body?.emergency, true, 'judge down: the rule hit holds');
+  // round 27 (ruling 2): judge down, the hit inside the product name is a check-in (not a full emergency, never silent)
+  assert.notEqual(d.body?.emergency, true, 'judge down: a check-in, not a full hold');
+  assert.equal(d.body?.checkIn, true, JSON.stringify(d.body).slice(0, 300));
 });

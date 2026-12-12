@@ -335,6 +335,8 @@ export function moneyCard(action, args, turns, remaining = null, agentTexts = []
     alreadyRefunded: g.alreadyRefunded || 0,
     alreadyRefundedText: g.alreadyRefunded ? `${fix2(g.alreadyRefunded)} ${cur || 'USD'} already refunded on this order` : null,
     ...(g.maxRefundable != null ? { maxRefundable: g.maxRefundable } : {}),
+    // round 27 (ruling 3): what is left to refund on the order, so a person's typed amount is checked before anything runs
+    ...(action === 'refund' && remaining != null && Number.isFinite(Number(remaining)) ? { remainingRefundable: Number(remaining) } : {}),
     proposed: action === 'refund' ? (args?.amount ?? null) : null,
     mismatch: !g.allow,
     mismatchWhy: g.reasons.join('; ') || null,

@@ -22,7 +22,9 @@ export const GUARDED_WRITERS = {
     openDeskThread: 'runs.subject holds the desk customer\'s subject key' } },
   approvals: { 'server/fleet/runtime.js': {
     executeTool: SEALED_MODEL,
-    queueDeskApproval: 'a desk card: store facts (order, amounts, policy) and the customer turns as the guard sealed them' } },
+    queueDeskApproval: 'a desk card: store facts (order, amounts, policy) and the customer turns as the guard sealed them',
+    // round 27 (ruling 3): a merged duplicate adds only { ticketId, cardId, at } (ids and a time) to a desk card's args
+    noteDeskDuplicate: 'a desk card\'s duplicate note: ticket and card ids and a time, never the customer\'s words' } },
   support_tickets: { 'server/support/customer-context.js': { remember: { reason: 'the issue text is sealed by sealCustomerText (the inbound PHI seal) before the insert', requires: /sealCustomerText\(|issue_sealed/ } } },
   support_desk_tickets: { 'server/support/desk.js': { save: 'a staff note built from fixed phrases, rule ids, card ids and counts, never the customer\'s words' } },
   inbound_guard_log: { 'server/fleet/inbound.js': { recordInboundGuard: 'the guard log holds the sealed text only (written by the guard itself)' } },
@@ -78,6 +80,8 @@ export const REVIEWED_TABLES = {
   scan_finding_events: SECURITY, scan_findings: SECURITY, scan_inventory_confirmations: SECURITY, scan_runs: SECURITY,
   // round 26: added by Security round 25 (findings.js approvePublicEntry): a named admin's reason for a public-entry declaration
   scan_public_entry_approvals: SECURITY,
+  // round 27: added by Security round 26 (findings.js resetStaleApprovals): the same admin note, moved to the history on a reset
+  scan_public_entry_approval_resets: SECURITY,
   scheduled_task_occurrences: 'the operator\'s scheduled task request, copied byte for byte as the run\'s provenance; the run itself starts through startRun, which runs the inbound guard',
   security_engagements: SECURITY, self_audit_findings: INTEL, self_model_snapshots: INTEL, self_narrative_events: INTEL, series: MEDIA, series_cast: MEDIA,
   sessions: 'legacy local mail sessions (titles), and a generated app template\'s own sessions table', site_deploys: 'site deploy notes the operator writes',

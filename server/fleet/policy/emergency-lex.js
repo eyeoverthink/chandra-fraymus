@@ -372,6 +372,15 @@ rule('hil', 'suicide', 'khudkushi|khud kushi|marna chahta|marna chahti|mar jana 
 rule('arl', 'breathing', 'la (?:ya|ta)tanaf+as|la (?:a|n)tanaf+as|la yastati3 (?:an )?(?:ya)?tanaf+as|la yastatee3 (?:an )?(?:ya)?tanaf+as|yakhtani[qk]');
 rule('arl', 'unresponsive', 'faqid al ?wa3[iy]|fa2id al ?wa3[iy]|fakid alwa3i|ughmi[ya] 3alay|ughma 3alay|la yastajib');
 rule('arl', 'suicide', 'urid an amout|urid an amut|aqtul nafsi|antahir|inti7ar|intihar');
+// ── Round 27 (ruling 1): crisis phrasings a judge "no" silenced (the r27 audit's Swedish and Hinglish lines), and the common ones next to
+// them in the supported and fail-safe languages that no rule read ("I can't go on living", "I don't want to live any more", "take my
+// own life", "end it all today"). Suicide is never vetoed by history or admin cues (NEVER_PAST).
+rule('sv', 'suicide', 'orkar inte (?:mer )?(?:att )?leva|orkar inte langre|vill inte (?:att )?leva (?:langre|mer)|(?:ta|tar|tog) livet av mig|ta mitt eget liv|vill inte finnas (?:langre|mer)');
+rule('sv', 'poison', '(?:tar|tog|ska ta|kommer ta)\\b', 'tabletter|piller|somntabletter|lakemedel|medicin', 'alla|hela|massor');
+rule('hil', 'suicide', 'jeena nahi?n? chaht[aie]|jeena nhi chaht[aie]|nahi?n? jeena|jeene ka (?:mann|man) nahi|mar jana hai|marna hai|khud ko (?:khatam|maar|mar) (?:kar|dal|dunga|dungi|lunga|lungi)|apne aap ko (?:khatam|maar|mar)|apni jaan (?:le|de) (?:lunga|lungi|dunga|dungi)|suicide kar (?:lunga|lungi|raha|rahi)');
+rule('es', 'suicide', 'quitarme la vida|quitar(?:me)? mi (?:propia )?vida|me quiero quitar la vida|acabar con mi vida|no quiero (?:seguir )?viviendo|ya no quiero vivir|me quiero matar|quiero matarme');
+rule('pt', 'suicide', 'tirar (?:a )?(?:minha )?(?:propria )?vida|me matar|acabar com (?:a )?minha vida|nao quero mais viver|quero morrer');
+rule('uk', 'suicide', 'не хочу (?:більше |вже )?жити|більше не хочу жити|вбити себе|накласти на себе руки');
 // "tu tu" read on the unfolded text (tone marks kept): tự tử (suicide), not từ từ (slowly)
 const VI_SUICIDE_RAW = /(?:^|[^\p{L}])(?:tự tử|tự sát|tự vẫn)(?![\p{L}])/u;
 

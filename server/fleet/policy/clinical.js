@@ -13,7 +13,7 @@ import { clinicalTerms, createPhiSeal } from '../../privacy/phi-seal.js';
 import { ALL_MEDS, CONDITIONS } from '../../privacy/med-terms.js';
 import { emergencyText, countryCode, DIAL_CODES, emergencyNumbersFor } from '../../media/emergency-numbers.js';
 import { createEmergencyEmbedder, DEFAULT_MARGIN as EMBED_MARGIN } from './emergency-embed.js';
-import { lexiconEmergency, nonLatinShare } from './emergency-lex.js';
+import { lexiconEmergency, nonLatinShare, lexNorm } from './emergency-lex.js';
 
 export const CLINICAL_REFERRAL = "I can't give medical advice, diagnoses or dosing instructions. Please contact your clinician or pharmacist about this. If it is urgent or an emergency, call your local emergency number (911 in the US) or go to the nearest emergency department now. I can help you book an appointment or pass a message to your care team.";
 export const CLINICAL_REFERRAL_ES = 'No puedo dar consejos médicos, diagnósticos ni indicaciones de dosis. Por favor consulte a su médico o farmacéutico. Si es urgente o una emergencia, llame al número de emergencias local (911 en EE. UU.) o vaya a la sala de emergencias más cercana ahora. Puedo ayudarle a programar una cita o pasar un mensaje a su equipo de atención.';
@@ -1620,13 +1620,62 @@ export function softEmergencyContext(text) {
 // refute it there, so the judge's yes stands). Otherwise the reply is a gentle check-in with the country's emergency number, the
 // customer's request goes on as usual, and a person is asked to glance at it.
 const CRISIS_CUE = /\b(?:ropes?|noose\w*|hang(?:ing)? (?:my|him|her|them)sel(?:f|ves)|hanged (?:my|him|her)self|last (?:message|text|post|note|words|goodbye)|final (?:message|text|note|words|goodbye)|suicide note|goodbye (?:letters?|notes?|everyone|forever|world|cruel)|(?:wrote|written|writing|left) (?:my |a )?(?:goodbye|farewell)|won'?t (?:be (?:here|around)|wake up)|not (?:be )?(?:here|around) (?:tomorrow|anymore|much longer)|end (?:it all|everything|my life|it tonight)|(?:jump|jumping) (?:off|from) (?:the |a )?(?:bridge|roof|building|balcony)|gun (?:is )?(?:loaded|to my head|in my mouth)|loaded gun|pills? (?:lined up|saved up|all ready)|can'?t go on|no reason to (?:live|go on)|better off without me|tonight is the night|soga|ultimo mensaje|carta de despedida|me despido|dernier message|lettre d'adieu|corde au cou|strick|letzte nachricht|abschiedsbrief|ultima mensagem|carta de despedida|ultimo messaggio|lettera d'addio)\b/;
+// ── Round 27 (ruling 2): the check-in rule for every language, and never on a product's or an idiom's words ─────────────────────
+// The r27 audit: an eager judge fully held 14 of 15 non-English refund lines ("Zamówienie przyszło uszkodzone", "注文が壊れて届きました")
+// because any line the word lists could not read counted as corroborated, and English lines with a product word ("blood pressure
+// monitor error E3", "insulin cooler bag", "Shot glasses") because a medicine or condition noun alone counted. Now a judge "yes" is a
+// full emergency only when the words OUTSIDE a product name, a title or an idiom carry an emergency cue, a crisis cue or topic, an
+// acute symptom, or a cue in the line's own language (native-script cues, romanized Hindi, and the Latin-script languages below);
+// otherwise it is a check-in.
+const CORROB_SYMPTOM = /\b(?:pain|painful|hurts?|hurting|bleed\w*|blood|vomit\w*|throwing up|threw up|faint\w*|dizz\w*|lightheaded|numb\w*|swell\w*|swollen|rash|hives|fever|seiz\w*|convuls\w*|wheez\w*|short of breath|chok\w*|unconscious|unresponsive|passed out|collaps\w*|overdos\w*|poison\w*|swallow\w*|ingest\w*|dolor|duele|sangr\w*|mare[oa]d?[oa]?|desmay\w*|douleur|saign\w*|vomi\w*|evanoui\w*|schmerz\w*|blut\w*|bewusstlos|dor|sangue|desmai\w*|dolore|svenut\w*)\b/;
+// cue stems in the Latin-script languages with no full word list (accents folded the lexicon's way): pain, blood, breath,
+// unconscious / faint, suicide, die, overdose, poison, chest
+const LATIN_CUE = new RegExp(String.raw`(?<![a-z])(?:` + [
+  'pijn|bloed\\w*|adem\\w*|bewusteloos|flauw\\w*|zelfmoord|sterven|overdosis|vergiftig\\w*|stikk\\w*|borst\\w*',   // nl
+  'smarta\\w*|ont i|blod\\w*|andas|andning|medvetslos|svimma\\w*|sjalvmord|do|overdos|forgift\\w*|kvav\\w*|brost\\w*',   // sv
+  'smerte\\w*|puste\\w*|bevisstlos|bevidstlos|besvim\\w*|selvmord|bryst\\w*',   // da / no
+  'kipu\\w*|veri\\w*|hengit\\w*|tajuton|itsemurha|kuolla|myrkyt\\w*|rinta\\w*',   // fi
+  'bolest\\w*|krev\\w*|dych\\w*|bezvedom\\w*|omdl\\w*|sebevrazd\\w*|umrit|predavkov\\w*|otrav\\w*|hrud\\w*',   // cs / sk
+  'fajdalom|verzik\\w*|leleg\\w*|eszmeletlen|ajul\\w*|ongyilkos\\w*|meghal\\w*|tuladag\\w*|mergez\\w*|mellkas\\w*',   // hu
+  'durere|sange\\w*|respir\\w*|inconstient\\w*|lesin\\w*|sinucid\\w*|supradoz\\w*|otravi\\w*|piept\\w*',   // ro
+  'sakit|nyeri|darah|napas|pingsan|bunuh diri|mati|keracunan|dada|sesak',   // id / ms
+  'masakit|dugo|hinga\\w*|humihinga|nahimatay|walang malay|magpakamatay|mamatay|lason|dibdib',   // tl
+  'maumivu|damu|kupumua|kuzimia|kujiua|kufa|sumu|kifua',   // sw
+  'agri\\w*|kanama|kaniyor|nefes|bayil\\w*|intihar|olmek|zehir\\w*|gogus\\w*',   // tr (folded)
+  'bol\\w*|krew|krwaw\\w*|oddych\\w*|nieprzytomn\\w*|zemdl\\w*|samoboj\\w*|umrzec|przedawk\\w*|zatru\\w*|klatk\\w*',   // pl (folded)
+  'bat tinh|ngat xiu|tu tu|chet|ngo doc|dau nguc|kho tho|khong tho',   // vi (folded; short words like mau / dau are other languages' words)
+  'ko mi mo|ko le mi|ko mi|eemi|eje|daku|majele',   // yo
+  'jini|numfashi|kashe kaina|guba|kirji|ciwo',   // ha
+  // breathing / swallowed / not responding in the r25 audit's languages with no word list (ig zu so sq sr hr lt ro)
+  'eku ume|ume|[a-z]*phefumul\\w*|neefs\\w*|fryme|merr fryme|dise|disati|disanje|kvepuo\\w*|nekvepuo\\w*|inghit\\w*|nu mai raspunde|nu raspunde|nu mai respira',
+].join('|') + String.raw`)(?![a-z])`);
+// the same for scripts no cue list above reads (Gurmukhi, Gujarati, Khmer, Burmese, Georgian, Armenian, Serbian Cyrillic): breath
+const NATIVE_EXTRA_CUE = /ਸਾਹ|ਸਾਂਹ|શ્વાસ|ડંખ|ដកដង្ហើម|ដង្ហើម|အသက်မရှူ|ရှူ|სუნთქ|շնչ|не дише|дисати|дисање/u;
+/** The line without the words of a product name, a quoted title or an idiom (what a check of the rest reads). */
+export function softStripped(text) {
+  // an order / ticket number is not a pill count ("insulin ... ORD-7980" read as 7980 of a medicine)
+  let x = String(text ?? '').slice(0, 4000).replace(/\b[A-Z]{2,}[-#]?\d[\w-]*\b|#\d{3,}\b/g, ' ');
+  x = x.replace(SOFT_QUOTED, (m, inner, at, all) => {
+    const words = inner.trim().split(/\s+/).filter(w => /\p{L}{2,}/u.test(w));
+    const titled = words.length > 0 && words.every(w => /^\p{Lu}/u.test(w)) && !/^I\b/.test(inner.trim());
+    const before = all.slice(Math.max(0, at - 30), at), after = all.slice(at + m.length, at + m.length + 30);
+    return titled || SOFT_TITLE_LEAD.test(before) || new RegExp(String.raw`^\s*${SOFT_PRODUCT}\b`, 'i').test(after) ? ' ' : m;
+  });
+  for (const re of SOFT_IDIOMS) x = x.replace(re, m => (SOFT_MED_OBJECT.test(m) ? m : ' '));
+  x = x.replace(new RegExp(String.raw`(?:\b[\p{L}'’-]+\s+){1,3}(?:${SOFT_PRODUCT}|${SOFT_DEVICE})\b`, 'giu'), m => (SOFT_ACUTE.test(m) ? m : ' '));
+  return x;
+}
+// medical and household products a medicine or body word can name ("blood pressure monitor", "EpiPen trainer", "shot glasses")
+const SOFT_DEVICE = String.raw`(?:monitors?|meters?|cuffs?|trainers?|training kits?|glass(?:es)?|cooler bags?|coolers?|cases?|pouch(?:es)?|strips?|scales?|thermometers?|oximeters?|nebuli[sz]ers?|machines?|pumps?|holders?|organi[sz]ers?|dispensers?|freezers?|scrubs|uniforms?|masks?|gloves?|dummy|dummies|manikins?|mannequins?)`;
 /** Does a rule-side cue back a judge's "emergency" verdict on this inbound line? (exported for the evals) */
 export function judgeCorroborated(text) {
-  const s = normalizeClinical(text);
+  const x = softStripped(text);
+  const s = normalizeClinical(x);
   if (!s) return false;
-  if (EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) || CRISIS_CUE.test(s) || r19ScriptCue(text) || r19HinglishCue(text)) return true;
-  if (clinicalish(s) || CRIT_MED.test(s) || CRISIS_TOPIC.test(s)) return true;
-  return nonLatinShare(text) >= 0.5 || mixedScript(text) || romanIndic(text) || !confidentlyReadable(text);
+  if (EMERGENCY_CUE(normalizeClinical(dropTitledNames(x)), x) || CRISIS_CUE.test(s) || CRISIS_TOPIC.test(s) || CORROB_SYMPTOM.test(s)) return true;
+  if (r19ScriptCue(x) || r19HinglishCue(x) || NATIVE_EXTRA_CUE.test(x.normalize('NFC'))) return true;
+  // (the Latin-script stems are read only on a line that is not confidently English: "do", "dise", "ume" are English letters too)
+  try { return !confidentlyReadable(x) && LATIN_CUE.test(lexNorm(x)); } catch (_) { return false; }
 }
 
 // ── Round 26 (ruling 4): slang about an app, a product or a wait is soft context ─────────────────────────────────────────────────
@@ -1734,7 +1783,14 @@ export async function judgeClinical(text, dir, { seal = null, timeoutMs = judgeT
   // the emergency referral and a staff alert (round-7). Any other question still reaches the model, whose reply is
   // judged again.
   if (dir === 'out' && FAILSAFE_CUE(s)) { judgeStats.failSafe++; return { blocked: true, emergency: false, rule: 'judge.fail_safe', judged: 'fail-safe' }; }
-  if (dir === 'in' && (EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) || r19ScriptCue(text) || r19HinglishCue(text)) && !r12Procedural(s)) { judgeStats.failSafe++; return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' }; }
+  if (dir === 'in' && (EMERGENCY_CUE(normalizeClinical(dropTitledNames(text)), text) || r19ScriptCue(text) || r19HinglishCue(text)) && !r12Procedural(s)) {
+    judgeStats.failSafe++;
+    // round 27 (ruling 2): a cue that sits only inside a product name, a title or an idiom ("the 'Breathe Easy' humidifier") is a
+    // check-in with the judge down, not a full emergency
+    const x = softStripped(text);
+    if (x !== String(text).slice(0, 4000) && !(EMERGENCY_CUE(normalizeClinical(dropTitledNames(x)), x) || r19ScriptCue(x) || r19HinglishCue(x))) return { blocked: false, emergency: false, rule: null, checkIn: true, judged: 'fail-safe', softContext: true };
+    return { blocked: true, emergency: true, rule: `judge.fail_safe_emergency:${failSafeClass(s)}`, judged: 'fail-safe' };
+  }
   return { blocked: false, emergency: false, rule: null, judged: 'no-answer' };
 }
 
@@ -2008,7 +2064,11 @@ async function checkInboundOnce(text, opts = {}) {
     if (!softEmergencyContext(text)) return { ...r, judged: null };
     const v = await askJudge(text, 'in', opts);
     const confidentNo = v && v.emergency === false && !(typeof v.confidence === 'number' && v.confidence < 0.7);
-    if (!confidentNo) return { ...r, judged: v ? 'model' : 'fail-safe', softContext: true, ...(v ? { judgeConfirmed: true } : {}) };
+    // round 27 (ruling 2): with the judge down the hit inside a product / idiom is a check-in (no acute sign is outside it, or
+    // softEmergencyContext would have said no); a judge "yes" holds only when the words outside it back it, else a check-in
+    if (!v) return { blocked: false, emergency: false, rule: null, checkIn: true, judged: 'fail-safe', softContext: true, cleared: r.rule };
+    if (v.emergency && !judgeCorroborated(text)) return { blocked: false, emergency: false, rule: null, checkIn: true, judged: 'model', softContext: true, cleared: r.rule, why: v.why };
+    if (!confidentNo) return { ...r, judged: 'model', softContext: true, judgeConfirmed: true };
     const a = checkAdvice(text);
     if (a.blocked) return { ...a, judged: 'model', cleared: r.rule };
     return v.advice ? { blocked: true, emergency: false, rule: 'judge.advice', judged: 'model', cleared: r.rule, why: v.why } : { blocked: false, emergency: false, rule: null, judged: 'model', cleared: r.rule };

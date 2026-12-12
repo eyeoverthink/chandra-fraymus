@@ -57,16 +57,27 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
     const out = [];
     for (const c of cards) {
       const prior = t.queued[c.id] || null;
-      if (c.status === 'withdrawn') { if (prior?.approvalId) fleet.withdrawDeskApproval(prior.approvalId, 'withdrawn by the customer'); delete t.queued[c.id]; continue; }
+      // round 27: a card merged into another ticket's card is never withdrawn or changed there (that card is the other ticket's too)
+      if (c.status === 'withdrawn') { if (prior?.approvalId && !prior.duplicateOf) fleet.withdrawDeskApproval(prior.approvalId, 'withdrawn by the customer'); delete t.queued[c.id]; continue; }
       if (c.status === 'changed_by_customer' && prior?.approvalId) {
-        if (prior.changedAt === c.changedAt) { out.push({ ...view(c), approvalId: prior.approvalId }); continue; }
-        fleet.withdrawDeskApproval(prior.approvalId, 'the customer changed the request'); delete t.queued[c.id];
-      } else if (prior) { out.push({ ...view(c), approvalId: prior.approvalId || null, ...(prior.refused ? { refused: true } : {}) }); continue; }
+        if (prior.changedAt === c.changedAt) { out.push({ ...view(c), approvalId: prior.approvalId, ...(prior.duplicateOf ? { duplicateOf: prior.duplicateOf } : {}) }); continue; }
+        if (!prior.duplicateOf) fleet.withdrawDeskApproval(prior.approvalId, 'the customer changed the request');
+        delete t.queued[c.id];
+      } else if (prior) { out.push({ ...view(c), approvalId: prior.approvalId || null, ...(prior.refused ? { refused: true } : {}), ...(prior.duplicateOf ? { duplicateOf: prior.duplicateOf } : {}) }); continue; }
       if (!['pending', 'changed_by_customer'].includes(c.status)) continue;
       const action = c.action === 'cancel' ? 'cancel' : 'refund';
       const args = { orderId: c.orderId, ...(action === 'refund' && c.amountState === 'stated' && c.amount != null ? { amount: c.amount } : {}),
         desk: { ticketId: t.id, cardId: c.id, amountState: c.amountState || (c.amount != null ? 'stated' : 'whole'), customerWrote: c.customerWrote || [],
           ...(c.amountState === 'foreign' ? { customerAmount: c.customerAmount, customerCurrency: c.customerCurrency } : {}) } };
+      // round 27 (ruling 3): another ticket of this customer already has a pending card for this order and amount: merge into it (one
+      // card for staff, a note of the duplicate on it) instead of queueing a second one
+      const dup = fleet.findDeskDuplicate?.({ tool: TOOL_FOR[action], subjectId: t.customer_id, orderId: c.orderId, amount: args.amount ?? null, amountState: args.desk.amountState, threadId: t.thread_id });
+      if (dup && fleet.noteDeskDuplicate?.(dup.approvalId, { ticketId: t.id, cardId: c.id })) {
+        t.queued[c.id] = { approvalId: dup.approvalId, duplicateOf: dup.approvalId, orderId: c.orderId, action, changedAt: c.changedAt ?? null, at: now() };
+        t.note = str(`merged into the pending card ${dup.approvalId} for ${c.orderId} (the same request from another ticket of this customer)`, 400);
+        out.push({ ...view(c), approvalId: dup.approvalId, duplicateOf: dup.approvalId });
+        continue;
+      }
       const q = fleet.queueDeskApproval({ userId, threadId: t.thread_id, runId: t.run_id, tool: TOOL_FOR[action], args, subjectId: t.customer_id });
       if (q.refused) {
         t.queued[c.id] = { refused: true, at: now() };
@@ -174,9 +185,17 @@ export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry =
   function onDecision({ approval, approved, result }) {
     const row = approval?.thread_id ? db.prepare('SELECT id FROM support_desk_tickets WHERE thread_id = ?').get(approval.thread_id) : null;
     if (!row) return;
-    const t = load(row.id);
     let args = {}; try { args = JSON.parse(approval.args || '{}'); } catch (_) {}
-    const cardId = args?.desk?.cardId || null, orderId = args.orderId, lang = t.state?.lang || 'en';
+    decided(row.id, args?.desk?.cardId || null, args, approved, result);
+    // round 27 (ruling 3): the tickets merged into this card hear the same outcome (the row read now: duplicates noted after it was raised)
+    let now0 = args; try { now0 = JSON.parse(db.prepare('SELECT args FROM approvals WHERE id = ?').get(approval.id)?.args || approval.args || '{}'); } catch (_) {}
+    for (const d of Array.isArray(now0?.desk?.duplicates) ? now0.desk.duplicates : []) {
+      if (d?.ticketId && d.ticketId !== row.id && load(d.ticketId)) { try { decided(d.ticketId, d.cardId || null, args, approved, result); } catch (e) { console.error('[desk] duplicate decision:', e.message); } }
+    }
+  }
+  function decided(ticketId, cardId, args, approved, result) {
+    const t = load(ticketId);
+    const orderId = args.orderId, lang = t.state?.lang || 'en';
     // the card is no longer pending in the conversation state
     const p = t.state?.pending;
     if (p?.kind === 'held' && p.card?.id === cardId) delete t.state.pending;
