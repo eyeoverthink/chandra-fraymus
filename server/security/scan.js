@@ -9,6 +9,7 @@ import { analyzeSource, csrfContext } from './analyze.js';
 import { parseSimpleYaml } from './analyze-more.js';
 import { analyzeConfigFile, analyzePoly, analyzeTemplate, analyzeSecretsOnly, scanGitHistory, terraformOpenVars, terraformVarValues, POLY_LANG, gitIgnoredPaths } from './analyze-more.js';
 import { UNMODELLED_FW } from './analyze.js';
+import { pythonRoutes } from './py-routes.js';
 import { buildAuthModel, gateBehaviour, credentialGate, resolveModule, gateBypass } from './auth-model.js';
 import { scanDependencies } from './deps.js';
 import { toSarif } from './sarif.js';
@@ -432,6 +433,8 @@ export function scanRepo(root, opts = {}) {
     const lens = [authEntries.length, authUnknown.length, authUnmodelled.length, sinkUnresolved.length];
     try {
       const list = f.secretsOnly ? analyzeSecretsOnly(f.rel, text) : f.config ? analyzeConfigFile(f.rel, text, { tfOpenVars, helmValues, tfVarValues }) : f.poly ? analyzePoly(f.rel, text, f.poly) : f.template ? analyzeTemplate(f.rel, text) : analyzeSource(f.rel, text, { auth: authModel, deadline: started + budget, authUnknown, authStats, authUnmodelled, sinkUnresolved, declaredDeps, authEntries, handlerExports, publicData: publicSet, csrf });
+      // round 27 (ruling 2): Python web routes (Flask, FastAPI, Django) are entries of the inventory
+      if (f.poly === 'python' && !f.secretsOnly) list.push(...pythonRoutes(f.rel, text, { authEntries, authUnmodelled, existing: list }));
       const vendored = (f.config || f.poly || f.template || f.secretsOnly) ? null : vendoredReason(f.rel, text);
       // second review ruling: a vendored file's findings are listed, in the likely-safe tier, never dropped
       // round 21b (memory): every string kept past this file is detached from the file's text (see own() in lexer.js)
@@ -761,6 +764,8 @@ export function coverageOf(analysedFiles, skipped) {
 const ENTRY_RESULT = {
   gap: { ruleId: 'chandra/entry-gap', severity: 'high', what: 'a gap: protected data with no gate that always runs, or a role, tenant or identity problem' },
   'authz-unknown': { ruleId: 'chandra/entry-authz-unknown', severity: 'high', what: 'authz-unknown: a signed-in caller names a record by id and nothing ties it to the caller, so authorization was not assessed' },
+  // round 27 (ruling 2): a gate the scanner cannot resolve (a missing file, an unknown package) is counted at high
+  'unresolved-gate': { ruleId: 'chandra/entry-unresolved-gate', severity: 'high', what: 'an unresolved gate: its only gate comes from a file that does not exist or a package the scanner cannot read, so it is not counted as gated' },
   unknown: { ruleId: 'chandra/entry-unassessed', severity: 'medium', what: 'unknown: the scanner could not tell whether a gate covers it, so access control was not assessed' },
   unmodelled: { ruleId: 'chandra/entry-unassessed', severity: 'medium', what: 'unmodelled: a way in the scanner recognises but has no model for, so access control was not assessed' },
 };

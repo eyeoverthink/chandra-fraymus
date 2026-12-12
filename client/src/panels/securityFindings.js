@@ -35,6 +35,7 @@ const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Part
 export const INVENTORY_STATES = [
   { id: 'gap', label: 'Gap', color: '#dc2626', help: 'Reaches protected data with no gate on its path.' },
   { id: 'authz-unknown', label: 'Authorization unknown', color: '#f97316', help: 'Signed-in callers reach it and it loads or changes a record by an id from the request, but no check ties that record to the caller: no where-term on the caller\'s id or clinic, and no ownership or role check that refuses first.' },
+  { id: 'unresolved-gate', label: 'Unresolved gate', color: '#ea580c', help: 'Its only gate is imported from a file that does not exist or a package the scanner cannot read, so it is not counted as gated.' },
   { id: 'unknown', label: 'Unknown', color: '#f59e0b', help: 'The scanner could not tell (a mount it could not resolve, or a handler it could not read).' },
   { id: 'unmodelled', label: 'Unmodelled', color: '#f59e0b', help: 'A way in the scanner recognises but has no model for.' },
   { id: 'gated', label: 'Gated', color: '#22c55e', help: 'An authentication gate is on its path.' },

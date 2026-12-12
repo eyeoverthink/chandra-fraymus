@@ -71,7 +71,21 @@ LOCAL_ORIGINS.add(base);
 after(() => LOCAL_ORIGINS.delete(base));
 const call = (method, path, { body, token } = {}) => fetch(base + path, { method, headers: { 'content-type': 'application/json', authorization: `Bearer ${token || BOOT}` }, body: body === undefined ? undefined : JSON.stringify(body) });
 const mint = (person, scopes = ['admin']) => call('POST', '/api/access/tokens', { body: { name: TOKEN_NAME, scopes, ...(person === undefined ? {} : { person }) } });
-const mintOk = async (person) => { const r = await mint(person); assert.equal(r.status, 200, await r.clone().text()); return (await r.json()).token; };
+// round 27 (ruling 1): a token for an EXISTING person is never finished by an admin alone: it goes through a one-time
+// redeem link the person redeems (the boot token made every person here, so the provenance stays the shared identity)
+const mintOk = async (person) => {
+  const r = await mint(person);
+  if (r.status === 409 && person !== undefined) {
+    const body = await r.clone().json();
+    assert.ok(body.redeemLinks, JSON.stringify(body));
+    const l = await call('POST', '/api/access/redeem-links', { body: { person, name: TOKEN_NAME, scopes: ['admin'] } });
+    assert.equal(l.status, 201, await l.clone().text());
+    const x = await fetch(base + '/api/access/redeem', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: (await l.json()).code }) });
+    assert.equal(x.status, 200, await x.clone().text());
+    return (await x.json()).token;
+  }
+  assert.equal(r.status, 200, await r.clone().text()); return (await r.json()).token;
+};
 const scanHttp = async (root, token) => { const r = await call('POST', '/api/security/findings/scan', { token, body: { path: root } }); assert.equal(r.status, 201, await r.clone().text()); return r.json(); };
 const pageAs = async (token, root, page, pageSize) => { const res = await call('GET', `/api/security/findings/inventory?root=${encodeURIComponent(root)}&page=${page}&pageSize=${pageSize}`, { token }); assert.equal(res.status, 200, await res.clone().text()); return res.json(); };
 const loadAs = (token, root, pageSize = 4) => M.loadInventory((page, size) => pageAs(token, root, page, size), { pageSize });
@@ -145,7 +159,8 @@ test('an admin mints tokens for named people over HTTP; a look-alike of an exist
     const r = await mint(look);
     assert.equal(r.status, 409, `${JSON.stringify(look)}: ${await r.text()}`);
   }
-  // the same person again (exact name) gets another token
+  // round 27 (ruling 1): the same person again (exact name) is 409 for an admin; the person gets it by redeem link
+  assert.equal((await mint('dr.lee')).status, 409);
   const again = await mintOk('dr.lee');
   assert.equal(verifyBearer(`Bearer ${again}`)?.userId, 'dr.lee');
   for (const shared of ['local', 'Admin', 'local-operator']) assert.equal((await mint(shared)).status, 400, shared);

@@ -483,6 +483,18 @@ function importsOf(file, text, files, packages = null) {
 }
 
 // names that say "auth" — used ONLY for code the scanner cannot see (a package), and the result says so
+/**
+ * Round 27 (ruling 2): auth packages whose middleware contract the scanner knows (they verify a credential and refuse
+ * without one when used as route middleware). A gate from any other package, or from a local file that does not exist,
+ * is an "unresolved gate".
+ */
+export const KNOWN_GATE_PKGS = /^(?:passport|koa-passport|express-jwt|koa-jwt|express-openid-connect|express-oauth2-jwt-bearer|@clerk\/express|@clerk\/clerk-sdk-node|connect-ensure-login|express-basic-auth|keycloak-connect|@okta\/oidc-middleware|@okta\/jwt-verifier|@fastify\/jwt|@fastify\/auth|@fastify\/basic-auth|hono|@hono\/[\w-]+|@auth0\/[\w-]+|next-auth|@azure\/msal-node|express-session|cookie-session|firebase-admin|jsonwebtoken|jose)(?:\/[\w./-]*)?$/;
+export function unresolvedGate(expr, pkg) {
+  const p = String(pkg || '');
+  if (/^[./]/.test(p)) return `${expr} is imported from ${p}, a file that is not in the scanned folder: an unresolved gate, so this entry is not counted as gated`;
+  if (KNOWN_GATE_PKGS.test(p)) return null;
+  return `${expr} comes from the package ${p}, whose code the scanner cannot read and whose contract it does not know: an unresolved gate, so this entry is not counted as gated`;
+}
 export const AUTH_NAME = /(?:auth|jwt|passport|session|isAuthorized|isAuthenticated|authenticate|verifyToken|requireApiAuth|requireScope|requireLocal|requireOperator|guard|protect|permission|isAdmin|denyAll|checkToken|ensureLoggedIn|bearer|apiKey|login)/i;
 export const STRICT_NAME = /(?:(?<![A-Za-z])(?:require|ensure|verify|check|must|is)[A-Za-z]*(?:Auth|Login|Token|Scope|Operator|Admin|User)[A-Za-z]*|authenticate\b|passport|authorize\b|expressJwt|jwt\s*\(|bearer|denyAll|isAuthorized|requireApiAuth|requireScopedApiAuth)/;
 const FN_LITERAL = /^(?:async\s+)?(?:function\b|\([^)]*\)\s*(?::[^=]+)?=>|[A-Za-z_$][\w$]*\s*=>)/;
@@ -552,7 +564,7 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
       const j = d ? judgeDef(d, depth + 1) : null;
       if (j?.known && j.gate) return { known: true, gate: true, why: `hands the request to ${expr}, which ${j.why}`, file: j.file, bypass: j.bypass, session: j.session, role: j.role };
       if (j?.known && j.bypassed && !bypassedVia) bypassedVia = `hands the request to ${expr}, which ${j.why}`;
-      if (!d || (j && !j.known)) { if (STRICT_NAME.test(expr) || AUTH_NAME.test(expr)) return { known: false, gate: true, strictName: STRICT_NAME.test(expr), why: `hands the request to ${expr}, judged by its name only (its code is not in the scanned folder)` }; }
+      if (!d || (j && !j.known)) { if (STRICT_NAME.test(expr) || AUTH_NAME.test(expr)) { const un = j?.pkg ? unresolvedGate(expr, j.pkg) : null; return { known: false, gate: true, strictName: STRICT_NAME.test(expr), ...(un ? { unresolved: `hands the request to ${un}` } : {}), why: un ? `hands the request to ${un}` : `hands the request to ${expr}, judged by its name only (its code is not in the scanned folder)` }; } }
     }
     // round 25 (ruling 2): the gate it hands the request to has a bypass before verification: say so
     return bypassedVia ? { known: true, gate: false, bypassed: bypassedVia, why: bypassedVia } : null;
@@ -651,7 +663,11 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
           ...(j.bypass ? { bypass: j.bypass } : {}), ...(j.bypassed ? { bypassed: j.bypassed } : {}), ...(j.spoofs ? { spoofs: j.spoofs } : {}), session: !!j.session, role: !!j.role };
       } else {
         const named = AUTH_NAME.test(t) || STRICT_NAME.test(t);
-        res = { gate: named, known: false, strictName: STRICT_NAME.test(t), why: named ? `${expr} is judged by its name only: its code is not in the scanned folder${j?.pkg ? ` (package ${j.pkg})` : ''}` : null };
+        // round 27 (ruling 2): a gate imported from a file that does not exist, or from a package whose contract the
+        // scanner does not know, is an unresolved gate: listed as such, counted at high, never "gated"
+        const un = j?.unresolved ? `${expr} ${j.unresolved}` : named && j?.pkg ? unresolvedGate(expr, j.pkg) : null;
+        res = un ? { gate: true, known: false, unresolved: un, strictName: STRICT_NAME.test(t), why: un }
+          : { gate: named, known: false, strictName: STRICT_NAME.test(t), why: named ? `${expr} is judged by its name only: its code is not in the scanned folder${j?.pkg ? ` (package ${j.pkg})` : ''}` : null };
       }
     }
     cache.set(k, res);

@@ -395,11 +395,13 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
         } else summary = `${summary} 0 entry points were found${signals.length ? ` although the code has server signals (${sig})` : ''}.`;
       } else if (status === 'no-findings') {
         if (!inventory) { status = 'partially-assessed'; summary = 'The scan recorded no inventory of entry points (an older scan): rescan before reading this as clean.'; }
-        else if (states.gap || states.unknown || states.unmodelled || authzUnknown) {
+        else if (states.gap || states.unknown || states.unmodelled || authzUnknown || states['unresolved-gate']) {
           // round 25 (ruling 1): authz-unknown entries (a record named by the request, not scoped to the caller) are not
           // assessed for access control: never clean, whatever was confirmed
-          status = states.gap ? 'partial' : 'partially-assessed';
-          summary = `The inventory still holds ${[states.gap ? `${states.gap} gap(s) whose findings were triaged` : '', authzUnknown ? `${authzUnknown} authz-unknown (a signed-in caller names a record by id and no check ties it to the caller: authorization not assessed)` : '', states.unknown ? `${states.unknown} unknown` : '', states.unmodelled ? `${states.unmodelled} unmodelled` : ''].filter(Boolean).join(', ')} of ${ep(entryCount)}, so it cannot read as clean${confirmation ? ', whatever was confirmed' : ''}.`;
+          status = states.gap || states['unresolved-gate'] ? 'partial' : 'partially-assessed';
+          // round 27: name where the uncleared entries are, so a reader sees which file holds them
+          const where = (inventory || []).filter(e => ['gap', 'unknown', 'unmodelled', 'authz-unknown', 'unresolved-gate'].includes(e.state)).slice(0, 4).map(e => `${e.state} ${[e.method, e.path].filter(Boolean).join(' ')} at ${e.file}:${e.line}`.replace(/\s+/g, ' '));
+          summary = `The inventory still holds ${[states.gap ? `${states.gap} gap(s) whose findings were triaged` : '', states['unresolved-gate'] ? `${states['unresolved-gate']} unresolved gate(s) (a gate from a missing file or a package the scanner cannot read)` : '', authzUnknown ? `${authzUnknown} authz-unknown (a signed-in caller names a record by id and no check ties it to the caller: authorization not assessed)` : '', states.unknown ? `${states.unknown} unknown` : '', states.unmodelled ? `${states.unmodelled} unmodelled` : ''].filter(Boolean).join(', ')} of ${ep(entryCount)}, so it cannot read as clean${confirmation ? ', whatever was confirmed' : ''}${where.length ? ` (${where.join('; ')})` : ''}.`;
         } else {
           const parts = [states.gated ? `${states.gated} gated` : '', states.public ? `${states.public} public by design (each with its reason${declaredCount ? `; ${declaredCount} declared in .chandra-security.json and approved by two admins` : ''})` : '', states.modelled ? `${states.modelled} listener(s) of a modelled app` : ''].filter(Boolean).join(', ');
           if (hashOk) {

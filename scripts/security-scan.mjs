@@ -1,14 +1,21 @@
 #!/usr/bin/env node
 // security.scan CLI: node scripts/security-scan.mjs <folder> [--out report.sarif] [--exclude a,b] [--include-tests]
-//   [--no-deps] [--semgrep] [--json] [--fail-on high|critical|medium|low]
+//   [--no-deps] [--semgrep] [--json] [--fail-on high|critical|medium|low] [--approvals file.json [--approvals-key hex]]
+// --approvals (round 27, ruling 3): a signed approvals file exported from the dashboard. Its Ed25519 signature is checked
+// against --approvals-key, else CHANDRA_APPROVALS_KEY, else the public key of the local Chandra install
+// (<CHANDRA_DATA_DIR or ./data>/keys/receipt-signing-key.json). A bad signature or another key exits 2. Only entries
+// whose route or finding code hash still matches are applied; changed ones count again and are named.
 // Read-only. Writes only the SARIF file you name with --out.
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { join, dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { verifyApprovals, applyApprovals } from '../server/security/approvals-file.js';
 import { scanRepo } from '../server/security/scan.js';
 import { validateSarif } from '../server/security/sarif.js';
 
 const args = process.argv.slice(2);
 const opt = { exclude: [] };
-let root = null; let out = null; let json = false; let failOn = null;
+let root = null; let out = null; let json = false; let failOn = null; let approvalsFile = null; let approvalsKey = process.env.CHANDRA_APPROVALS_KEY || null;
 for (let i = 0; i < args.length; i++) {
   const a = args[i];
   if (a === '--out') out = args[++i];
@@ -18,10 +25,25 @@ for (let i = 0; i < args.length; i++) {
   else if (a === '--semgrep') opt.semgrep = true;
   else if (a === '--json') json = true;
   else if (a === '--fail-on') failOn = args[++i];
-  else if (a === '-h' || a === '--help') { console.log('usage: node scripts/security-scan.mjs <folder> [--out file.sarif] [--exclude a,b] [--include-tests] [--no-deps] [--semgrep] [--json] [--fail-on high]'); process.exit(0); }
+  else if (a === '--approvals') approvalsFile = args[++i];
+  else if (a === '--approvals-key') approvalsKey = args[++i];
+  else if (a === '-h' || a === '--help') { console.log('usage: node scripts/security-scan.mjs <folder> [--out file.sarif] [--exclude a,b] [--include-tests] [--no-deps] [--semgrep] [--json] [--fail-on high] [--approvals file.json [--approvals-key hex]]'); process.exit(0); }
   else if (!root) root = a;
 }
 if (!root) { console.error('security-scan: a folder is required (try --help)'); process.exit(2); }
+function localKey() {
+  const dir = process.env.CHANDRA_DATA_DIR || join(dirname(fileURLToPath(import.meta.url)), '..', 'data');
+  const f = join(resolve(dir), 'keys', 'receipt-signing-key.json');
+  try { return existsSync(f) ? JSON.parse(readFileSync(f, 'utf8')).publicKeyHex || null : null; } catch { return null; }
+}
+let approvals = null;
+if (approvalsFile) {
+  let doc;
+  try { doc = JSON.parse(readFileSync(approvalsFile, 'utf8')); } catch (e) { console.error(`security-scan: cannot read the approvals file: ${e.message}`); process.exit(2); }
+  const v = verifyApprovals(doc, approvalsKey || localKey());
+  if (!v.ok) { console.error(`security-scan: approvals file refused: ${v.why}`); process.exit(2); }
+  approvals = doc.body;
+}
 try {
   const r = scanRepo(root, opt);
   const problems = validateSarif(r.sarif);
@@ -30,6 +52,13 @@ try {
   if (json) console.log(JSON.stringify({ counts: r.counts, entryCounts: r.entryCounts, byRule: r.byRule, stats: r.stats, notes: r.notes }, null, 2));
   else console.log(r.summary);
   if (out) console.log(`SARIF 2.1.0 written to ${out}`);
+  if (approvals) {
+    const a = applyApprovals(r, approvals);
+    Object.assign(r, { counts: a.counts, entryCounts: a.entryCounts });
+    console.log(`approvals applied: ${a.applied} (signed by ${approvals.exportedBy}, ${approvals.exportedAt}); code changed since approval: ${a.changed}`);
+    for (const n of a.notes.slice(0, 10)) console.log(`  ${n}`);
+    console.log(`after approvals: ${Object.entries(a.counts).map(([k, v]) => `${k} ${v}`).join('  |  ')}; entry points not cleared: ${Object.values(a.entryCounts).reduce((x, y) => x + y, 0)}`);
+  }
   const order = ['critical', 'high', 'medium', 'low'];
   if (failOn && order.includes(failOn)) {
     // round 26 (ruling 3): entry points that are not cleared (gap, authz-unknown, unknown, unmodelled) count too

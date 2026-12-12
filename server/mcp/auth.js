@@ -1,9 +1,9 @@
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID, timingSafeEqual, sign as cryptoSign, verify as cryptoVerify } from 'node:crypto';
 import { IS_LOOPBACK_BIND, LOCAL_ORIGINS, PRODUCTION } from '../config.js';
 import { db } from '../db.js';
 import { isLoopbackRemote } from '../local-http.js';
 import { IGNORABLE, nameSkeleton, isNamedPrincipal } from '../security/principal.js';
-import { receiptForAdminWrite, receiptForAdminDenied, receiptForAdminDeniedSummary } from '../fleet/receipts.js';
+import { receiptForAdminWrite, receiptForAdminDenied, receiptForAdminDeniedSummary, signingKey } from '../fleet/receipts.js';
 import { OPERATOR_HEADER, INTERNAL_HEADER, operatorSecretMatches, internalSecretMatches, uiCookieMatches, uiHeaderMatches, pathKeyMatches, sandboxedRunsActive, uiPairingRequired } from '../local-operator.js';
 
 export const SCOPES = ['read', 'run', 'admin'];
@@ -21,12 +21,35 @@ const eq = (a, b) => {
   return x.length === y.length && timingSafeEqual(x, y);
 };
 
-export function createToken(userId, name, scopes, ttlSec, kind = 'pat', clientId) {
+/**
+ * Round 27 (ruling 1): every token and OAuth client records who minted it (`minted_by`, the minter's user id) and the
+ * chain of minters above that (`minted_chain`, JSON: the minter, the minter's minter, ...), so a second sign-off can be
+ * refused when one person's token came from the other. The columns are added on first use, whatever order the
+ * migrations and this module load in. Tokens from before this rule have no minter on record.
+ */
+let tokenColsReady = false;
+function ensureTokenCols() {
+  if (tokenColsReady) return;
+  try {
+    for (const t of ['access_tokens', 'oauth_clients']) for (const col of ['minted_by TEXT', 'minted_chain TEXT']) {
+      try { db.exec(`ALTER TABLE ${t} ADD COLUMN ${col}`); } catch (e) { if (!/duplicate column/i.test(e.message)) throw e; }
+    }
+    db.exec(`CREATE TABLE IF NOT EXISTS access_redeem_links (id TEXT PRIMARY KEY, person TEXT NOT NULL, name TEXT, scopes TEXT NOT NULL, ttl_sec INTEGER,
+      minted_by TEXT, minted_chain TEXT, code_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, used_at INTEGER, used_token_id TEXT, created_at INTEGER NOT NULL)`);
+    tokenColsReady = true;
+  } catch (e) { if (!/no such table/i.test(e.message)) throw e; }
+}
+export const MINT_CHAIN_MAX = 16;
+const chainJson = (c) => (Array.isArray(c) && c.length ? JSON.stringify(c.slice(0, MINT_CHAIN_MAX).map(x => String(x).slice(0, 120))) : null);
+const chainOf = (j) => { try { const a = JSON.parse(j || '[]'); return Array.isArray(a) ? a.map(String) : []; } catch { return []; } };
+
+export function createToken(userId, name, scopes, ttlSec, kind = 'pat', clientId, { mintedBy = null, mintedChain = null } = {}) {
+  ensureTokenCols();
   const token = `cf_${randomBytes(32).toString('base64url')}`;
   const id = randomUUID();
-  db.prepare('INSERT INTO access_tokens (id, user_id, name, kind, client_id, hash, scopes, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+  db.prepare('INSERT INTO access_tokens (id, user_id, name, kind, client_id, hash, scopes, expires_at, created_at, minted_by, minted_chain) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(id, userId || 'local', String(name || 'token').slice(0, 60), kind, clientId || null,
-      sha(token), cleanScopes(scopes).join(' '), ttlSec ? now() + ttlSec * 1000 : null, now());
+      sha(token), cleanScopes(scopes).join(' '), ttlSec ? now() + ttlSec * 1000 : null, now(), mintedBy == null ? null : String(mintedBy).slice(0, 120), chainJson(mintedChain));
   return { id, token };
 }
 
@@ -43,11 +66,12 @@ export function patTtlSeconds(ttlDays) {
   return Math.round(n * 86400);
 }
 
-export function createClient(userId, name, scopes) {
+export function createClient(userId, name, scopes, { mintedBy = null, mintedChain = null } = {}) {
+  ensureTokenCols();
   const clientId = `cfc_${randomBytes(9).toString('hex')}`;
   const secret = `cfs_${randomBytes(32).toString('base64url')}`;
-  db.prepare('INSERT INTO oauth_clients (client_id, user_id, name, secret_hash, scopes, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(clientId, userId || 'local', String(name || 'client').slice(0, 60), sha(secret), cleanScopes(scopes).join(' '), now());
+  db.prepare('INSERT INTO oauth_clients (client_id, user_id, name, secret_hash, scopes, created_at, minted_by, minted_chain) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(clientId, userId || 'local', String(name || 'client').slice(0, 60), sha(secret), cleanScopes(scopes).join(' '), now(), mintedBy == null ? null : String(mintedBy).slice(0, 120), chainJson(mintedChain));
   return { clientId, clientSecret: secret };
 }
 
@@ -56,13 +80,15 @@ export function verifyBearer(header) {
   if (!tok) return null;
   for (const [envName, envVal] of [['MCP_ADMIN_TOKEN', process.env.MCP_ADMIN_TOKEN], ['CHANDRA_API_TOKEN', process.env.CHANDRA_API_TOKEN]]) {
     if (envVal && envVal.length >= 24 && eq(tok, envVal)) {
-      return { userId: process.env.MCP_ADMIN_USER || 'local', scopes: [...SCOPES], via: envName.toLowerCase() };
+      return { userId: process.env.MCP_ADMIN_USER || 'local', scopes: [...SCOPES], via: envName.toLowerCase(), mintedBy: null, mintChain: [] };
     }
   }
-  const row = db.prepare('SELECT id, user_id, name, kind, scopes, expires_at FROM access_tokens WHERE hash = ?').get(sha(tok));
+  ensureTokenCols();
+  const row = db.prepare('SELECT id, user_id, name, kind, scopes, expires_at, minted_by, minted_chain FROM access_tokens WHERE hash = ?').get(sha(tok));
   if (!row || row.kind === 'phone' || (row.expires_at && row.expires_at < now())) return null;   // phone tokens are for the phone bridge only
   db.prepare('UPDATE access_tokens SET last_used = ? WHERE id = ?').run(now(), row.id);
-  return { userId: row.user_id, scopes: row.scopes.split(' '), via: row.name, tokenId: row.id };
+  // round 27 (ruling 1): who minted this token, and the minters above them
+  return { userId: row.user_id, scopes: row.scopes.split(' '), via: row.name, tokenId: row.id, mintedBy: row.minted_by ?? null, mintChain: chainOf(row.minted_chain) };
 }
 
 /** A token for one phone (phone bridge). Only verifyPhoneToken accepts it; verifyBearer refuses it. Scopes are unused: kind decides. */
@@ -167,7 +193,8 @@ export function sandboxWindowProblem(req) {
 
 /** Who an admin write is credited to: the token's principal, else the local operator and the path it used. */
 export function adminActor(req) {
-  if (req?.principal) return { principal: req.principal.userId || 'local', via: req.principal.via || 'token', tokenId: req.principal.tokenId || null };
+  // round 27 (ruling 1): with who minted the token and the minters above them (`mintChain`: [minter, its minter, ...])
+  if (req?.principal) return { principal: req.principal.userId || 'local', via: req.principal.via || 'token', tokenId: req.principal.tokenId || null, mintChain: (req.principal.mintChain?.length ? req.principal.mintChain : [req.principal.mintedBy]).filter(x => x != null && x !== '') };
   const h = req?.headers || {};
   if (h[OPERATOR_HEADER] != null && operatorSecretMatches(String(h[OPERATOR_HEADER]))) return { principal: 'local-operator', via: 'operator-secret', tokenId: null };
   return { principal: 'local-operator', via: pageVia(req), tokenId: null };
@@ -555,8 +582,18 @@ export function apiScopeFor(method, path) {
 }
 
 /** requireApiAuth with the scope chosen per request by apiScopeFor. Unauthenticated loopback stays open as before. */
+// round 27 (ruling 1): redeeming a one-time link needs no token (the signed, single-use code is the credential); a
+// token sent with it is read, so a person who redeems while signed in keeps their own provenance
+export const REDEEM_PATH = /^\/api\/access\/redeem\/?$/i;
 export function requireScopedApiAuth() {
-  return (req, res, next) => requireApiAuth({ requiredScope: apiScopeFor(req.method, (req.baseUrl || '') + req.path) })(req, res, next);
+  return (req, res, next) => {
+    const full = (req.baseUrl || '') + req.path;
+    if (String(req.method).toUpperCase() === 'POST' && REDEEM_PATH.test(full)) {
+      if (req.headers.authorization) { const p = verifyBearer(req.headers.authorization); if (p) req.principal = p; }
+      return next();
+    }
+    return requireApiAuth({ requiredScope: apiScopeFor(req.method, full) })(req, res, next);
+  };
 }
 
 const failures = new Map();
@@ -603,7 +640,8 @@ export function installOAuthRoutes(app) {
     const asked = b.scope ? String(b.scope).split(/\s+/).filter(Boolean) : allowed;
     if (asked.some(s => !allowed.includes(s))) return err(400, 'invalid_scope');
 
-    const { token } = createToken(c.user_id, `oauth:${c.name}`, asked, 3600, 'oauth', c.client_id);
+    // round 27 (ruling 1): a token from a client carries the client's minter
+    const { token } = createToken(c.user_id, `oauth:${c.name}`, asked, 3600, 'oauth', c.client_id, { mintedBy: c.minted_by ?? null, mintedChain: chainOf(c.minted_chain) });
     res.setHeader('Cache-Control', 'no-store').json({ access_token: token, token_type: 'Bearer', expires_in: 3600, scope: asked.join(' ') });
   });
 }
@@ -622,54 +660,141 @@ export function knownPeople() {
   if (process.env.MCP_ADMIN_USER && isNamedPrincipal(process.env.MCP_ADMIN_USER)) out.add(process.env.MCP_ADMIN_USER);
   return [...out];
 }
-export function personProblem(person) {
+const exactName = (p) => String(p ?? '').replace(IGNORABLE, '').normalize('NFKC').trim();
+/**
+ * Round 27 (ruling 1): no impersonation. A token for an EXISTING person is never finished by an admin alone (409, with
+ * the redeem-link route to use instead); only that person may mint more for themselves. A brand-new person may be
+ * created by an admin, and the token records who created it. `minter` is the user id of the caller.
+ */
+export function personProblem(person, { minter = null } = {}) {
   if (person === undefined || person === null || person === '') return null;
   if (typeof person !== 'string') return { status: 400, error: 'person must be a name (text)' };
-  const exact = person.replace(IGNORABLE, '').normalize('NFKC').trim();
+  const exact = exactName(person);
   if (exact.length < 2 || exact.length > 80 || /[\u0000-\u001f\u007f]/.test(exact)) return { status: 400, error: 'person must be a name of 2 to 80 characters' };
   if (!isNamedPrincipal(exact)) return { status: 400, error: `"${exact.slice(0, 40)}" is a shared identity, not a person: name the person this token is for` };
   const sk = nameSkeleton(exact);
   const people = knownPeople();
-  if (people.some(p => p.normalize('NFKC').trim() === exact)) return null;   // this exact person already has tokens
-  const clash = people.find(p => p.normalize('NFKC').trim() !== exact && nameSkeleton(p) === sk);
-  if (clash) return { status: 409, error: `"${exact.slice(0, 40)}" reads the same as the existing person "${clash.slice(0, 40)}" (same letters once case and look-alike characters are folded): use that exact name for the same person, or a clearly different name for someone else` };
+  if (people.some(p => exactName(p) === exact)) {
+    if (minter && isNamedPrincipal(minter) && exactName(minter) === exact) return null;   // the person, for themselves
+    return { status: 409, redeem: true, error: `"${exact.slice(0, 40)}" is an existing person: an admin cannot finish a token for someone else. Create a one-time redeem link (POST /api/access/redeem-links { person, scopes }) and give it to ${exact.slice(0, 40)}, who redeems it (POST /api/access/redeem { code }), signed in with their own token if they have one` };
+  }
+  const clash = people.find(p => exactName(p) !== exact && nameSkeleton(p) === sk);
+  if (clash) return { status: 409, error: `"${exact.slice(0, 40)}" reads the same as the existing person "${clash.slice(0, 40)}" (same letters once case, look-alike characters of any script and punctuation at the ends are folded): use that exact name for the same person, or a clearly different name for someone else` };
   return null;
 }
-const personOf = (b) => (b && typeof b.person === 'string' && b.person.trim() ? b.person.replace(IGNORABLE, '').normalize('NFKC').trim() : null);
+const personOf = (b) => (b && typeof b.person === 'string' && b.person.trim() ? exactName(b.person) : null);
+
+// ── round 27 (ruling 1): one-time redeem links ─────────────────────────────────────────────────────────────────────
+// A link is `<payload>.<signature>`: the payload (base64url JSON: link id, person, expiry) is signed with Chandra's
+// Ed25519 key (server/fleet/receipts.js), and only its SHA-256 is stored. It is good once, for 24 hours. Redeemed while
+// signed in as that same person, the new token is the person's own (minted by them, above their current token's
+// chain); redeemed by anyone else, it stays minted by the admin who made the link, so the admin gains nothing by
+// redeeming it.
+export const REDEEM_TTL_MS = 24 * 3600_000;
+const b64u = (b) => Buffer.from(b).toString('base64url');
+function signRedeem(payload) {
+  const body = b64u(JSON.stringify(payload));
+  return `${body}.${b64u(cryptoSign(null, Buffer.from(body), signingKey().privateKey))}`;
+}
+function readRedeem(code) {
+  const m = /^([A-Za-z0-9_-]{10,600})\.([A-Za-z0-9_-]{40,200})$/.exec(String(code || '').trim());
+  if (!m) return null;
+  let ok = false;
+  try { ok = cryptoVerify(null, Buffer.from(m[1]), signingKey().publicKey, Buffer.from(m[2], 'base64url')); } catch { ok = false; }
+  if (!ok) return null;
+  try { const p = JSON.parse(Buffer.from(m[1], 'base64url').toString('utf8')); return p && p.v === 1 && typeof p.id === 'string' ? p : null; } catch { return null; }
+}
+/** Who mints, as stored on the new token: the caller's user id and the chain of minters above it. */
+function minterOf(req) {
+  const a = adminActor(req);
+  return { mintedBy: a.principal, mintedChain: [a.principal, ...(a.mintChain || [])].slice(0, MINT_CHAIN_MAX) };
+}
 
 export function installAccessRoutes(app) {
   const adminGate = requireApiAuth({ requiredScope: 'admin' });
   const person = (uid) => (uid && isNamedPrincipal(uid) ? uid : null);
 
-  app.get('/api/access', adminGate, (_req, res) => res.json({
-    tokens: db.prepare("SELECT id, user_id, name, kind, scopes, expires_at, created_at, last_used FROM access_tokens WHERE (kind = 'pat' OR expires_at > ?) ORDER BY created_at DESC").all(now())
-      .map(({ user_id: u, ...t }) => ({ ...t, person: person(u) })),
-    clients: db.prepare('SELECT client_id, user_id, name, scopes, created_at FROM oauth_clients ORDER BY created_at DESC').all().map(({ user_id: u, ...c }) => ({ ...c, person: person(u) })),
-    envAdminToken: !!(process.env.MCP_ADMIN_TOKEN || process.env.CHANDRA_API_TOKEN),
-  }));
+  app.get('/api/access', adminGate, (_req, res) => {
+    ensureTokenCols();
+    res.json({
+      tokens: db.prepare("SELECT id, user_id, name, kind, scopes, expires_at, created_at, last_used, minted_by FROM access_tokens WHERE (kind = 'pat' OR expires_at > ?) ORDER BY created_at DESC").all(now())
+        .map(({ user_id: u, minted_by: m, ...t }) => ({ ...t, person: person(u), mintedBy: m ?? null })),
+      clients: db.prepare('SELECT client_id, user_id, name, scopes, created_at, minted_by FROM oauth_clients ORDER BY created_at DESC').all().map(({ user_id: u, minted_by: m, ...c }) => ({ ...c, person: person(u), mintedBy: m ?? null })),
+      envAdminToken: !!(process.env.MCP_ADMIN_TOKEN || process.env.CHANDRA_API_TOKEN),
+    });
+  });
 
   app.post('/api/access/tokens', adminGate, (req, res) => {
     try {
       const b = req.body || {};
-      const bad = personProblem(b.person);
-      if (bad) return res.status(bad.status).json({ error: bad.error });
+      const mint = minterOf(req);
+      const bad = personProblem(b.person, { minter: mint.mintedBy });
+      if (bad) return res.status(bad.status).json({ error: bad.error, ...(bad.redeem ? { redeemLinks: '/api/access/redeem-links' } : {}) });
       const who = personOf(b);
-      const made = createToken(who || 'local', b.name, b.scopes, patTtlSeconds(b.ttlDays));
-      res.locals.auditDetail = { action: 'token.create', id: made.id, name: String(b.name || 'token').slice(0, 60), scopes: cleanScopes(b.scopes), person: who };   // never the token
-      res.json({ ...made, person: who });
+      const made = createToken(who || 'local', b.name, b.scopes, patTtlSeconds(b.ttlDays), 'pat', null, mint);
+      res.locals.auditDetail = { action: 'token.create', id: made.id, name: String(b.name || 'token').slice(0, 60), scopes: cleanScopes(b.scopes), person: who, mintedBy: mint.mintedBy, ...(who ? { createdBy: mint.mintedBy } : {}) };   // never the token
+      res.json({ ...made, person: who, mintedBy: mint.mintedBy });
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
   app.post('/api/access/clients', adminGate, (req, res) => {
     try {
       const b = req.body || {};
-      const bad = personProblem(b.person);
-      if (bad) return res.status(bad.status).json({ error: bad.error });
+      const mint = minterOf(req);
+      const bad = personProblem(b.person, { minter: mint.mintedBy });
+      if (bad) return res.status(bad.status).json({ error: bad.error, ...(bad.redeem ? { redeemLinks: '/api/access/redeem-links' } : {}) });
       const who = personOf(b);
-      const made = createClient(who || 'local', b.name, b.scopes);
-      res.locals.auditDetail = { action: 'client.create', clientId: made.clientId, name: String(b.name || 'client').slice(0, 60), scopes: cleanScopes(b.scopes), person: who };   // never the secret
-      res.json({ ...made, person: who });
+      const made = createClient(who || 'local', b.name, b.scopes, mint);
+      res.locals.auditDetail = { action: 'client.create', clientId: made.clientId, name: String(b.name || 'client').slice(0, 60), scopes: cleanScopes(b.scopes), person: who, mintedBy: mint.mintedBy };   // never the secret
+      res.json({ ...made, person: who, mintedBy: mint.mintedBy });
     } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  // round 27 (ruling 1): a one-time link for an EXISTING person; the admin never sees the token
+  app.post('/api/access/redeem-links', adminGate, (req, res) => {
+    try {
+      ensureTokenCols();
+      const b = req.body || {};
+      const who = personOf(b);
+      if (!who || !isNamedPrincipal(who)) return res.status(400).json({ error: 'send { person, scopes, name?, ttlDays? }: the exact name of an existing person' });
+      const people = knownPeople();
+      if (!people.some(p => exactName(p) === who)) {
+        const look = people.find(p => nameSkeleton(p) === nameSkeleton(who));
+        if (look) return res.status(409).json({ error: `"${who.slice(0, 40)}" reads the same as the existing person "${look.slice(0, 40)}": use that exact name` });
+        return res.status(400).json({ error: `"${who.slice(0, 40)}" is not a person yet: create them directly (POST /api/access/tokens { person })` });
+      }
+      const scopes = cleanScopes(b.scopes), ttl = patTtlSeconds(b.ttlDays), mint = minterOf(req);
+      const id = `rl_${randomBytes(9).toString('hex')}`, exp = now() + REDEEM_TTL_MS;
+      const code = signRedeem({ v: 1, id, person: who, exp, n: randomBytes(12).toString('base64url') });
+      db.prepare('INSERT INTO access_redeem_links (id, person, name, scopes, ttl_sec, minted_by, minted_chain, code_hash, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(id, who, String(b.name || 'token').slice(0, 60), scopes.join(' '), ttl, mint.mintedBy, chainJson(mint.mintedChain), sha(code), exp, now());
+      res.locals.auditDetail = { action: 'redeem-link.create', link: id, person: who, scopes, by: mint.mintedBy, expiresAt: new Date(exp).toISOString() };   // never the code
+      res.status(201).json({ id, person: who, scopes, code, redeem: '/api/access/redeem', expiresAt: new Date(exp).toISOString(), note: `Give this code to ${who} only. It works once, for 24 hours. Redeemed while signed in as ${who}, the token is theirs; redeemed by anyone else, it is recorded as minted by ${mint.mintedBy}.` });
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  // round 27 (ruling 1): the person redeems the link. The code is the credential (requireScopedApiAuth lets this one
+  // route through without a token); a token sent with it, if it is that person's, makes the new token their own.
+  app.post('/api/access/redeem', (req, res) => {
+    const ip = req.ip;
+    if (throttled(ip)) return res.status(429).json({ error: 'too many attempts' });
+    ensureTokenCols();
+    const p = readRedeem(req.body?.code);
+    const row = p ? db.prepare('SELECT * FROM access_redeem_links WHERE id = ?').get(p.id) : null;
+    if (!p || !row || row.code_hash !== sha(String(req.body.code).trim())) { fail(ip); return res.status(403).json({ error: 'not a valid redeem code' }); }
+    if (row.used_at) return res.status(409).json({ error: 'this redeem code was already used' });
+    if (row.expires_at < now()) return res.status(410).json({ error: 'this redeem code has expired (24 hours): ask for a new one' });
+    const self = req.principal && isNamedPrincipal(req.principal.userId) && exactName(req.principal.userId) === row.person;
+    const mint = self ? { mintedBy: row.person, mintedChain: [row.person, ...(req.principal.mintChain || [])].slice(0, MINT_CHAIN_MAX) } : { mintedBy: row.minted_by, mintedChain: chainOf(row.minted_chain) };
+    const claimed = db.prepare('UPDATE access_redeem_links SET used_at = ? WHERE id = ? AND used_at IS NULL').run(now(), row.id);
+    if (!Number(claimed.changes)) return res.status(409).json({ error: 'this redeem code was already used' });
+    const made = createToken(row.person, row.name, row.scopes.split(' '), row.ttl_sec || patTtlSeconds(), 'pat', null, mint);
+    db.prepare('UPDATE access_redeem_links SET used_token_id = ? WHERE id = ?').run(made.id, row.id);
+    try {
+      receiptForAdminWrite({ principal: row.person, via: self ? 'redeem-link (signed in as the person)' : 'redeem-link', tokenId: made.id, method: 'POST', route: '/api/access/redeem', body: { link: row.id }, status: 200,
+        detail: { action: 'token.redeem', link: row.id, person: row.person, invitedBy: row.minted_by, mintedBy: mint.mintedBy, ownProvenance: !!self } });
+    } catch (e) { console.error(`[auth] redeem audit: ${e.message}`); }
+    res.json({ id: made.id, token: made.token, person: row.person, mintedBy: mint.mintedBy, scopes: row.scopes.split(' ') });
   });
 
   app.delete('/api/access/tokens/:id', adminGate, (req, res) => {
