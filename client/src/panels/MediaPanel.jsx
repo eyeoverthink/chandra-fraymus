@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import InpaintCanvas from './media/InpaintCanvas.jsx';
 
 // Media tools: the low-level engines (Sharp, ffmpeg, speech, listening, OCR), the Edit-Rebuild
 // pipeline, and the machines the media work runs on. Anything that MAKES a thing from an idea
@@ -163,8 +164,8 @@ function ResultCard({ result }) {
   );
 }
 
-function RecentFiles({ url, color }) {
-  const s = useLoad(url);
+function RecentFiles({ url, color, onEdit, reloadKey }) {
+  const s = useLoad(url, [reloadKey]);
   const files = s.data?.files || [];
   return (
     <Card title={`Recent outputs${files.length ? ` (${files.length})` : ''}`} right={<button onClick={s.reload} style={{ ...inputStyle, cursor: 'pointer' }}>Refresh</button>}>
@@ -172,8 +173,14 @@ function RecentFiles({ url, color }) {
       {s.data && files.length === 0 && <div style={note}>Nothing made with this tool yet.</div>}
       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
         {files.slice(0, 24).map(f => (
-          <a key={f.name} href={f.url ? viewUrl(f.url) : undefined} target="_blank" rel="noreferrer"
-            style={{ fontSize: 10, color, background: `${color}15`, padding: '3px 8px', borderRadius: 4, textDecoration: 'none' }}>{f.name}</a>
+          <span key={f.name} style={{ display: 'inline-flex', gap: 2 }}>
+            <a href={f.url ? viewUrl(f.url) : undefined} target="_blank" rel="noreferrer"
+              style={{ fontSize: 10, color, background: `${color}15`, padding: '3px 8px', borderRadius: 4, textDecoration: 'none' }}>{f.name}</a>
+            {onEdit && /\.(png|jpe?g|webp)$/i.test(f.name) && (
+              <button onClick={() => onEdit(f.name)} title="Paint over part of this picture and repaint just that part"
+                style={{ fontSize: 10, color, background: `${color}25`, border: 'none', padding: '3px 6px', borderRadius: 4, cursor: 'pointer' }}>Edit region</button>
+            )}
+          </span>
         ))}
       </div>
     </Card>
@@ -238,6 +245,8 @@ const IMAGE_OPS = {
 
 function ImagesTab() {
   const [op, setOp] = useState('resize');
+  const [editFile, setEditFile] = useState(null);   // a picture open in the inpaint canvas
+  const [edited, setEdited] = useState(0);
   const [vals, setVals] = useState(() => defaults(IMAGE_OPS.resize.fields));
   const [file, setFile] = useState(null);
   const [file2, setFile2] = useState(null);
@@ -291,7 +300,8 @@ function ImagesTab() {
         <div style={{ ...note, marginTop: 8 }}>Results are saved to the media folder and appear in the Library shelf.</div>
       </Card>
       <ResultCard result={result} />
-      <RecentFiles url="/api/media/outputs?limit=24" color="#a78bfa" />
+      <RecentFiles url="/api/media/outputs?limit=24" color="#a78bfa" onEdit={setEditFile} reloadKey={edited} />
+      {editFile && <InpaintCanvas key={editFile} file={editFile} onClose={() => setEditFile(null)} onResult={() => setEdited(n => n + 1)} />}
     </>
   );
 }

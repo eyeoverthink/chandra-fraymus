@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import CreationPanel from './CreationPanel.jsx';
 import PackageReview from './PackageReview.jsx';
+import InpaintCanvas from './media/InpaintCanvas.jsx';
 import { reviewableJobs } from './packageReview.js';
 import { buildMakerBody, musicOptions, voiceOptions, brandKitImages } from './creationStudio.js';
 
@@ -138,6 +139,7 @@ export default function CreationStudio() {
   const [err, setErr] = useState(null);
   const [legacy, setLegacy] = useState(false);
   const [reviewId, setReviewId] = useState(null);   // the package open in the review screen
+  const [editFile, setEditFile] = useState(null);   // a picture open in the inpaint canvas
   const [recent, setRecent] = useState([]);         // recent commercials and song releases, from the server
   const [typedId, setTypedId] = useState('');
   const [launching, setLaunching] = useState(false);
@@ -292,6 +294,7 @@ export default function CreationStudio() {
         <button type="submit" style={{ ...box, width: 'auto', cursor: 'pointer' }}>Open</button>
       </form>
       {reviewId && <PackageReview key={reviewId} jobId={reviewId} onClose={() => setReviewId(null)} />}
+      {editFile && <InpaintCanvas key={editFile} file={editFile} onClose={() => setEditFile(null)} />}
 
       <h3 style={{ fontSize: 14, color: '#bbb', margin: '18px 0 8px' }}>Jobs started here ({jobs.length})</h3>
       {!jobs.length && <div style={{ color: '#555', fontSize: 13 }}>Nothing started yet. Finished work is also in the Library view.</div>}
@@ -308,7 +311,7 @@ export default function CreationStudio() {
             {['completed', 'done'].includes(j.status) && (
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
                 {out.files.slice(0, 8).map(f => f.kind === 'image'
-                  ? <a key={f.id} href={mediaUrl('image', f.id)} target="_blank" rel="noopener noreferrer"><img src={mediaUrl('image', f.id)} alt={f.id} style={{ height: 90, borderRadius: 6, border: '1px solid #333' }} /></a>
+                  ? <span key={f.id} style={{ display: 'inline-flex', flexDirection: 'column', gap: 4 }}><a href={mediaUrl('image', f.id)} target="_blank" rel="noopener noreferrer"><img src={mediaUrl('image', f.id)} alt={f.id} style={{ height: 90, borderRadius: 6, border: '1px solid #333' }} /></a>{/\.(png|jpe?g|webp)$/i.test(f.id) && <button type="button" onClick={() => setEditFile(f.id)} style={{ ...box, width: 'auto', cursor: 'pointer', fontSize: 11, padding: '2px 8px' }}>Edit region</button>}</span>
                   : f.kind === 'video' ? <video key={f.id} src={mediaUrl('video', f.id)} controls style={{ height: 120, borderRadius: 6 }} />
                   : f.kind === 'audio' ? <audio key={f.id} src={mediaUrl('audio', f.id)} controls />
                   : <a key={f.id} href={mediaUrl(f.kind, f.id)} target="_blank" rel="noopener noreferrer" style={{ color: '#93c5fd', fontSize: 12 }}>{f.kind}: {f.id}</a>)}
