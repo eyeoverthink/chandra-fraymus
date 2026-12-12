@@ -1340,7 +1340,11 @@ const PLACEHOLDER_SPAN = /⟦[A-Z][A-Z_]*_\d+⟧/g;
 function residualIn(t, { mode = 'pii', names = true } = {}) {
   if (!t || !t.trim()) return [];
   const phs = [...t.matchAll(PLACEHOLDER_SPAN)].map(m => [m.index, m.index + m[0].length]);
-  return detectPhi(t, { mode, names }).filter(sp => resealable(t, sp) && !phs.some(([a, b]) => sp.start < b && sp.end > a));
+  if (!phs.length) return detectPhi(t, { mode, names }).filter(sp => resealable(t, sp));
+  // each placeholder is read as a same-length run of a symbol: no digit or letter inside it starts a match (fast), and a cue before
+  // it is not followed by a word
+  const v = t.replace(PLACEHOLDER_SPAN, m => '§'.repeat(m.length));
+  return detectPhi(v, { mode, names }).filter(sp => resealable(v, sp) && !phs.some(([a, b]) => sp.start < b && sp.end > a)).map(sp => ({ ...sp, value: t.slice(sp.start, sp.end) }));
 }
 function residualSpans(payload, { mode = 'pii' } = {}) {
   const found = [];
