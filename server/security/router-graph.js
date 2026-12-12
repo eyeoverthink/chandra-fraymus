@@ -242,7 +242,7 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
         const g = judged.find(j => j.gate && j.known) || judged.find(j => j.gate);
         if (!cond && bypassedSoFar.length) (nodes.get(key).bypassed ||= []).push({ pos: m.index, prefix: pathKnown ? prefix : null, why: bypassedSoFar[0], file, line });
         if (!cond && spoofsSoFar.length) nodes.get(key).spoofers.push({ pos: m.index, prefix: pathKnown ? prefix : null, why: spoofsSoFar[0], file, line });
-        if (g && (prefix || g.known || g.strictName)) { const gate = { pos: m.index, prefix: pathKnown ? prefix : null, why: g.why, byName: !g.known, file, line, bypass: g.bypass || null, role: !!g.role, session: !!g.session }; if (cond) nodes.get(key).condGates.push({ ...gate, cond }); else { nodes.get(key).gates.push(gate); repoGates.push({ key, ...gate }); } }
+        if (g && (prefix || g.known || g.strictName)) { const gate = { pos: m.index, prefix: pathKnown ? prefix : null, why: g.why, byName: !g.known, unresolved: g.unresolved || null, file, line, bypass: g.bypass || null, role: !!g.role, session: !!g.session }; if (cond) nodes.get(key).condGates.push({ ...gate, cond }); else { nodes.get(key).gates.push(gate); repoGates.push({ key, ...gate }); } }
         else if (condGate) nodes.get(key).condGates.push({ pos: m.index, prefix: pathKnown ? prefix : null, why: condGate.why, cond: condGate.cond, file, line });
       }
     }
@@ -281,7 +281,7 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
     const within = (g) => g.prefix === null ? false : covers(g.prefix, path);
     const rel = (g) => { const p = normPath(String(g.prefix || '').replace(/\/?\*+$/, '')); return p === '/' ? path : (normPath(path).slice(p.length) || '/'); };
     const own = node.gates.find(g => g.pos < pos && within(g) && !bypassCovers(g.bypass, rel(g)));
-    if (own) return { state: 'gated', why: `${node.name}.use(${own.why}) at ${own.file}:${own.line}`, byName: own.byName, full: fullOf(key, path), session: !!own.session, role: !!own.role };
+    if (own) return { state: 'gated', why: `${node.name}.use(${own.why}) at ${own.file}:${own.line}`, byName: own.byName, unresolved: own.unresolved || null, full: fullOf(key, path), session: !!own.session, role: !!own.role };
     // round 25: a gate with a bypass before verification is not a gate; the reason names it
     const skipped = node.gates.find(g => g.pos < pos && within(g)) || (node.bypassed || []).find(g => g.pos < pos && (g.prefix === null || covers(g.prefix, path)));
     if (node.gates.some(g => g.pos < pos && g.prefix === null)) return { state: 'unknown', why: `${node.name} has a gate under a computed path`, full: path };
@@ -294,7 +294,7 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
       if (e.unknown) return { state: 'unknown', why: e.unknown, full: path };
       if (e.condGate) return { state: 'unknown', why: `the gate ${e.condGate.why} on the mount at ${e.file}:${e.line} is applied only under a condition (${e.condGate.cond})`, full: path };
       const eg = e.gates ? e.gates.find(g => !bypassCovers(g.bypass, path)) : e.gate;
-      if (eg) return { state: 'gated', why: `mounted at ${e.prefix || '/'} in ${e.file}:${e.line} behind ${eg.why}`, byName: !eg.known, full: fullOf(e.parent, joinPath(e.prefix, path)), session: !!eg.session, role: !!eg.role };
+      if (eg) return { state: 'gated', why: `mounted at ${e.prefix || '/'} in ${e.file}:${e.line} behind ${eg.why}`, byName: !eg.known, unresolved: eg.unresolved || null, full: fullOf(e.parent, joinPath(e.prefix, path)), session: !!eg.session, role: !!eg.role };
       const pn = nodes.get(e.parent);
       if (!e.pathKnown) {
         if (pn && pn.gates.some(g => g.pos < e.pos && g.prefix && g.prefix !== '/')) return { state: 'unknown', why: `mounted under a computed path at ${e.file}:${e.line}, below a path-scoped gate`, full: path };
@@ -307,7 +307,7 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
     if (pick('ungated')) return pick('ungated');
     if (pick('unknown')) return pick('unknown');
     if (pick('orphan')) return pick('orphan');
-    return { state: 'gated', why: res.map(r => r.why).join('; '), byName: res.some(r => r.byName), full: res[0].full, session: res.some(r => r.session), role: res.every(r => r.role) };
+    return { state: 'gated', why: res.map(r => r.why).join('; '), byName: res.some(r => r.byName), unresolved: res.find(r => r.unresolved)?.unresolved || null, full: res[0].full, session: res.some(r => r.session), role: res.every(r => r.role) };
   }
   /** Route on `obj` in `file` at `pos` with `path`: { state: gated|ungated|unknown|orphan, why, full, byName }. */
   function routeStatus(file, obj, path, pos) {

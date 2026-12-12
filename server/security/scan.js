@@ -761,6 +761,8 @@ export function coverageOf(analysedFiles, skipped) {
 const ENTRY_RESULT = {
   gap: { ruleId: 'chandra/entry-gap', severity: 'high', what: 'a gap: protected data with no gate that always runs, or a role, tenant or identity problem' },
   'authz-unknown': { ruleId: 'chandra/entry-authz-unknown', severity: 'high', what: 'authz-unknown: a signed-in caller names a record by id and nothing ties it to the caller, so authorization was not assessed' },
+  // round 27 (ruling 2): a gate the scanner cannot resolve (a missing file, an unknown package) is counted at high
+  'unresolved-gate': { ruleId: 'chandra/entry-unresolved-gate', severity: 'high', what: 'an unresolved gate: its only gate comes from a file that does not exist or a package the scanner cannot read, so it is not counted as gated' },
   unknown: { ruleId: 'chandra/entry-unassessed', severity: 'medium', what: 'unknown: the scanner could not tell whether a gate covers it, so access control was not assessed' },
   unmodelled: { ruleId: 'chandra/entry-unassessed', severity: 'medium', what: 'unmodelled: a way in the scanner recognises but has no model for, so access control was not assessed' },
 };

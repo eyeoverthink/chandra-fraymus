@@ -2979,7 +2979,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const lineText = () => code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200);
     let facts = null;
     const pathFacts = () => (facts ||= graph?.pathFacts ? graph.pathFacts(relPath, obj, routePath, r.pos) : { spoofs: null, role: false });
-    const gatedOr = (why) => {
+    const gatedOr = (why, unresolved = null) => {
       // round 25 (ruling 2): a middleware on the path that sets req.user from a header, cookie or query without verifying
       // it lets any caller claim any identity, whatever gate tests req.user afterwards
       const spoof = judged.find(j => j.spoofs) || null;
@@ -3008,10 +3008,15 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
       }
       const roleOk = (ownRole && ownRole.checks && ownRole.refusing === ownRole.checks) || mwRoles.some(x => x.rc && x.rc.checks && x.rc.refusing === x.rc.checks) || judged.some(j => j.gate && j.role) || pathFacts().role;
       if (az?.idor && !roleOk) { entry('authz-unknown', `it loads or changes a record by an id from the request (${az.idor.text} in ${az.idor.call}) and the lookup is not scoped to the caller: no where-term ties the row to req.user's id or tenant, and no ownership or role check refuses first, so whether one signed-in caller can reach another's records cannot be told (it is behind a gate: ${String(why).slice(0, 100)})`, 'authz'); return; }
+      // round 27 (ruling 2): the only gate is one the scanner cannot resolve (a missing file, an unknown package)
+      if (unresolved) { entry('unresolved-gate', unresolved); return; }
       entry('gated', why);
     };
     // round 25 (ruling 2): a gate whose path bypass covers this entry does not gate it
-    const chainGate = judged.find(j => j.gate && !bypassCovers(j.bypass, routePath) && !bypassCovers(j.bypass, full));
+    const chainOk = (j) => j.gate && !bypassCovers(j.bypass, routePath) && !bypassCovers(j.bypass, full);
+    const chainGate = judged.find(j => chainOk(j) && !j.unresolved) || judged.find(chainOk);
+    // round 27 (ruling 2): an unresolved gate counts only when no resolved one is on the path
+    const unresolvedOf = (g, s2) => (g ? (g.unresolved || null) : s2?.state === 'gated' ? (s2.unresolved || null) : null);
     // round 25 (ruling 3): a write authenticated by a cookie session with no CSRF token check and no SameSite=strict
     if (!isRead && opts.csrf?.session && !opts.csrf.protected && opts.csrf.sameSite !== 'strict') {
       const viaSession = (chainGate && chainGate.session) || st.session || (hr.resolved && /\b(?:req|request)\s*\.\s*(?:session|signedCookies|cookies)\b/.test(expanded(hr.body)));
@@ -3035,7 +3040,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // touches no data store, or reads only tables on the scan root's public-data list; another table is "unknown"; a
     // credential column, or a session issued with no credential check first, is a gap.
     if (isRead && !(touchesPhi || (/:[A-Za-z_$]/.test(routePath) && (objGatesSome.has(obj) || (graph && graph.siblingGated(relPath, obj)))))) {
-      if (chainGate || st.state === 'gated') { gatedOr(chainGate ? chainGate.why : st.why); continue; }
+      if (chainGate || st.state === 'gated') { gatedOr(chainGate ? chainGate.why : st.why, chainGate && !chainGate.unresolved ? null : st.state === 'gated' && !st.unresolved ? null : unresolvedOf(chainGate, st)); continue; }
       if (st.state === 'unknown') { entry('unknown', st.why); continue; }
       // ruling 3: public by design only when the handler was read; an unresolvable handler is unknown
       if (!hr.resolved) { entry('unknown', hr.why); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why: hr.why }); continue; }
@@ -3059,11 +3064,11 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const msg = (extra = '') => `${method.toUpperCase()} ${full || '(dynamic path)'} ${isRead ? 'reads protected records' : 'writes data'} and no authentication gate is on its path from the app.${extra}`;
     const ls = (why, extra = '') => suppressed.push({ ...base, message: msg(extra), suppressedBecause: why });
     // 1. a gate in the route's own chain (every argument but the final handler)
-    if (chainGate) { gatedOr(chainGate.why); continue; }       // by behaviour, or by name for code not in the scanned folder
+    if (chainGate && !(chainGate.unresolved && st.state === 'gated' && !st.unresolved)) { gatedOr(chainGate.why, chainGate.unresolved || null); continue; }       // by behaviour, or by name for code not in the scanned folder
     const decoys = judged.filter(j => j.known && !j.gate && /auth|guard|protect|require|ensure|check|verify|session|token|login/i.test(j.t));
     const decoyNote = decoys.length ? ` ${decoys.map(d => d.why).join('; ')}.` : '';
     // 2. a gate on its own path from the app root: its router before it, the mount, or a parent before the mount
-    if (st.state === 'gated') { gatedOr(st.why); continue; }
+    if (st.state === 'gated') { gatedOr(st.why, st.unresolved || null); continue; }
     const pg = prefixGates.find(g => full === g.prefix || full.startsWith(g.prefix.replace(/\/$/, '') + '/'));
     if (pg) { gatedOr(pg.why); continue; }
     // 3. a mount the scanner could not resolve, or a conditional gate: "auth unknown" (HIPAA reads it as not assessed)

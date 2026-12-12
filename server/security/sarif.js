@@ -8,6 +8,7 @@ const HIPAA_TAGS = ['HIPAA-164.312(a)(1)', 'HIPAA-164.312(d)'];
 export const ENTRY_RULES = [
   { id: 'chandra/entry-gap', severity: 'high', cwe: 'CWE-862', name: 'EntryPointGap', short: 'An entry point reaches protected data with no gate that always runs, or with a role, tenant or identity problem.', help: 'Put an authentication gate on its path that always runs, and take roles and tenants from the verified caller.' },
   { id: 'chandra/entry-authz-unknown', severity: 'high', cwe: 'CWE-639', name: 'EntryPointAuthzUnknown', short: 'A signed-in caller names a record by id and nothing ties that record to the caller: authorization not assessed.', help: 'Scope the lookup to the caller (a where-term on its id or tenant) or refuse first with an ownership or role check.' },
+  { id: 'chandra/entry-unresolved-gate', severity: 'high', cwe: 'CWE-862', name: 'EntryPointUnresolvedGate', short: 'An entry point whose only gate is imported from a file that does not exist or a package the scanner cannot read: it is not counted as gated.', help: 'Add the missing file to the scanned folder, use a gate whose code is in the scanned folder, or check the package by hand.' },
   { id: 'chandra/entry-unassessed', severity: 'medium', cwe: 'CWE-862', name: 'EntryPointUnassessed', short: 'An entry point the scanner could not assess (unknown or unmodelled): access control there is not assessed.', help: 'Check this entry point by hand, or restructure it so the gate on its path can be read.' },
 ].map(r => ({ ...r, tags: ['security', r.cwe, 'auth', ...HIPAA_TAGS] }));
 
