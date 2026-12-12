@@ -91,7 +91,9 @@ async function newestAudit(afterId) {
 }
 const GOOD_NOTE = 'compared every entry point with the ingress rules and the deploy manifest';
 // round 22 (ruling 2): a confirmation binds to the inventory and options hashes too
-const bound = (root) => { const s = F.scanInventory(root); return { scanId: s.scanId, codeHash: s.codeHash, inventoryHash: s.inventoryHash, optionsHash: s.optionsHash }; };
+// round 24 (ruling 2): a confirmation needs the confirmer to have been served every page of the inventory; the hash is
+// the one computed over what was received (the scan's own inventory hash is no longer served)
+const bound = (root, by) => { const first = F.inventoryPage(root, { page: 1, pageSize: 500 }, { by }); const got = [...(first.inventory || [])]; for (let p = 2; p <= first.pages; p++) got.push(...F.inventoryPage(root, { page: p, pageSize: 500 }, { by }).inventory); return { scanId: first.scanId, codeHash: first.codeHash, inventoryHash: F.receivedHashOf(got), optionsHash: first.optionsHash }; };
 
 // ── Ruling 1: skipped files never hide code ──────────────────────────────────────────────────────────────────────
 test('a .min.js that shipped code requires is analysed: its unauthenticated patient dump is in the inventory and the controls are not clean', () => {
@@ -170,7 +172,7 @@ test('the code hash covers skipped, excluded and test files, but not dependency 
 test('editing a skipped .min.js after a confirmation resets it', () => {
   const root = seed({ ...BASE, 'app.js': wardApp(), 'public/chart.min.js': 'var a=1;\n' });
   F.recordScan(root, scanRepo(root, OPTS));
-  F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root) }, { by: 'dr-ward' });
+  F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root, 'dr-ward') }, { by: 'dr-ward' });
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'no-gaps-found');
   appendFileSync(join(root, 'public/chart.min.js'), "fetch('/x');\n");
   F.recordScan(root, scanRepo(root, OPTS));
@@ -196,14 +198,14 @@ test('the HIPAA rows list what was skipped by policy, with the reason', () => {
 test('confirming needs the scanId and codeHash of the latest scan; a stale or missing one is refused with 409', () => {
   const root = seed({ ...BASE, 'app.js': wardApp() });
   F.recordScan(root, scanRepo(root, OPTS));
-  const seen = bound(root);
+  const seen = bound(root, 'dr-ward');
   assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE }, { by: 'dr-ward' }), e => e.status === 409 && /changed since you viewed it/.test(e.message));
   // the code changes and a new scan lands before the confirmation arrives
   appendFileSync(join(root, 'routes/charts.js'), "charts.get('/charts/:id/notes', async (req, res) => res.json((await require('../db').query('SELECT note FROM notes WHERE chart = $1', [req.params.id])).rows));\n");
   F.recordScan(root, scanRepo(root, OPTS));
   assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, ...seen }, { by: 'dr-ward' }), e => e.status === 409 && /changed since you viewed it/.test(e.message));
-  assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, scanId: bound(root).scanId, codeHash: seen.codeHash }, { by: 'dr-ward' }), e => e.status === 409);
-  const c = F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root) }, { by: 'dr-ward' });
+  assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, scanId: bound(root, 'dr-ward').scanId, codeHash: seen.codeHash }, { by: 'dr-ward' }), e => e.status === 409);
+  const c = F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root, 'dr-ward') }, { by: 'dr-ward' });
   assert.equal(c.scanId, bound(root).scanId);
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'no-gaps-found');
 });
@@ -212,13 +214,13 @@ test('the shared local identity cannot confirm, unless the install is single-ope
   const root = seed({ ...BASE, 'app.js': wardApp() });
   F.recordScan(root, scanRepo(root, OPTS));
   for (const by of ['local-operator', 'local', 'browser-page-unpaired']) {
-    assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root) }, { by, via: 'browser-page-unpaired' }), e => e.status === 403 && /named/i.test(e.message), by);
+    assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root, by) }, { by, via: 'browser-page-unpaired' }), e => e.status === 403 && /named/i.test(e.message), by);
   }
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'inventory-needs-confirmation');
   const prev = process.env.CHANDRA_SINGLE_OPERATOR;
   process.env.CHANDRA_SINGLE_OPERATOR = '1';
   try {
-    const c = F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root) }, { by: 'local-operator', via: 'operator-secret' });
+    const c = F.confirmInventory(root, { note: GOOD_NOTE, ...bound(root, 'local-operator') }, { by: 'local-operator', via: 'operator-secret' });
     assert.equal(c.singleOperator, true);
     const a1 = F.hipaaAppFor(root).safeguards[0];
     assert.equal(a1.status, 'no-gaps-found');
@@ -226,6 +228,8 @@ test('the shared local identity cannot confirm, unless the install is single-ope
   } finally { if (prev === undefined) delete process.env.CHANDRA_SINGLE_OPERATOR; else process.env.CHANDRA_SINGLE_OPERATOR = prev; }
 });
 
+// round 24 (ruling 2): the admin fetches every page over HTTP and sends the hash of what it received
+const httpReceived = async (root) => { const p = await (await call('GET', `/api/security/findings/inventory?root=${encodeURIComponent(root)}&pageSize=500`, { token: admin })).json(); return F.receivedHashOf(p.inventory); };
 test('HTTP: the confirm POST needs {scanId, codeHash}; the page identity is refused; a bound named confirmation passes with a receipt', async () => {
   const root = seed({ ...BASE, 'app.js': wardApp() });
   F.recordScan(root, scanRepo(root, OPTS));
@@ -239,7 +243,7 @@ test('HTTP: the confirm POST needs {scanId, codeHash}; the page identity is refu
   const op = await call('POST', '/api/security/findings/inventory/confirm', { headers: { [OPERATOR_HEADER]: operatorSecret() }, body: { root, note: GOOD_NOTE, scanId: row.scanId, codeHash: row.codeHash } });
   assert.equal(op.status, 403, await op.clone().text());
   const prev = listReceipts({ kind: 'admin_audit', limit: 1 })[0]?.id ?? null;
-  const ok = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { root, note: GOOD_NOTE, scanId: row.scanId, codeHash: row.codeHash, inventoryHash: row.inventoryHash, optionsHash: row.optionsHash } });
+  const ok = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { root, note: GOOD_NOTE, scanId: row.scanId, codeHash: row.codeHash, inventoryHash: await httpReceived(root), optionsHash: row.optionsHash } });
   assert.equal(ok.status, 201, await ok.clone().text());
   const rc = await newestAudit(prev);
   const text = JSON.stringify(rc.receipt) + String(rc.deliverable);

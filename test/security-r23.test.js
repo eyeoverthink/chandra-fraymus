@@ -124,8 +124,9 @@ test('clinic-bypass: the login that ignores the compare result, the body-spreadi
   assert.equal(miss.length, 3, JSON.stringify(r.findings.map(f => `${f.ruleId} ${f.file}:${f.line} ${f.message}`)));
   for (const id of AC) assert.equal(hip(root, r)[id].status, 'gap', `${id}: ${hip(root, r)[id].summary}`);
   F.recordScan(root, r);
-  const s = F.scanInventory(root);
-  F.confirmInventory(root, { note: NOTE, scanId: s.scanId, codeHash: s.codeHash, inventoryHash: s.inventoryHash, optionsHash: s.optionsHash }, { by: 'dr-alice' });
+  // round 24 (ruling 2): dr-alice is served every entry, and sends the hash of what she received
+  const s = F.inventoryPage(root, { page: 1, pageSize: 500 }, { by: 'dr-alice' });
+  F.confirmInventory(root, { note: NOTE, scanId: s.scanId, codeHash: s.codeHash, inventoryHash: F.receivedHashOf(s.inventory), optionsHash: s.optionsHash }, { by: 'dr-alice' });
   for (const id of AC) assert.notEqual(F.hipaaAppFor(root).safeguards.find(x => x.id === id).status, 'no-gaps-found', 'a confirmation never turns a gap into no-gaps-found');
 });
 
@@ -279,11 +280,12 @@ test('every entry is stored: the scan keeps the whole inventory, not the first 1
   assert.equal(F.scanInventory(MONO).inventory.length, MONO_SCAN.coverage.auth.entryCount);
 });
 
-test('the inventory route serves every entry in pages of at most 500, with the total and the inventoryHash; the bypass login is in the served list', async () => {
+test('the inventory route serves every entry in pages of at most 500, with the total (round 24: never the inventoryHash); the bypass login is in the served list', async () => {
   const first = await pageOf(1, 5000);
   assert.equal(first.pageSize, 500, 'at most 500 a page');
   assert.equal(first.total, MONO_SCAN.coverage.auth.entryCount);
-  assert.equal(first.inventoryHash, MONO_SCAN.coverage.inventoryHash);
+  assert.equal(first.inventoryHash, undefined, 'round 24 (ruling 2): the inventory hash is not served');
+  assert.equal(first.inventoryHashPrefix, undefined);
   assert.equal(first.inventory.length, 500);
   assert.equal(first.pages, Math.ceil(first.total / 500));
   const all = [...first.inventory];
@@ -292,8 +294,8 @@ test('the inventory route serves every entry in pages of at most 500, with the t
   const login = all.find(e => e.method === 'POST' && e.path === '/auth/login');
   assert.ok(login, 'the bypass login is served');
   assert.equal(login.state, 'gap');
-  assert.equal(await M.inventoryHashOf(all, first.inventoryHashPrefix), first.inventoryHash, 'the client hash of every served entry equals the server inventoryHash');
-  assert.notEqual(await M.inventoryHashOf(first.inventory, first.inventoryHashPrefix), first.inventoryHash, 'one page is not the whole inventory');
+  assert.equal(await M.inventoryHashOf(all), F.receivedHashOf(F.scanInventory(MONO).inventory), 'the client hash of every served entry equals the server hash of the stored entries');
+  assert.notEqual(await M.inventoryHashOf(first.inventory), F.receivedHashOf(F.scanInventory(MONO).inventory), 'one page is not the whole inventory');
 });
 
 test('panel logic: the panel loads every page before it can confirm, and sends the hash of what it received', async () => {
@@ -302,7 +304,7 @@ test('panel logic: the panel loads every page before it can confirm, and sends t
   const view = await M.loadInventory(fetchPage, { onPage: (got, total) => progress.push([got, total]) });
   assert.equal(view.complete, true);
   assert.equal(view.entries.length, MONO_SCAN.coverage.auth.entryCount);
-  assert.equal(view.hash, MONO_SCAN.coverage.inventoryHash);
+  assert.equal(view.hash, F.receivedHashOf(F.scanInventory(MONO).inventory));
   assert.equal(progress.at(-1)[0], view.entries.length);
   assert.equal(M.canConfirm(view), true);
   assert.equal(M.canConfirm({ ...view, complete: false }), false);
@@ -327,10 +329,12 @@ test('panel logic: the SHA-256 used where the page has no crypto.subtle matches 
 test('confirm: a hash over only the entries of the first page is refused (409); the hash of every entry passes', async () => {
   const first = await pageOf(1, 500);
   const bind = { root: MONO, note: NOTE, scanId: first.scanId, codeHash: first.codeHash, optionsHash: first.optionsHash };
-  const short = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { ...bind, inventoryHash: await M.inventoryHashOf(first.inventory, first.inventoryHashPrefix) } });
+  const short = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { ...bind, inventoryHash: await M.inventoryHashOf(first.inventory) } });
   assert.equal(short.status, 409, await short.clone().text());
-  assert.match(await short.text(), /every entry|whole inventory|changed since you viewed/i);
-  const view = await M.loadInventory((page, size) => pageOf(page, size));
+  assert.match(await short.text(), /every entry|whole inventory|changed since you viewed|every page/i);
+  // round 24 (ruling 2): the confirming admin must be served every page itself
+  const asAdmin = async (page, size) => (await call('GET', `/api/security/findings/inventory?root=${encodeURIComponent(MONO)}&page=${page}&pageSize=${size}`, { token: admin })).json();
+  const view = await M.loadInventory(asAdmin);
   const ok = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: M.confirmBody(MONO, NOTE, view.meta, view) });
   assert.equal(ok.status, 201, await ok.clone().text());
   // the inventory holds a gap (the bypass login), so the control still reads gap, never no-gaps-found

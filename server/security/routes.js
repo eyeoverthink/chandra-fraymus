@@ -8,7 +8,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { can, adminActor, pageVia } from '../mcp/auth.js';
 import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
-import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor } from './findings.js';
+import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor, servedCoverage } from './findings.js';
 import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
@@ -50,7 +50,9 @@ export function installSecurityRoutes(app) {
   //    (ADMIN_API_ROUTES in server/mcp/auth.js), so each leaves a chained signed admin_audit receipt naming who.
   app.get('/api/security/findings', findingsRead, route((req, res) => {
     const root = req.query.root ? String(req.query.root) : null;
-    res.json({ findings: listScanFindings({ root, status: req.query.status || null, severity: req.query.severity || null }), summary: findingsSummary({ root }), statuses: FINDING_STATUSES, defaultRoot: REPO_ROOT });
+    const summary = findingsSummary({ root });
+    if (summary?.lastRun) summary.lastRun = { ...summary.lastRun, coverage: servedCoverage(summary.lastRun.coverage) };   // round 24: never the inventory hash
+    res.json({ findings: listScanFindings({ root, status: req.query.status || null, severity: req.query.severity || null }), summary, statuses: FINDING_STATUSES, defaultRoot: REPO_ROOT });
   }));
   app.post('/api/security/findings/scan', route(async (req, res) => {
     const path = resolve(String(req.body?.path || REPO_ROOT));
@@ -64,11 +66,12 @@ export function installSecurityRoutes(app) {
   // round 21 (ruling 1): the inventory of entry points of the last scan, and an admin's confirmation that it is complete.
   // Literal paths, before /:fp. The POST is an admin write (ADMIN_API_ROUTES), so it leaves a signed admin_audit receipt
   // naming who confirmed, with the scan's code hash in its detail.
-  // round 23 (ruling 3): every entry, paged (?page=1&pageSize=500, at most 500 a page), with the total and the
-  // inventory hash, so the panel can load every page and send the hash of what it received
+  // round 23 (ruling 3): every entry, paged (?page=1&pageSize=500, at most 500 a page), with the total.
+  // round 24 (ruling 2): the inventory hash is not served; each page served is recorded for the principal who fetched it
+  // (the same identity a confirm is made by), and a confirm needs that principal to have fetched every entry
   app.get('/api/security/findings/inventory', findingsRead, route((req, res) => {
     if (!req.query.root) return res.status(400).json({ error: 'send ?root=<scanned folder>[&page=1&pageSize=500]' });
-    res.json(inventoryPage(String(req.query.root), { page: req.query.page ?? 1, pageSize: req.query.pageSize ?? undefined }));
+    res.json(inventoryPage(String(req.query.root), { page: req.query.page ?? 1, pageSize: req.query.pageSize ?? undefined }, { by: adminActor(req).principal }));
   }));
   // round 21b (ruling 2): the body names the scan and code hash the person viewed ({ root, note, scanId, codeHash }); a
   // newer scan is a 409 "the inventory changed since you viewed it". The shared local identity is refused (403) unless
@@ -77,7 +80,7 @@ export function installSecurityRoutes(app) {
     if (!req.body?.root) return res.status(400).json({ error: 'send { root, note, scanId, codeHash, inventoryHash, optionsHash }' });
     const actor = adminActor(req);
     const c = confirmInventory(String(req.body.root), { note: req.body?.note, scanId: req.body?.scanId ?? null, codeHash: req.body?.codeHash ?? null, inventoryHash: req.body?.inventoryHash ?? null, optionsHash: req.body?.optionsHash ?? null }, { by: actor.principal, via: actor.via });
-    res.locals.auditDetail = { action: 'inventory.confirm', root: c.root, scan: c.scanId, codeHash: c.codeHash, inventoryHash: c.inventoryHash, optionsHash: c.optionsHash, entryCount: c.entryCount, confirmation: c.id, ...(c.singleOperator ? { singleOperator: true, status: 'confirmed on a single-operator install' } : {}) };
+    res.locals.auditDetail = { action: 'inventory.confirm', root: c.root, scan: c.scanId, codeHash: c.codeHash, optionsHash: c.optionsHash, entryCount: c.entryCount, confirmation: c.id, ...(c.singleOperator ? { singleOperator: true, status: 'confirmed on a single-operator install' } : {}) };
     res.status(201).json(c);
   }));
   app.get('/api/security/findings/:fp', findingsRead, route((req, res) => {

@@ -17,6 +17,7 @@ import { db } from '../db.js';
 import { RULE_BY_ID } from './rules.js';
 import { safeSnippet, LIKELY_SAFE, isAdvisory } from './tier.js';
 import { hipaaForScan } from './hipaa.js';
+import { inventoryHashOf } from './scan.js';
 export { safeSnippet };
 
 db.exec(`CREATE TABLE IF NOT EXISTS scan_runs (id TEXT PRIMARY KEY, root TEXT NOT NULL, started_at INTEGER NOT NULL, ms INTEGER, scanner_version TEXT,
@@ -44,6 +45,9 @@ db.exec('CREATE INDEX IF NOT EXISTS scan_inventory_confirmations_root ON scan_in
 try { db.exec('ALTER TABLE scan_inventory_confirmations ADD COLUMN single_operator INTEGER'); } catch { /* already there */ }
 // round 22 (ruling 2): a confirmation binds to the inventory and the scan options too, not only the code
 for (const col of ['inventory_hash TEXT', 'options_hash TEXT']) { try { db.exec(`ALTER TABLE scan_inventory_confirmations ADD COLUMN ${col}`); } catch { /* already there */ } }
+// round 24 (ruling 2): which entries of which scan each principal was served ([start_idx, end_idx) of the stored list)
+db.exec(`CREATE TABLE IF NOT EXISTS scan_inventory_fetches (root TEXT NOT NULL, scan_id TEXT NOT NULL, principal TEXT NOT NULL, start_idx INTEGER NOT NULL, end_idx INTEGER NOT NULL,
+  at INTEGER NOT NULL, PRIMARY KEY (root, scan_id, principal, start_idx, end_idx))`);
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -403,17 +407,44 @@ export function scanInventory(root) {
 /** Round 23 (ruling 3): at most this many entries a page; every entry is served across the pages. */
 export const INVENTORY_MAX_PAGE = 500;
 /**
- * Round 23 (ruling 3): one page of the last scan's inventory, with the total, the page count and the inventory hash
- * (and the prefix of its canonical form), so a client can fetch every page and hash exactly what it received.
+ * Round 24 (ruling 2): the form of the hash a client computes over the entries it received (scan.js inventoryHashOf
+ * with this prefix; client/src/panels/securityFindings.js RECEIVED_HASH_PREFIX). The scan's own inventory hash is never
+ * served, so it cannot be echoed back.
  */
-export function inventoryPage(root, { page = 1, pageSize = INVENTORY_MAX_PAGE } = {}) {
-  const all = scanInventory(root);
+export const RECEIVED_HASH_PREFIX = 'chandra-inventory-received/1';
+export const receivedHashOf = (entries) => inventoryHashOf(entries || [], RECEIVED_HASH_PREFIX);
+/** Round 24 (ruling 2): what a client may see of the scan's coverage: everything but the inventory hash and its form. */
+export function servedCoverage(cov) {
+  if (!cov || typeof cov !== 'object') return cov ?? null;
+  const { inventoryHash: _h, inventoryHashPrefix: _p, ...rest } = cov;
+  return rest;
+}
+const servedConfirmation = (c) => { if (!c) return c; const { inventoryHash: _h, ...rest } = c; return rest; };
+const recordFetch = db.prepare('INSERT OR IGNORE INTO scan_inventory_fetches (root, scan_id, principal, start_idx, end_idx, at) VALUES (?, ?, ?, ?, ?, ?)');
+/** Round 24 (ruling 2): how many distinct entries of scan `scanId` the principal was served. */
+export function entriesFetched(root, scanId, by) {
+  if (!scanId || !by) return 0;
+  const rows = db.prepare('SELECT start_idx AS s, end_idx AS e FROM scan_inventory_fetches WHERE root = ? AND scan_id = ? AND principal = ? ORDER BY start_idx, end_idx').all(normRoot(root), String(scanId), canonicalPrincipal(by));
+  let covered = 0, reach = 0;
+  for (const r of rows) { if (r.e <= reach) continue; covered += r.e - Math.max(r.s, reach); reach = r.e; }
+  return covered;
+}
+/**
+ * Round 23 (ruling 3): one page of the last scan's inventory, with the total and the page count. Round 24 (ruling 2):
+ * the page served is recorded for the principal who fetched it (`by`, canonical), and the inventory hash and its
+ * canonical prefix are not served; `fetchedByYou` says how many entries of this scan that principal has been served.
+ */
+export function inventoryPage(root, { page = 1, pageSize = INVENTORY_MAX_PAGE } = {}, { by = null, at = now() } = {}) {
+  const { inventoryHash: _h, inventoryHashPrefix: _p, ...all } = scanInventory(root);
   const size = Math.max(1, Math.min(INVENTORY_MAX_PAGE, Math.floor(Number(pageSize)) || INVENTORY_MAX_PAGE));
   const list = Array.isArray(all.inventory) ? all.inventory : null;
   const total = list ? list.length : 0;
   const pages = Math.max(1, Math.ceil(total / size));
   const p = Math.max(1, Math.floor(Number(page)) || 1);
-  return { ...all, inventory: list ? list.slice((p - 1) * size, p * size) : null, page: p, pageSize: size, pages, total };
+  const start = Math.min(total, (p - 1) * size), end = Math.min(total, p * size);
+  if (by && all.scanId && end > start) recordFetch.run(all.root, all.scanId, canonicalPrincipal(by), start, end, at);
+  return { ...all, confirmation: servedConfirmation(all.confirmation), inventory: list ? list.slice(start, end) : null, page: p, pageSize: size, pages, total,
+    ...(by ? { fetchedByYou: entriesFetched(root, all.scanId, by) } : {}) };
 }
 
 /** Round 21b (ruling 2): the install declares one operator, so the shared local identity may confirm (and says so). */
@@ -446,19 +477,26 @@ export function confirmInventory(root, { note = null, scanId = null, codeHash = 
   const partial = Array.isArray(cov.partialScan) ? cov.partialScan : [];
   if (partial.length) throw err(`this scan cannot be confirmed: it did not look at the whole application (${partial.map(x => x.why).join('; ')}). Rescan without exclusions and confirm that scan.`, 409);
   if (!cov.inventoryHash || !cov.optionsHash) throw err('the last scan recorded no inventory or options hash (an older scan): rescan before confirming', 409);
-  // round 22 (ruling 2): ...and to the inventory and scan options it showed. Round 23 (ruling 3): the inventory hash is
-  // the one the panel computed over the entries it received, so a match proves the person was served every entry
-  if (String(scanId ?? '') === run.id && String(codeHash ?? '') === cov.codeHash && String(optionsHash ?? '') === cov.optionsHash && String(inventoryHash ?? '') !== cov.inventoryHash) {
-    throw err(`the inventory hash sent (${inventoryHash ? String(inventoryHash).slice(0, 12) : 'none'}) is not the hash of every entry of scan ${run.id} (${entryCount} entries, inventory hash ${cov.inventoryHash.slice(0, 12)}): load every page of the inventory, check every entry, and confirm again`, 409);
+  // round 22 (ruling 2): ...and to the scan options it showed
+  if (String(scanId ?? '') !== run.id || String(codeHash ?? '') !== cov.codeHash || String(optionsHash ?? '') !== cov.optionsHash) {
+    throw err(`${INVENTORY_CHANGED}: ${scanId ? `you viewed scan ${String(scanId).slice(0, 40)}${codeHash ? ` (code hash ${String(codeHash).slice(0, 12)})` : ''}` : 'the request named no scan id and code hash'}${scanId && String(optionsHash ?? '') !== cov.optionsHash ? ' with other (or no) scan options' : ''}, but the latest scan of this folder is ${run.id} (code hash ${cov.codeHash.slice(0, 12)}). Reload the inventory, check it, and confirm again.`, 409);
   }
-  if (String(scanId ?? '') !== run.id || String(codeHash ?? '') !== cov.codeHash || String(inventoryHash ?? '') !== cov.inventoryHash || String(optionsHash ?? '') !== cov.optionsHash) {
-    throw err(`${INVENTORY_CHANGED}: ${scanId ? `you viewed scan ${String(scanId).slice(0, 40)}${codeHash ? ` (code hash ${String(codeHash).slice(0, 12)})` : ''}` : 'the request named no scan id and code hash'}${scanId && (String(inventoryHash ?? '') !== cov.inventoryHash || String(optionsHash ?? '') !== cov.optionsHash) ? ' with another (or no) inventory or options hash' : ''}, but the latest scan of this folder is ${run.id} (code hash ${cov.codeHash.slice(0, 12)}). Reload the inventory, check it, and confirm again.`, 409);
+  // round 24 (ruling 2): proof the person was served every entry. The server recorded which entries of this scan this
+  // principal fetched; every one must have been served to THEM (another person's fetches do not count), and the hash
+  // they send must be the hash of exactly those entries as received (the scan's own inventory hash is never served).
+  const fetched = entriesFetched(root, run.id, by);
+  if (fetched < entryCount) {
+    throw err(`you have been served ${fetched} of the ${entryCount} entries of scan ${run.id} (fetched ${fetched} of ${entryCount}): open every page of the inventory yourself, check every entry, and confirm again. Pages fetched by someone else do not count.`, 409);
+  }
+  const expected = receivedHashOf(cov.auth.entries);
+  if (String(inventoryHash ?? '') !== expected) {
+    throw err(`the hash you sent (${inventoryHash ? String(inventoryHash).slice(0, 12) : 'none'}) is not the hash of the ${entryCount} entries you were served: reload every page of the inventory, check every entry, and confirm again`, 409);
   }
   const id = 'inv-' + randomUUID().slice(0, 12);
   const who = String(by).normalize('NFKC').trim().slice(0, 120);
   db.prepare('INSERT INTO scan_inventory_confirmations (id, root, scan_id, code_hash, inventory_hash, options_hash, entry_count, note, by, via, at, single_operator) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
     .run(id, normRoot(root), run.id, cov.codeHash, cov.inventoryHash, cov.optionsHash, entryCount, String(note).trim(), who, via == null ? null : String(via).slice(0, 60), at, single ? 1 : 0);
-  return { ...inventoryConfirmation(root), sharedIdentity: single, ...(single ? { status: 'confirmed on a single-operator install' } : {}) };
+  return { ...servedConfirmation(inventoryConfirmation(root)), sharedIdentity: single, ...(single ? { status: 'confirmed on a single-operator install' } : {}) };
 }
 
 /** The scanned app's 164.312 table from the store: findings, the last run's coverage and the inventory confirmation. */
