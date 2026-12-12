@@ -45,7 +45,7 @@ import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve,
 import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
 import { nationalTable, pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
-import { publicUrlPlain, publicUrlProblem, siteUrlPlain, siteUrlProblem } from './public-url.js';
+import { placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlPlain, siteUrlProblem } from './public-url.js';
 import { searchNorm } from './digits.js';
 import { NATIONAL_POSTAL, POSTAL_FORMATS } from './postal-centroids.js';
 import { BUILDER_WRITTEN_LOCALES, DATE_LETTERS_EXTRA, FORM_ERRORS, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, SEARCH_UI, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
@@ -1907,6 +1907,12 @@ function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.loca
     if (why) add(`${why} (${x.where})`, `The ${x.field === 'bookingUrl' ? 'booking form' : 'appointment request form'} sends visitors' details to ${JSON.stringify(String(x.url ?? '').slice(0, 120))}, but ${publicUrlPlain(x.url) || 'that is not a public secure (https) web address'}. Enter the public https address of the service that receives them under ${x.field === 'bookingUrl' ? 'Booking address' : 'Request form address'}.`,
       { kind: 'formUrl', field: x.field, url: String(x.url ?? '').slice(0, 300) });
   }
+  // round 22 ruling: no reserved or placeholder host ships anywhere (emails, links, assets, a booking address whose form
+  // was removed). The site address and form receivers have their own lines above; interface strings name the site's own
+  // domain once it has an address (site.json and the pages), so they are not listed.
+  for (const x of placeholderHostPlaces(spec)) add(`${x.path}: "${x.host}" is a reserved or placeholder host (${x.email ? 'email address' : 'web address'}); no built page may carry it. Fix: replace it in the Site CMS.`,
+    `Your site still shows ${x.email ? `the email address ${x.text}` : `the address ${x.host}`}${x.label ? ` (${x.label})` : ''}, a name used only in examples and tests that reaches nobody. Replace it with your real ${x.email ? 'email address' : 'address'} before publishing.`,
+    { kind: 'placeholderHost', host: x.host, path: x.path, field: x.field });
   for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) if (!englishNow.has(l)) add(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`,
     `The ${langNameEn(l)} pages still have their menu, buttons and form labels in English. Add the ${langNameEn(l)} wording for them (a translation file fills them all at once), or choose "Publish in English for now" for ${langNameEn(l)}.`,
     { kind: 'ui', locale: l });
@@ -1945,6 +1951,37 @@ export function groupPlaceholders(list) {
   const groups = [...grouped].map(k => { const [l, field] = k.split('|'); return { list: l, field, items: by.get(k).map(x => ({ path: x.path, label: x.label })) }; });
   const single = list.map(x => ({ ...x, fields: x.fields.filter(f => !grouped.has(`${listOf(x.path)}|${f}`)) })).filter(x => x.fields.length);
   return { groups, single };
+}
+
+/**
+ * Round 22 ruling: every string in the spec that writes a reserved or placeholder host as a web or email address, except
+ * the site address (siteUrl line), the form receivers (formUrl lines) and the interface tables (the builder writes the
+ * site's own domain into their email example). [{ path, host, email, text, label, field }], one per host and path.
+ */
+const HOST_SCAN_SKIP = new Set(['ui', 'baseUrl', 'englishForNow', 'uiTranslatedKeys', 'siteUrlSet', 'emergency', 'claims', 'confirmed', 'placeholder']);
+export function placeholderHostPlaces(spec) {
+  const out = [];
+  const forms = formTargets(spec);
+  const skipUrl = new Set(forms.map(x => String(x.url ?? '')));
+  const walk = (v, path, key) => {
+    if (typeof v === 'string') {
+      if (skipUrl.has(v) && (key === 'engineUrl' || key === 'action')) return;
+      for (const host of placeholderHostsIn(v)) {
+        const email = new RegExp(`@${host.replace(/[.]/g, '\\.')}`, 'i').test(v);
+        const text = email ? (new RegExp(`[^\\s<>"'(),;:]+@${host.replace(/[.]/g, '\\.')}`, 'i').exec(v)?.[0] || host) : host;
+        const field = key === 'engineUrl' ? 'bookingUrl' : null;
+        out.push({ path, host, email, text, field, label: key === 'email' ? 'contact email' : key === 'engineUrl' ? 'booking address' : key === 'href' || key === 'url' ? 'a link' : null });
+      }
+      return;
+    }
+    if (Array.isArray(v)) return v.forEach((x, i) => walk(x, `${path}[${i}]`, key));
+    if (!isObj(v)) return;
+    for (const [k, x] of Object.entries(v)) if (!HOST_SCAN_SKIP.has(k)) walk(x, path ? `${path}.${k}` : k, LOC_KEY.test(k) ? key : k);
+  };
+  walk(spec, '', '');
+  // one line per address (a clinic listed on several pages is one line)
+  const seen = new Set();
+  return out.filter(x => { const k = `${x.host}|${x.text}`; if (seen.has(k)) return false; seen.add(k); return true; });
 }
 
 /** Every URL a form on the site sends visitors' input to: [{ field (the brief's name for it), where, url }]. */
