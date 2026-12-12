@@ -34,6 +34,7 @@ const HIPAA = { met: { label: 'Met', color: '#22c55e' }, partial: { label: 'Part
  */
 export const INVENTORY_STATES = [
   { id: 'gap', label: 'Gap', color: '#dc2626', help: 'Reaches protected data with no gate on its path.' },
+  { id: 'authz-unknown', label: 'Authorization unknown', color: '#f97316', help: 'Signed-in callers reach it and it loads or changes a record by an id from the request, but no check ties that record to the caller: no where-term on the caller\'s id or clinic, and no ownership or role check that refuses first.' },
   { id: 'unknown', label: 'Unknown', color: '#f59e0b', help: 'The scanner could not tell (a mount it could not resolve, or a handler it could not read).' },
   { id: 'unmodelled', label: 'Unmodelled', color: '#f59e0b', help: 'A way in the scanner recognises but has no model for.' },
   { id: 'gated', label: 'Gated', color: '#22c55e', help: 'An authentication gate is on its path.' },
@@ -48,6 +49,15 @@ export function inventoryGroups(inventory) {
   const known = INVENTORY_STATES.filter(s => by.has(s.id)).map(s => ({ ...s, entries: by.get(s.id) }));
   const other = [...by.keys()].filter(k => !INVENTORY_STATES.some(s => s.id === k)).map(k => ({ ...inventoryStateMeta(k), entries: by.get(k) }));
   return [...known, ...other];
+}
+/**
+ * Round 25 (ruling 3): an entry the scan root declares public by design (.chandra-security.json publicEntries), in
+ * words: its reason, who approved it, and whether it counts yet (two different named admins).
+ */
+export function declarationLine(d) {
+  if (!d) return '';
+  const by = (d.approvedBy || []).join(' and ');
+  return `${d.method} ${d.path} is declared public by design: "${d.reason}". ${d.approved ? `Approved by ${by}: it counts as public.` : by ? `Approved by ${by}; a second, different named admin must approve it before it counts.` : 'Not approved yet: two different named admins must approve it before it counts.'}`;
 }
 /** The confirmation line under the inventory: who confirmed and when, or why it no longer counts. */
 export function confirmationLine(c, now = Date.now()) {

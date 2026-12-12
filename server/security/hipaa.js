@@ -215,6 +215,12 @@ export const RULE_TO_HIPAA = {
   'jwt/weak-secret': [['164.312(d)', 'Person or entity authentication (guessable signing key)']],
   'jwt/no-algorithm-pin': [['164.312(d)', 'Person or entity authentication']],
   'jwt/ignore-expiration': [['164.312(d)', 'Person or entity authentication'], ['164.312(a)(1)', 'Automatic logoff (tokens never expire)']],
+  // round 25
+  'express/tenant-from-request': [['164.312(a)(1)', 'Access control (another tenant’s records reachable)']],
+  'express/csrf': [['164.312(a)(1)', 'Access control (actions taken in a signed-in user’s name from another site)'], ['164.312(d)', 'Person or entity authentication (the request is not proven to come from the person)']],
+  'js/unsafe-upload': [['164.312(c)(1)', 'Integrity (uploaded files served or overwritten)'], ['164.312(a)(1)', 'Access control (files placed where others fetch them)']],
+  'js/weak-random': [['164.312(d)', 'Person or entity authentication (guessable tokens)']],
+  'js/insecure-secret-compare': [['164.312(d)', 'Person or entity authentication (a key check that passes without the key)']],
   'deps/vulnerable-dependency': [['164.312(c)(1)', 'Integrity (a component with a published vulnerability)']],
   // round 19: TLS facts read from code, config and IaC drive transmission security
   'tls/verification-disabled': [['164.312(e)(1)', 'Transmission security: integrity controls and encryption (certificate checks off)']],
@@ -267,10 +273,18 @@ export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code f
  * not-assessed (no scanner rule looks at it, e.g. audit controls). Never "met". Works on scanRepo() findings or on
  * stored findings (listScanFindings), whose fixed, gone and confirmed false-positive entries drop out.
  */
-export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null, scanId = null } = {}) {
+export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null, scanId = null, approvedEntries = null } = {}) {
   // review r18: a root with no scan on record is "not scanned", never "no findings" (absence of a scan is not evidence)
   const wasScanned = scanned ?? (findings || []).length > 0;
-  const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending'));
+  // round 25 (ruling 3): an entry declared public by design in .chandra-security.json counts as public only once two
+  // different named admins approved that declaration (`approvedEntries`: { id -> [names] }); its missing-auth finding
+  // then leaves the count. Unapproved declarations change nothing.
+  const approvals = approvedEntries instanceof Map ? approvedEntries : new Map(Object.entries(approvedEntries || {}));
+  const declaredOk = (e) => !!(e && e.declared && (approvals.get(e.declared.id) || []).length >= 2);
+  const rawEntries = coverage?.auth?.entries || null;
+  const approvedAt = new Set((rawEntries || []).filter(declaredOk).map(e => `${e.file}:${e.line}`));
+  const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending'))
+    .filter(x => !(x.ruleId === 'express/missing-auth' && approvedAt.has(`${x.file}:${x.line}`)));
   // round 19 (F2): statuses follow coverage. "No scanner findings" needs files of a language with rules for the
   // safeguard to have been analysed, and at least 90% of the code files read; otherwise it is "not assessed" (none
   // read) or "partially assessed" (some read). A scan whose coverage was not recorded cannot claim "no findings".
@@ -359,8 +373,13 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
     let inventory, confirmationOut;
     if (s.id === '164.312(a)(1)' || s.id === '164.312(d)') {
       inventory = cov?.auth?.entries || null;
+      // round 25 (ruling 3): approved declarations read public (with who approved), unapproved ones keep their state
+      if (inventory && inventory.some(e => e.declared)) inventory = inventory.map(e => (e.declared ? { ...e, declared: { ...e.declared, approvedBy: approvals.get(e.declared.id) || [], approved: declaredOk(e) }, ...(declaredOk(e) ? { state: 'public', why: `declared public by design in .chandra-security.json (${e.declared.reason}), approved by ${(approvals.get(e.declared.id) || []).slice(0, 2).join(' and ')}; the scanner found: ${e.why}` } : {}) } : e));
       const entryCount = Number.isFinite(cov?.auth?.entryCount) ? cov.auth.entryCount : (inventory ? inventory.length : 0);
-      const states = cov?.auth?.stateCounts || (inventory || []).reduce((m, e) => { m[e.state] = (m[e.state] || 0) + 1; return m; }, {});
+      const states = inventory && inventory.some(e => e.declared) ? inventory.reduce((m, e) => { m[e.state] = (m[e.state] || 0) + 1; return m; }, {})
+        : cov?.auth?.stateCounts || (inventory || []).reduce((m, e) => { m[e.state] = (m[e.state] || 0) + 1; return m; }, {});
+      const declaredCount = (inventory || []).filter(e => e.declared?.approved).length;
+      const authzUnknown = states['authz-unknown'] || 0;
       const signals = cov?.surface?.signals || [];
       const ep = (k) => `${k} entry point${k === 1 ? '' : 's'}`;
       // round 22 (ruling 2): valid only for the same code, the same inventory and the same scan options
@@ -376,11 +395,13 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
         } else summary = `${summary} 0 entry points were found${signals.length ? ` although the code has server signals (${sig})` : ''}.`;
       } else if (status === 'no-findings') {
         if (!inventory) { status = 'partially-assessed'; summary = 'The scan recorded no inventory of entry points (an older scan): rescan before reading this as clean.'; }
-        else if (states.gap || states.unknown || states.unmodelled) {
+        else if (states.gap || states.unknown || states.unmodelled || authzUnknown) {
+          // round 25 (ruling 1): authz-unknown entries (a record named by the request, not scoped to the caller) are not
+          // assessed for access control: never clean, whatever was confirmed
           status = states.gap ? 'partial' : 'partially-assessed';
-          summary = `The inventory still holds ${[states.gap ? `${states.gap} gap(s) whose findings were triaged` : '', states.unknown ? `${states.unknown} unknown` : '', states.unmodelled ? `${states.unmodelled} unmodelled` : ''].filter(Boolean).join(', ')} of ${ep(entryCount)}, so it cannot read as clean${confirmation ? ', whatever was confirmed' : ''}.`;
+          summary = `The inventory still holds ${[states.gap ? `${states.gap} gap(s) whose findings were triaged` : '', authzUnknown ? `${authzUnknown} authz-unknown (a signed-in caller names a record by id and no check ties it to the caller: authorization not assessed)` : '', states.unknown ? `${states.unknown} unknown` : '', states.unmodelled ? `${states.unmodelled} unmodelled` : ''].filter(Boolean).join(', ')} of ${ep(entryCount)}, so it cannot read as clean${confirmation ? ', whatever was confirmed' : ''}.`;
         } else {
-          const parts = [states.gated ? `${states.gated} gated` : '', states.public ? `${states.public} public by design (each with its reason)` : '', states.modelled ? `${states.modelled} listener(s) of a modelled app` : ''].filter(Boolean).join(', ');
+          const parts = [states.gated ? `${states.gated} gated` : '', states.public ? `${states.public} public by design (each with its reason${declaredCount ? `; ${declaredCount} declared in .chandra-security.json and approved by two admins` : ''})` : '', states.modelled ? `${states.modelled} listener(s) of a modelled app` : ''].filter(Boolean).join(', ');
           if (hashOk) {
             status = 'no-gaps-found';
             summary = `No gaps found in the confirmed inventory (${ep(entryCount)})${parts ? `: ${parts}` : ''}. ${confirmation.by} confirmed${confirmation.singleOperator ? ' (confirmed on a single-operator install: the shared local identity, not a named admin)' : ''} on ${when(confirmation.at)} that this inventory is complete, for this exact code (hash ${String(cov.codeHash).slice(0, 12)}).${structural.length ? ` ${structural.length} likely-safe shown.` : ''}${advisories.length ? ` ${advisories.length} advisory item(s) shown for information.` : ''}`;

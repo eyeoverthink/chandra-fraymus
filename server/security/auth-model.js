@@ -17,8 +17,10 @@ import { posix } from 'node:path';
 import { buildRouterGraph } from './router-graph.js';
 
 const IDENT = /^[A-Za-z_$][\w$]*$/;
-export const CRED_READ = /(?:cookies\??\.(?:token|session|sid|jwt|auth\w*)|cookies\[['"](?:token|session|sid|jwt|auth\w*)['"]\]|headers\??\.authorization\b|headers\[['"]authorization['"]\]|headers\[['"]x-api-key['"]\]|\.get\s*\(\s*['"](?:authorization|x-api-key)['"]\s*\)|\.header\s*\(\s*['"](?:authorization|x-api-key)['"]\s*\)|req\.(?:user|principal)\b|req\.session\??\.user\b|ctx\.state\.user\b|request\.user\b)/i;
-const VERIFIED_DIRECT = /req\.(?:user|principal)\b|req\.session\??\.user\b|ctx\.state\.user\b|request\.user\b/;
+export const CRED_READ = /(?:cookies\??\.(?:token|session|sid|jwt|auth\w*)|cookies\[['"](?:token|session|sid|jwt|auth\w*)['"]\]|headers\??\.authorization\b|headers\[['"]authorization['"]\]|headers\[['"]x-api-key['"]\]|\.get\s*\(\s*['"](?:authorization|x-api-key)['"]\s*\)|\.header\s*\(\s*['"](?:authorization|x-api-key)['"]\s*\)|req\.(?:user|principal)\b|req\.session\??\.(?:user\w*|staff\w*|account\w*|member\w*|uid|principal)\b|ctx\.state\.user\b|request\.user\b)/i;
+// round 25: a session value (express-session / cookie-session keep it server-side or signed) names a signed-in caller:
+// req.session.user, req.session.staffId, req.session.userId, req.session.accountId ...
+const VERIFIED_DIRECT = /req\.(?:user|principal)\b|req\.session\??\.(?:user\w*|staff\w*|account\w*|member\w*|uid|principal)\b|ctx\.state\.user\b|request\.user\b/;
 export const REJECTS_GATE = /(?:status\s*\(\s*40[13]\s*\)|sendStatus\s*\(\s*40[13]\s*\)|writeHead\s*\(\s*40[13]\b|\.code\s*\(\s*40[13]\s*\)|next\s*\(\s*new\s+\w*Error|next\s*\(\s*(?:createError|httpError|createHttpError|boom\.\w+)\s*\(\s*40[13]|throw\s+new\s+\w*Error|ctx\.throw\s*\(\s*40[13]|ctx\.status\s*=\s*40[13]|redirect\s*\(\s*(?:30\d\s*,\s*)?['"`][^'"`]*\b(?:login|signin|sign-in|auth)\b)/;
 const REJECTS_CATCH = new RegExp(`${REJECTS_GATE.source}|next\\s*\\(\\s*[A-Za-z_$][\\w$]*\\s*\\)|throw\\b`);
 const VERIFY_CALL = /(?:verify\w*|authenticate\w*|validate\w*(?:Token|Session|Key|User|Jwt)|introspect\w*|decodeAndVerify|checkToken|getSession|sessions?\.get|tokens?\.get|findSession\w*|lookupToken|jwtVerify)\s*\(/i;
@@ -67,6 +69,151 @@ export function verifyingCalls(expr) {
 // a value the caller chose in the request: headers, query, body, path parameters, plain cookies (signedCookies are
 // verified by cookie-parser), or a header getter
 const REQUEST_IDENTITY_SRC = /\b(?:req|request|ctx|ctx\.request|c\.req)\s*\.\s*(?:headers|query|body|params|cookies)\b|\b(?:req|request|ctx|c\.req)\s*\.\s*(?:get|header)\s*\(|\bctx\s*\.\s*(?:get|headers|query)\b/;
+// an assignment of the caller's identity: req.user / req.principal, ctx.state.user, res.locals.user
+const IDENTITY_ASSIGN = /\b(?:req|request)\s*\.\s*(?:user|principal)\s*=(?![=>])\s*([^;\n]{1,400})|\bctx\s*\.\s*state\s*\.\s*user\s*=(?![=>])\s*([^;\n]{1,400})|\bres\s*\.\s*locals\s*\.\s*(?:user|principal)\s*=(?![=>])\s*([^;\n]{1,400})/g;
+
+// ── Round 25 (ruling 2): only gates that always run count ────────────────────────────────────────────────────────────
+/**
+ * Does this body set the caller's identity from the request itself (a header, cookie, query or body value) without a
+ * call that verifies it? Returns the assignment (as text) or null. A later gate that tests req.user then tests a value
+ * the caller chose.
+ */
+export function identitySpoof(body0) {
+  const body = String(body0 || '').slice(0, MAX_BODY_SPOOF);
+  if (!/\b(?:user|principal)\s*=(?![=>])/.test(body)) return null;
+  const locals = new Map();
+  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]{0,400})/g)) locals.set(m[1], m[2]);
+  const fromRequest = (expr, depth = 0) => {
+    const calls = verifyingCalls(expr);
+    const weak = !calls.length || !asyncVerifiersAwaited(expr);
+    if (REQUEST_IDENTITY_SRC.test(expr)) {
+      if (weak) return true;
+      const credish = /authorization|cookie|api[-_]?key|token|session|bearer|jwt|secret|signature|\bsid\b/i.test(expr);
+      return !credish && !calls.some(c => /verif|validat|authenticat|introspect|compare|check/i.test(c));
+    }
+    if (weak && depth < 2) for (const id of new Set([...String(expr).matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)/g)].map(x => x[1]))) if (locals.has(id) && fromRequest(locals.get(id), depth + 1)) return true;
+    return false;
+  };
+  for (const m of body.matchAll(IDENTITY_ASSIGN)) { const e = m[1] ?? m[2] ?? m[3]; if (fromRequest(e)) return e.trim().replace(/\s+/g, ' ').slice(0, 80); }
+  return null;
+}
+const MAX_BODY_SPOOF = 50_000;
+// a test of the caller's role or permissions (not a column list that happens to name `role`)
+const ROLE_TEST = /\.\s*(?:role|roles|isAdmin|is_admin|admin|permissions?|scopes?|groups)\s*(?:!==?|===?|\??\.\s*(?:includes|indexOf|some|has|every)\s*\()|(?<![\w$])(?:hasRole|hasAnyRole|hasPermission|hasScope|isAdmin|checkRole)\s*\(|(?<![\w$.])role\s*(?:!==?|===?)|(?:!==?|===?)\s*role\b/;
+const PATH_SRC = /\b(?:req|request)\s*\.\s*(?:path|url|originalUrl|baseUrl)\b/;
+const SESSION_SRC = /\b(?:req|request)\s*\.\s*(?:session|cookies|signedCookies)\b/;
+/** Express matches paths case-insensitively and `:param` matches any segment: a sample path for a bypass test. */
+const samplePath = (p) => String(p || '/').replace(/:[A-Za-z_$][\w$]*\??/g, 'x').replace(/\*/g, 'x').toLowerCase();
+function pathTerm(t0) {
+  let t = String(t0).trim();
+  while (/^\(([\s\S]*)\)$/.test(t) && matching(t, 0) === t.length - 1) t = t.slice(1, -1).trim();
+  const neg = /^!/.test(t); if (neg) t = t.replace(/^!\s*/, '').replace(/^\(([\s\S]*)\)$/, '$1').trim();
+  const P = PATH_SRC.source;
+  const str = String.raw`(['"\`])([^'"\`]*)\1`;
+  let m;
+  if ((m = t.match(new RegExp(`^(?:${P})\\s*\\.\\s*startsWith\\s*\\(\\s*${str}\\s*\\)$`)))) return { kind: 'prefix', lit: m[2], neg };
+  if ((m = t.match(new RegExp(`^(?:${P})\\s*\\.\\s*(?:includes|indexOf)\\s*\\(\\s*${str}\\s*\\)(?:\\s*(?:!==?|>=?)\\s*-?[01])?$`)))) return { kind: 'sub', lit: m[2], neg };
+  if ((m = t.match(new RegExp(`^(?:${P})\\s*===?\\s*${str}$`))) || (m = t.match(new RegExp(`^${str}\\s*===?\\s*(?:${P})$`)))) return { kind: 'exact', lit: m[2], neg };
+  if ((m = t.match(new RegExp(`^\\/((?:\\\\.|[^/\\n])+)\\/([a-z]*)\\s*\\.\\s*test\\s*\\(\\s*(?:${P})\\s*\\)$`)))) return { kind: 're', lit: m[1], flags: m[2], neg };
+  if ((m = t.match(new RegExp(`^\\[([^\\]]*)\\]\\s*\\.\\s*includes\\s*\\(\\s*(?:${P})\\s*\\)$`)))) {
+    const lits = [...m[1].matchAll(/(['"`])([^'"`]*)\1/g)].map(x => x[2]);
+    if (lits.length && m[1].replace(/(['"`])[^'"`]*\1/g, '').replace(/[\s,]/g, '') === '') return { kind: 'list', lits, neg };
+  }
+  return null;
+}
+/** Does the path bypass (`{ paths }`) let a request to `path` through without the gate? */
+export function bypassCovers(bypass, path) {
+  if (!bypass || !bypass.paths) return false;
+  const s = samplePath(path);
+  return bypass.paths.some(b => {
+    let hit;
+    const lit = String(b.lit ?? '').toLowerCase();
+    if (b.kind === 'prefix') hit = s.startsWith(lit) || (lit.endsWith('/') && s === lit.slice(0, -1));
+    else if (b.kind === 'sub') hit = s.includes(lit);
+    else if (b.kind === 'exact') hit = s === lit || s === lit.replace(/\/$/, '') || s.replace(/\/$/, '') === lit;
+    else if (b.kind === 'list') hit = b.lits.some(l => { const x = l.toLowerCase(); return s === x || s === x.replace(/\/$/, ''); });
+    else if (b.kind === 're') { try { hit = new RegExp(b.lit, b.flags.includes('i') ? b.flags : b.flags + 'i').test(s); } catch { hit = true; } }
+    else hit = true;
+    return b.neg ? !hit : hit;
+  });
+}
+/**
+ * How a gate's body lets requests through WITHOUT verifying: an `if (<cond>) return next()` before the point where it
+ * verifies or refuses, whose condition is not the credential itself. { always: why } for an environment, header,
+ * query or other bypass (a dev bypass, a debug header, ?skipAuth); { paths: [...], why } when the condition only tests
+ * the request path (the entries it covers are not gated); null when there is none. A CORS preflight pass-through
+ * (`req.method === 'OPTIONS'`) is not a bypass of the routes.
+ */
+export function gateBypass(body0) {
+  const body = String(body0 || '').slice(0, MAX_BODY);
+  return cached('b', body, () => gateBypassImpl(body));
+}
+function gateBypassImpl(body) {
+  if (!/\bnext\s*\(\s*\)/.test(body) || !/\bif\s*\(/.test(body)) return null;
+  const { flat } = prepare(body);
+  let point = body.length;
+  for (const re of [VERIFY_CALL, REJECTS_GATE]) { const m = re.exec(flat); if (m && m.index < point) point = m.index; }
+  const paths = []; const conds = [];
+  let seen = 0;
+  for (const m of flat.matchAll(/\bif\s*\(/g)) {
+    if (m.index >= point || ++seen > 40) break;
+    const open = m.index + m[0].length - 1; const close = matching(flat, open);
+    if (close < 0 || close - open > 600) continue;
+    let s = close + 1; while (/\s/.test(flat[s] || '')) s++;
+    const e = flat[s] === '{' ? matching(flat, s) : statementEnd(flat, s);
+    const then = body.slice(s, e < 0 ? body.length : e + 1);
+    if (!/(?<![\w$.])next\s*\(\s*\)/.test(then) || REJECTS_GATE.test(then)) continue;
+    const cond = body.slice(open + 1, close).trim();
+    if (CRED_READ.test(cond) || VERIFY_CALL.test(cond)) continue;                  // the verified caller let through
+    if (/^\s*(?:req|request)\s*\.\s*method\s*===?\s*(['"])OPTIONS\1\s*$/i.test(cond)) continue;
+    // `a || b`: every alternative must name paths; `a && b`: the bypass covers at most the paths one conjunct names
+    // (`req.path === '/health' && req.method === 'GET'` skips only /health)
+    let terms = [null];
+    if (PATH_SRC.test(cond) && !/&&/.test(cond)) terms = cond.split('||').map(pathTerm);
+    else if (PATH_SRC.test(cond) && !/\|\|/.test(cond)) { const pt = cond.split('&&').map(pathTerm).filter(Boolean).filter(x => !x.neg); if (pt.length) terms = [pt[0]]; }
+    conds.push(cond.replace(/\s+/g, ' ').slice(0, 90));
+    if (terms.some(x => !x)) return { always: true, why: `calls next() without checking any credential when ${cond.replace(/\s+/g, ' ').slice(0, 90)} (a bypass before verification)` };
+    paths.push(...terms);
+  }
+  return paths.length ? { paths, why: `skips verification for the paths its condition names (${conds.join('; ')})` } : null;
+}
+/** express-unless: `gate.unless({ path: [...] })` skips the gate for the listed paths. */
+function unlessBypass(argText) {
+  const t = String(argText || '');
+  const pm = t.match(/\bpath\s*:\s*/);
+  if (/\bcustom\s*:/.test(t)) return { always: true, why: `its unless(...) skips the gate under a custom rule (${t.replace(/\s+/g, ' ').slice(0, 80)})` };
+  if (!pm) return null;
+  let v = t.slice(pm.index + pm[0].length).trim();
+  const items = [];
+  const one = (x0) => {
+    const x = x0.trim(); if (!x) return true;
+    let m;
+    if ((m = x.match(/^(['"`])([^'"`]*)\1$/))) { items.push({ kind: 'exact', lit: m[2] }); return true; }
+    if ((m = x.match(/^\/((?:\\.|[^/\n])+)\/([a-z]*)$/))) { items.push({ kind: 're', lit: m[1], flags: m[2] }); return true; }
+    if ((m = x.match(/^\{[\s\S]*\burl\s*:\s*(['"`])([^'"`]*)\1[\s\S]*\}$/))) { items.push({ kind: 'exact', lit: m[2] }); return true; }
+    if ((m = x.match(/^\{[\s\S]*\burl\s*:\s*\/((?:\\.|[^/\n])+)\/([a-z]*)[\s\S]*\}$/))) { items.push({ kind: 're', lit: m[1], flags: m[2] }); return true; }
+    return false;
+  };
+  let ok;
+  if (v.startsWith('[')) { const c = matching(v, 0); const inner = c > 0 ? v.slice(1, c) : ''; ok = c > 0 && splitArgs(inner, 0, inner.length).every(a => one(inner.slice(a.start, a.end))); }
+  else { const e = v.search(/[,}]/); ok = one(e < 0 ? v : v.slice(0, e)); }
+  if (!ok || !items.length) return { always: true, why: `its unless(...) list could not be read as literal paths (${t.replace(/\s+/g, ' ').slice(0, 80)})` };
+  return { paths: items, why: `its unless(...) list skips the gate for ${items.map(i => i.kind === 're' ? `/${i.lit}/` : i.lit).join(', ')}` };
+}
+/** Is the call at `pos` run only under a condition (inside an if / else / loop block, a braceless if, a ternary or &&)? */
+function conditionalCall(flat, pos, bi, memo) {
+  if (insideConditional(flat, pos, bi, memo)) return true;
+  // only the statement's own (depth 0) text counts: `a || b` inside the call's arguments is not a condition on the call
+  let k = pos - 1, depth = 0, top = '';
+  for (; k >= 0; k--) {
+    const ch = flat[k];
+    if (ch === ')' || ch === ']') { depth++; if (depth === 1) top = ch + top; continue; }
+    if (ch === '(' || ch === '[') { if (depth === 0) break; depth--; if (depth === 0) top = ch + top; continue; }
+    if (depth === 0 && (ch === ';' || ch === '{' || ch === '}')) break;
+    if (depth === 0) top = ch + top;
+  }
+  return /\bif\s*\(|\belse\b|&&|\|\||\?(?![.?])/.test(top);
+}
 
 /**
  * Brace structure of one body, computed once (review r18: the old per-`if` backwards walks were quadratic, 17 s on a
@@ -101,7 +248,7 @@ function insideConditional(flat, idx, bi, memo) {
 const MAX_BODY = 200_000, MAX_IFS = 400;
 // round 21b (memory): one cache per judgement, keyed by the body itself. The old key ('g' + NUL + body) was a new string
 // that the Map flattened into a full copy of every body judged (two copies per gate, up to 5,000 each).
-const gateCaches = { c: new Map(), g: new Map() };
+const gateCaches = { c: new Map(), g: new Map(), b: new Map() };
 const cached = (kind, body, fn) => { const m = gateCaches[kind]; if (m.has(body)) return m.get(body); const v = fn(); if (m.size > 5000) m.clear(); m.set(body, v); return v; };
 
 /**
@@ -146,7 +293,7 @@ function credentialGateImpl(body) {
     return false;
   };
   let spoofed = false;
-  for (const m of body.matchAll(/\b(?:req|request)\s*\.\s*(?:user|principal)\s*=(?![=>])\s*([^;\n]{1,400})|\bctx\s*\.\s*state\s*\.\s*user\s*=(?![=>])\s*([^;\n]{1,400})/g)) if (fromRequest(m[1] ?? m[2])) { spoofed = true; break; }
+  for (const m of body.matchAll(IDENTITY_ASSIGN)) if (fromRequest(m[1] ?? m[2] ?? m[3])) { spoofed = true; break; }
   const isCred = (expr) => { const t = expr.trim(); if (!spoofed && VERIFIED_DIRECT.test(t) && new RegExp(`^(?:${VERIFIED_DIRECT.source})[\\w$.?]*$`).test(t)) return true; const id = t.match(/^([A-Za-z_$][\w$]*)[\w$.?]*$/); return !!id && holders.has(id[1]); };
   const negTest = (cond) => {
     for (const m of cond.matchAll(/!\s*\(?\s*([A-Za-z_$][\w$.?]*)/g)) if (isCred(m[1])) return true;
@@ -155,9 +302,11 @@ function credentialGateImpl(body) {
   };
   // round 20 (third pass): a credential compared with a server-held secret (`req.headers['x-api-key'] !==
   // process.env.KEY`) is a check of WHO is calling; a presence test (`!req.headers['x-api-key']`) is not
+  // round 25 (ruling 3): only a strict compare counts: `undefined != undefined` is false, so a loose compare with an
+  // unset variable lets every caller who sends no key through (js/insecure-secret-compare reports it)
   const SECRET_REF = /^(?:process\.env(?:\.[A-Za-z_]\w*|\[\s*['"][^'"]+['"]\s*\])|(?:config|settings|cfg|env)\.[\w.]+|[A-Z][A-Z0-9_]{2,})$/;
   const compares = (cond, op) => {
-    const mm = String(cond).trim().match(op === 'ne' ? /^([^!=<>]+?)\s*!==?\s*([^!=<>]+?)$/ : /^([^!=<>]+?)\s*===?\s*([^!=<>]+?)$/);
+    const mm = String(cond).trim().match(op === 'ne' ? /^([^!=<>]+?)\s*!==\s*([^!=<>]+?)$/ : /^([^!=<>]+?)\s*===\s*([^!=<>]+?)$/);
     if (!mm) return false;
     const [a, b] = [mm[1].trim(), mm[2].trim()];
     return (CRED_READ.test(a) && SECRET_REF.test(b)) || (CRED_READ.test(b) && SECRET_REF.test(a));
@@ -256,9 +405,9 @@ function functionAt(text, flat, at) {
   while (/\s/.test(flat[k] || '')) k++;
   if (flat.slice(k, k + 2) === '=>') { k += 2; while (/\s/.test(flat[k] || '')) k++; }
   else if (!fnM) return null;
-  if (flat[k] === '{') { const c = matching(flat, k); return { params, body: text.slice(k, c < 0 ? Math.min(text.length, k + 20000) : c + 1), start: k }; }
+  if (flat[k] === '{') { const c = matching(flat, k); return { params, body: text.slice(k, c < 0 ? Math.min(text.length, k + 20000) : c + 1), start: k, async: !!asyncM }; }
   const e = statementEnd(flat, k);
-  return { params, body: text.slice(k, e), start: k };
+  return { params, body: text.slice(k, e), start: k, async: !!asyncM };
 }
 
 /** name -> [{ file, params, body } | { file, call }]; plus each file's default export under '<default>'. */
@@ -274,7 +423,7 @@ export function definitionIndex(texts, { deadline = Infinity, late = null } = {}
     while ((m = re.exec(flat))) {
       if (m[1]) { // function declaration
         const start = m.index + m[0].lastIndexOf('function');
-        const f = functionAt(text, flat, start); if (f) { put(own(m[1]), { file, ...f, at: m.index }); if (/export\s+default/.test(m[0])) put('<default>', { file, ...f, at: m.index }); }
+        const f0 = functionAt(text, flat, start); const f = f0 && { ...f0, async: f0.async || /\basync\b/.test(m[0]) }; if (f) { put(own(m[1]), { file, ...f, at: m.index }); if (/export\s+default/.test(m[0])) put('<default>', { file, ...f, at: m.index }); }
         continue;
       }
       const name = m[2] || m[3] || '<default>';
@@ -385,8 +534,12 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
     if (depth > 3) return null;
     const { flat } = prepare(body);
     const re = /\(\s*req\w*\s*,\s*res\w*\s*,\s*next\w*\s*\)/g;
-    let m;
+    const bi = braceIndex(flat); const memo = new Map();
+    let m, bypassedVia = null;
     while ((m = re.exec(flat))) {
+      // round 25 (ruling 2): a gate handed the request only under a condition (`if (req.path.startsWith(p)) return
+      // gate(req, res, next); next()`) does not run on every request: no gate
+      if (conditionalCall(flat, m.index, bi, memo)) continue;
       // walk back from the call's "(": `gate(...)(req, res, next)` or `gate(req, res, next)`
       let k = m.index - 1; while (k >= 0 && /\s/.test(flat[k])) k--;
       if (flat[k] === ')') { let d = 0; for (; k >= 0; k--) { if (flat[k] === ')') d++; else if (flat[k] === '(' && --d === 0) break; } k--; while (k >= 0 && /\s/.test(flat[k])) k--; }
@@ -397,10 +550,12 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
       if (/^(?:next\w*|res\.\w+)$/.test(expr)) continue;
       const d = expr.includes('.') ? resolveMember(expr, fromFile) : resolveName(expr, fromFile);
       const j = d ? judgeDef(d, depth + 1) : null;
-      if (j?.known && j.gate) return { known: true, gate: true, why: `hands the request to ${expr}, which ${j.why}`, file: j.file };
+      if (j?.known && j.gate) return { known: true, gate: true, why: `hands the request to ${expr}, which ${j.why}`, file: j.file, bypass: j.bypass, session: j.session, role: j.role };
+      if (j?.known && j.bypassed && !bypassedVia) bypassedVia = `hands the request to ${expr}, which ${j.why}`;
       if (!d || (j && !j.known)) { if (STRICT_NAME.test(expr) || AUTH_NAME.test(expr)) return { known: false, gate: true, strictName: STRICT_NAME.test(expr), why: `hands the request to ${expr}, judged by its name only (its code is not in the scanned folder)` }; }
     }
-    return null;
+    // round 25 (ruling 2): the gate it hands the request to has a bypass before verification: say so
+    return bypassedVia ? { known: true, gate: false, bypassed: bypassedVia, why: bypassedVia } : null;
   }
   function judgeDef(d, depth = 0) {
     if (!d) return null;
@@ -413,8 +568,28 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
       return j && { ...j, why: j.why && `${d.call}(...) builds it: ${j.why}` };
     }
     const why = gateBehaviour(d.body);
-    if (!why) { const del = delegated(d.body, d.file, depth); if (del) return del.known ? { ...del, file: del.file || d.file } : del; }
-    return { known: true, gate: !!why, why, file: d.file };
+    if (!why) { const del = delegated(d.body, d.file, depth); if (del) return del.known ? withBypass({ ...del, file: del.file || d.file }, d.body) : del; }
+    return withBypass({ known: true, gate: !!why, why, file: d.file }, d.body);
+  }
+  /**
+   * Round 25 (ruling 2): a gate counts only when it runs on every request with no bypass before verification. An
+   * environment / header / query bypass makes it no gate at all; a path bypass is kept (`bypass.paths`) and decides per
+   * entry. A middleware that is no gate but sets req.user from the request unverified is marked `spoofs`. `session`:
+   * it authenticates from a cookie or session (for the CSRF rule); `role`: it refuses by the caller's role.
+   */
+  function withBypass(j, body) {
+    const b = String(body || '');
+    let out = { ...j, session: !!(j.session || SESSION_SRC.test(b)) };
+    if (out.gate && out.known) {
+      const bp = gateBypass(b);
+      if (bp?.always) return { ...out, gate: false, bypassed: bp.why, why: `${out.why}, but it ${bp.why}` };
+      if (bp?.paths) out = { ...out, bypass: { paths: [...(out.bypass?.paths || []), ...bp.paths], why: bp.why } };
+      if (ROLE_TEST.test(b) && REJECTS_GATE.test(b)) out.role = true;
+    } else if (!out.gate) {
+      const sp = identitySpoof(b);
+      if (sp) out.spoofs = sp;
+    }
+    return out;
   }
   function resolveMember(expr, fromFile) {
     const parts = expr.split('.');
@@ -451,10 +626,20 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
     const k = `${fromFile}\u0000${t}`;
     if (cache.has(k)) return cache.get(k);
     let res;
-    if (FN_LITERAL.test(t)) {
+    // round 25 (ruling 2): express-unless (`gate.unless({ path: [...] })`) skips the gate for the paths it lists
+    const un = !FN_LITERAL.test(t) && t.match(/^([\s\S]+?)\s*\.\s*unless\s*\(([\s\S]*)\)\s*$/);
+    if (un) {
+      const inner = gateOf(un[1], fromFile);
+      const bp = unlessBypass(un[2]);
+      res = !inner.gate || !bp ? inner : bp.always ? { ...inner, gate: false, bypassed: bp.why, why: `${inner.why}, but ${bp.why}` } : { ...inner, bypass: { paths: [...(inner.bypass?.paths || []), ...bp.paths], why: bp.why }, why: `${inner.why} (${bp.why})` };
+    } else if (FN_LITERAL.test(t)) {
       const why = gateBehaviour(t);
       const del = why ? null : delegated(t, fromFile, 0);
       res = del ? { ...del, why: `the inline middleware ${del.why}` } : { gate: !!why, known: true, why: why ? `the inline middleware ${why}` : 'the inline middleware never rejects a caller without a credential' };
+      if (res.known) {
+        const w = withBypass(res, t);
+        res = w.bypassed ? { ...w, why: `the inline middleware ${w.bypassed}` } : w.spoofs ? { ...w, why: `the inline middleware sets req.user from the request without verifying it (${w.spoofs})` } : w;
+      }
     } else {
       const call = t.match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*(\()?/);
       const expr = call ? call[1] : t;
@@ -462,7 +647,8 @@ export function buildAuthModel(texts, { deadline = Infinity, packages = null } =
       const j = judgeDef(d);
       if (j && j.known) {
         const where = j.file && j.file !== fromFile ? ` (${j.file})` : '';
-        res = { gate: j.gate, known: true, why: j.gate ? `${expr}${where} ${j.why}` : `${expr}${where} never rejects a caller who has no verified credential` };
+        res = { gate: j.gate, known: true, why: j.gate ? `${expr}${where} ${j.why}` : j.bypassed ? `${expr}${where} ${j.why}` : j.spoofs ? `${expr}${where} sets req.user from the request without verifying it (${j.spoofs})` : `${expr}${where} never rejects a caller who has no verified credential`,
+          ...(j.bypass ? { bypass: j.bypass } : {}), ...(j.bypassed ? { bypassed: j.bypassed } : {}), ...(j.spoofs ? { spoofs: j.spoofs } : {}), session: !!j.session, role: !!j.role };
       } else {
         const named = AUTH_NAME.test(t) || STRICT_NAME.test(t);
         res = { gate: named, known: false, strictName: STRICT_NAME.test(t), why: named ? `${expr} is judged by its name only: its code is not in the scanned folder${j?.pkg ? ` (package ${j.pkg})` : ''}` : null };

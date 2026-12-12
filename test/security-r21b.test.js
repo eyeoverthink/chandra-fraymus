@@ -58,7 +58,7 @@ const GATE = L("const jwt = require('jsonwebtoken');",
   '}',
   'module.exports = { requireStaff };');
 const CHARTS = L("const express = require('express');", "const db = require('../db');", 'const charts = express.Router();',
-  "charts.get('/charts/:id', async (req, res) => { const q = await db.query('SELECT id, note FROM charts WHERE id = $1', [req.params.id]); res.json(q.rows); });",
+  "charts.get('/charts/:id', async (req, res) => { const q = await db.query('SELECT id, note FROM charts WHERE id = $1 AND clinic_id = $2', [req.params.id, req.user.clinicId]); res.json(q.rows); });",
   'module.exports = charts;');
 // an app whose own routes are all gated or public by design; `extra` lines add the hidden part
 const wardApp = (...extra) => L("const express = require('express');", "const { requireStaff } = require('./gate');", "const charts = require('./routes/charts');",
@@ -201,7 +201,7 @@ test('confirming needs the scanId and codeHash of the latest scan; a stale or mi
   const seen = bound(root, 'dr-ward');
   assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE }, { by: 'dr-ward' }), e => e.status === 409 && /changed since you viewed it/.test(e.message));
   // the code changes and a new scan lands before the confirmation arrives
-  appendFileSync(join(root, 'routes/charts.js'), "charts.get('/charts/:id/notes', async (req, res) => res.json((await require('../db').query('SELECT note FROM notes WHERE chart = $1', [req.params.id])).rows));\n");
+  appendFileSync(join(root, 'routes/charts.js'), "charts.get('/charts/:id/notes', async (req, res) => res.json((await require('../db').query('SELECT note FROM notes WHERE chart = $1 AND clinic_id = $2', [req.params.id, req.user.clinicId])).rows));\n");
   F.recordScan(root, scanRepo(root, OPTS));
   assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, ...seen }, { by: 'dr-ward' }), e => e.status === 409 && /changed since you viewed it/.test(e.message));
   assert.throws(() => F.confirmInventory(root, { note: GOOD_NOTE, scanId: bound(root, 'dr-ward').scanId, codeHash: seen.codeHash }, { by: 'dr-ward' }), e => e.status === 409);

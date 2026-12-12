@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
 import { likelySafe, maskSecrets, SECRET_RULE_IDS } from './tier.js';
-import { buildAuthModel, gateBehaviour, ASYNC_VERIFY, awaitedAt } from './auth-model.js';
+import { buildAuthModel, gateBehaviour, ASYNC_VERIFY, awaitedAt, bypassCovers } from './auth-model.js';
 import { ROUTE_OBJ_NAME } from './router-graph.js';
 export { SECRET_RULE_IDS };
 
@@ -647,7 +647,8 @@ export function analyzeSource(relPath, text, opts = {}) {
   const deadline = opts.deadline;
   budgetCheck(deadline);
   const model = opts.auth || buildAuthModel(new Map([[relPath, text]]));
-  opts = { ...opts, auth: model };
+  // round 25 (ruling 3): a single file analysed on its own judges CSRF against its own session setup
+  opts = { ...opts, auth: model, csrf: opts.csrf !== undefined ? opts.csrf : csrfContext(new Map([[relPath, text]])) };
   // calls to helpers that return request input from the request object passed in: `await pick(req)` (review r18)
   const helperSpans = [];
   for (const hm of flat.matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)) {
@@ -1409,6 +1410,61 @@ export function analyzeSource(relPath, text, opts = {}) {
     if (s && s.value.length >= 3) push('js/hardcoded-secret', s.at ?? m.index, `Cookie/session signing secret ${s.fallback ? 'falls back to a string literal when the environment variable is unset' : 'is a string literal'}${s.name ? ` (${s.name})` : ''}.`);
   });
 
+  // ── round 25 (ruling 3): uploads, weak random tokens, secret compares ──────────────────────────────────────────────
+  // multer: a disk store in the web root (a public / static folder, or one this file serves with express.static), a
+  // file name the caller chose (originalname), no fileFilter (any type) or no limits.fileSize (any size)
+  const staticDirs = [...code.matchAll(/\bexpress\s*\.\s*static\s*\(([^)]*)\)|\bserveStatic\s*\(([^)]*)\)/g)].map(s => (s[1] ?? s[2] ?? '').replace(/\s+/g, ''));
+  const constText = (id) => { const d = code.match(new RegExp(String.raw`\b(?:const|let|var)\s+${id.replace(/\$/g, '\\$')}\s*=\s*`)); if (!d) return ''; const at = d.index + d[0].length; return code.slice(at, Math.min(code.length, statementEnd(flat, at) + 1)); };
+  scan(/(?<![\w$.])multer\s*\(/g, (m, c) => {
+    if (/function\s*$/.test(flat.slice(Math.max(0, m.index - 12), m.index))) return;
+    let opts = code.slice(c.open + 1, c.close);
+    if (/^\s*[A-Za-z_$][\w$]*\s*$/.test(opts)) opts = constText(opts.trim()) || opts;
+    const sv = opts.match(/\bstorage\s*:\s*([A-Za-z_$][\w$]*)\s*[,}]/) || opts.match(/[{,]\s*(storage)\s*[,}]/); if (sv) opts += '\n' + constText(sv[1]);
+    for (const id of [...opts.matchAll(/\bdest(?:ination)?\s*:\s*([A-Za-z_$][\w$]*)\b/g)].map(x => x[1])) opts += '\n' + constText(id);
+    const memory = /\bmemoryStorage\s*\(/.test(opts) || !/\b(?:diskStorage\s*\(|dest(?:ination)?\s*:)/.test(opts);
+    const destText = (opts.match(/\bdest(?:ination)?\s*:\s*([^\n]{0,200})/g) || []).join(' ');
+    const webRoot = !memory && (/['"`/\\](?:public|static|www|wwwroot|htdocs|dist|build)(?:['"`/\\]|$)/i.test(destText) || staticDirs.some(sd => sd && destText.replace(/\s+/g, '').includes(sd.replace(/^path\.join\(__dirname,/, '').slice(0, 40))));
+    const problems = [];
+    if (webRoot) problems.push('stores uploads in a folder the web server serves, so an uploaded HTML or script file is served back to other users');
+    if (/\boriginalname\b/.test(opts)) problems.push('names the stored file after the name the caller sent (originalname): the caller chooses the file name and its extension and can overwrite another file');
+    if (!/\bfileFilter\s*:/.test(opts)) problems.push('has no fileFilter, so any file type is accepted');
+    if (!/\blimits\s*:\s*\{[^}]*\bfileSize\b/.test(opts)) problems.push('sets no limits.fileSize, so a caller can send files of any size');
+    if (!problems.length) return;
+    push('js/unsafe-upload', m.index, `This upload handler ${problems.join('; ')}.`, { severity: webRoot || /originalname/.test(opts) ? 'high' : 'medium' });
+  });
+  // Math.random() feeding a token, secret, reset or invite code: predictable
+  const TOKENISH = /(?:token|secret|passw(?:or)?d|passwd|nonce|salt|otp|csrf|xsrf|api_?key|apiKey|session_?id|sessionId|\bsid\b|reset|invite|verif\w*code|auth\w*code|magic_?link|signature)/i;
+  for (const wm of flat.matchAll(/\bMath\s*\.\s*random\s*\(\s*\)/g)) {
+    if (mask[wm.index]) continue;
+    const st = exprContext(flat, wm.index);
+    const before = code.slice(st.start, wm.index);
+    const name = (before.match(/^\s*(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$.]*)\s*(?::[^=]+)?=(?!=)/) || before.match(/([A-Za-z_$][\w$]*)\s*:\s*[^,{}:]*$/) || [])[1] || '';
+    const fn = fnLabelAt(wm.index);
+    const used = TOKENISH.test(name) ? name : TOKENISH.test(fn) && !/^(?:top|[\w$.]+\(['"`])/.test(fn) ? `the value returned by ${fn}()` : null;
+    if (!used) continue;
+    push('js/weak-random', wm.index, `Math.random() makes ${used}: it is not a cryptographic generator and its output can be predicted, so the token can be guessed; use crypto.randomBytes(32) or crypto.randomUUID().`, { severity: 'high' });
+  }
+  // a request value compared with a secret from the environment: loose (==) passes when the variable is unset
+  // (undefined == undefined); a strict compare is timing-unsafe (advisory: use crypto.timingSafeEqual)
+  const REQ_VALUE = /\b(?:req|request|ctx)\s*\.\s*(?:headers|query|body|params|cookies)\b|\b(?:req|request|ctx)\s*\.\s*(?:get|header)\s*\(/;
+  const reqLocal = (id) => { const t = constText(id); return !!t && REQ_VALUE.test(t); };
+  for (const em of code.matchAll(/process\s*\.\s*env\s*(?:\.\s*([A-Za-z_]\w*)|\[\s*['"]([^'"]+)['"]\s*\])/g)) {
+    if (mask[em.index]) continue;
+    const envName = em[1] || em[2];
+    if (!SECRET_NAME.test(envName) && !/key|token|secret/i.test(envName)) continue;
+    const after = code.slice(em.index + em[0].length, em.index + em[0].length + 160).match(/^\s*(!==?|===?)\s*([^;&|?,)\n]{1,140})/);
+    const before = code.slice(Math.max(0, em.index - 160), em.index).match(/([^;&|?,(\n]{1,140}?)\s*(!==?|===?)\s*$/);
+    const op = after ? after[1] : before ? before[2] : null; if (!op) continue;
+    const other = (after ? after[2] : before[1]).trim();
+    const otherId = other.match(/^([A-Za-z_$][\w$]*)$/);
+    if (!REQ_VALUE.test(other) && !(otherId && reqLocal(otherId[1]))) continue;
+    const loose = op.length === 2;
+    push('js/insecure-secret-compare', em.index, loose
+      ? `The request value is compared with process.env.${envName} using ${op}: when the variable is unset and the caller sends nothing, undefined ${op} undefined lets the caller through. Compare with crypto.timingSafeEqual on equal-length buffers after checking the secret is set.`
+      : `The request value is compared with process.env.${envName} using ${op}, which leaks the secret's length and prefix through timing. Compare with crypto.timingSafeEqual on equal-length buffers.`,
+    loose ? { severity: 'high' } : { severity: 'low', tier: 'advisory' });
+  }
+
   // round 19 (mono M6): request input passed to a function in ANOTHER scanned file (a workspace package, a helper module)
   // that hands it to a path / SQL / shell sink there; reported at the call, naming the file that holds the sink
   // round 20 (third pass, REVIEW2 ruling 1): member calls into another module (`db.runRaw(x)` after
@@ -1848,6 +1904,30 @@ const wholeBodyRe = (src) => new RegExp([
 ].join('|'));
 const WHOLE_BODY_RE = wholeBodyRe(BODY_SRC);
 /** Round 23 (ruling 2): how a handler writes the whole request body into the store, or null. */
+/** Round 25 (ruling 3): does the app recognise callers by a cookie session, with what SameSite, and does it check CSRF tokens? */
+export function csrfContext(texts) {
+  const rank = { none: 3, unset: 2, lax: 1, strict: 0 };
+  let session = null, protectedBy = null;
+  const LIB = /(?:csurf|csrf-csrf|csrf-sync|tiny-csrf|lusca|@dr\.pogodin\/csurf|csrf)/.source;
+  const PROT = new RegExp(String.raw`require\s*\(\s*['"]${LIB}['"]\s*\)|from\s+['"]${LIB}['"]|\bcsrfToken\s*\(|['"]x-(?:csrf|xsrf)-token['"]|\b(?:req|request)\s*\.\s*body\s*\.\s*_csrf\b|\bdoubleCsrf\s*\(|\bcsrfSync\s*\(`, 'i');
+  for (const [rel, t] of texts) {
+    if (t.length > 400_000) continue;
+    if (!protectedBy && PROT.test(t)) protectedBy = rel;
+    const sites = [];
+    if (/require\s*\(\s*['"](?:express-session|cookie-session)['"]|from\s+['"](?:express-session|cookie-session)['"]/.test(t)) for (const m of t.matchAll(/(?<![\w$.])(?:session|expressSession|cookieSession)\s*\(\s*\{/g)) sites.push(m.index);
+    for (const m of t.matchAll(/\bres\s*\.\s*cookie\s*\(\s*['"`][\w.-]*(?:session|sid|token|auth|jwt)[\w.-]*['"`]/gi)) sites.push(m.index);
+    for (const at of sites) {
+      const win = t.slice(at, at + 600);
+      const ss = win.match(/\bsameSite\s*:\s*(?:(['"`])(\w+)\1|(true|false)\b)/i);
+      let v = ss ? (ss[3] === 'true' ? 'strict' : ss[3] === 'false' ? 'unset' : ss[2].toLowerCase()) : 'unset';
+      if (rank[v] == null) v = 'unset';
+      const line = t.slice(0, at).split('\n').length;
+      if (!session || rank[v] > rank[session.sameSite]) session = { sameSite: v, where: `${rel}:${line}` };
+    }
+  }
+  return session ? { session: true, sameSite: session.sameSite, where: session.where, protected: !!protectedBy } : null;
+}
+
 export function massAssignment(text) {
   let t = String(text || '');
   if (!WRITE_RE.test(t)) return null;
@@ -2164,13 +2244,17 @@ function credentialGates(body, target) {
 // ── Round 24 follow-up (V11): an authorization / role check counts only when its failing branch refuses ─────────────
 // A role, admin, permission or scope of the caller tested in a comparison, an includes(), a negation or an if; or a
 // hasRole()/isAdmin()-style call. The protected action is the first data-store call (or next()) after the check.
-const ROLE_EXPR = /\b(?:req|request|ctx\s*\.\s*state|res\s*\.\s*locals)\s*\.\s*(?:user|principal|auth|account|session\s*\.\s*user)\s*\??\.\s*(?:role|roles|isAdmin|is_admin|admin|permissions|scopes?|groups|isStaff|superuser)\b|\b(?:hasRole|hasAnyRole|hasPermission|hasScope|isAdmin)\s*\(/g;
+// round 25 (ruling 1): role helpers by name too (checkRole, canAccess, isOwner ...): each counts only when awaited
+// (when it is async), its result decides, and the refusal is not on the matching branch
+const ROLE_CALL = String.raw`(?:hasRole|hasAnyRole|hasPermission|hasScope|isAdmin|checkRoles?|checkPermissions?|checkAccess|canAccess|isAuthorized|isOwner|(?:is|has|check|can|ensure|assert)[A-Z]\w*?(?:Role|Roles|Admin|Permission|Permissions|Scope|Access|Owner|Privilege|Staff))`;
+const ROLE_EXPR = new RegExp(String.raw`\b(?:req|request|ctx\s*\.\s*state|res\s*\.\s*locals)\s*\.\s*(?:user|principal|auth|account|session\s*\.\s*user)\s*\??\.\s*(?:role|roles|isAdmin|is_admin|admin|permissions|scopes?|groups|isStaff|superuser)\b|(?<![\w$])${ROLE_CALL}\s*\(`, 'g');
+const PRIVILEGED_ROLE = /^\s*===?\s*(['"`])(?:admin|administrator|superuser|super_?admin|root|owner|manager|staff)\1\s*$/i;
 const PROTECTED_ACTION = /\.\s*(?:query|all|run|exec|execute|find\w*|insert\w*|update\w*|delete\w*|destroy|remove|save|create\w*|upsert|bulkWrite|aggregate)\s*\(|(?<![\w$.])next\s*\(\s*\)/g;
 /**
  * The role checks written in `body` and whether each refuses before the protected action after it:
  * { checks, refusing, first } (first: the first check that does not refuse, as text), or null when there is none.
  */
-export function roleChecks(body0) {
+export function roleChecks(body0, resolve = null) {
   const body = String(body0 || '');
   if (body.length > 200_000) return null;
   ROLE_EXPR.lastIndex = 0;
@@ -2178,24 +2262,121 @@ export function roleChecks(body0) {
   if (!any) return null;
   const { flat } = prepare(body);
   let checks = 0, refusing = 0, first = null;
+  const problems = [];
   for (const m of flat.matchAll(ROLE_EXPR)) {
     const pos = m.index;
     let end = pos + m[0].length;
-    if (m[0].endsWith('(')) { const c = matching(flat, end - 1); end = c < 0 ? end : c + 1; }
+    const isCall = m[0].endsWith('(');
+    let callOpen = -1, callClose = -1;
+    if (isCall) { callOpen = end - 1; const c = matching(flat, end - 1); callClose = c; end = c < 0 ? end : c + 1; }
     const after = flat.slice(end, end + 60), before = flat.slice(Math.max(0, pos - 3), pos);
     const cmp = after.match(/^\s*(?:!==?|===?)\s*(?:(['"`])[^'"`]*\1|[\w$.]+)/) || after.match(/^\s*\??\.\s*(?:includes|indexOf|some|has|every)\s*\(/);
+    const cmpText = cmp ? body.slice(end, end + cmp[0].length) : '';
     if (cmp && cmp[0].endsWith('(')) { const c = matching(flat, end + cmp[0].length - 1); end = c < 0 ? end + cmp[0].length : c + 1; }
     else if (cmp) end += cmp[0].length;
-    const isCheck = !!cmp || /!\s*\(?\s*$/.test(before) || m[0].endsWith('(') || exprContext(flat, pos).cond != null;
+    const ctx = exprContext(flat, pos);
+    const isCheck = !!cmp || /!\s*\(?\s*$/.test(before) || isCall || ctx.cond != null;
     if (!isCheck) continue;
     PROTECTED_ACTION.lastIndex = end;
     const act = PROTECTED_ACTION.exec(flat);
     if (!act) continue;                                                                           // nothing protected after it
     checks++;
+    const text = body.slice(pos, end).replace(/\s+/g, ' ').slice(0, 60);
+    // round 25 (ruling 1): an async role helper called without await hands back a Promise (always truthy)
+    if (isCall) {
+      const name = m[0].replace(/\s*\($/, '');
+      const d = resolve ? resolve(name) : null;
+      const isAsync = !!(d && !d.pkg && (d.async || (d.body != null && promiseHelper(d))));
+      if (isAsync && !awaitedAt(flat, pos, callOpen, callClose)) { problems.push({ kind: 'unawaited', text, name }); first ||= text; continue; }
+      if (boolGates(body, flat, pos, end, act.index)) { refusing++; continue; }
+      // a helper that refuses the caller itself (throws or answers 403) needs no check of its result
+      if (d && d.body != null && REJECT_RE.test(d.body) && /\bthrow\b|\bstatus\s*\(\s*40[13]|\bsendStatus\s*\(\s*40[13]/.test(d.body)) { refusing++; continue; }
+      const stmt = flat.slice(ctx.start, pos);
+      if (ctx.cond == null && !assignedNames(stmt).length) problems.push({ kind: 'ignored', text, name });
+      first ||= text;
+      continue;
+    }
+    // round 25 (ruling 1): `if (req.user.role === 'admin') return 403` refuses the role it should let through
+    if (cmp && PRIVILEGED_ROLE.test(cmpText) && ctx.cond != null) {
+      const x = ifExtent(flat, ctx.cond);
+      const condText = x ? flat.slice(ctx.cond + 1, x.cc) : '';
+      if (x && !/&&|\|\|/.test(condText) && REJECT_RE.test(body.slice(x.T.s, x.T.e))) { problems.push({ kind: 'inverted', text }); first ||= text; continue; }
+    }
     if (boolGates(body, flat, pos, end, act.index)) refusing++;
-    else first ||= body.slice(pos, end).replace(/\s+/g, ' ').slice(0, 60);
+    else first ||= text;
   }
-  return checks ? { checks, refusing, first } : null;
+  return checks ? { checks, refusing, first, problems } : null;
+}
+
+// ── Round 25 (ruling 1): authorization is deny-by-default ──────────────────────────────────────────────────────────
+// A request value that names a record (an id) or a tenant, used in a data-store call, must be tied to the caller in
+// that call (a where / filter term from req.user, req.session's user, res.locals.user, ctx.state.user, or a name taken
+// from them) or checked against the caller by an ownership test that refuses first.
+const REQ_FIELD = /\b(?:req|request)\s*\.\s*(params|query|body)\s*(?:\??\.\s*([A-Za-z_$][\w$]*)|\[\s*(['"])([^'"]+)\3\s*\])/g;
+const PRINCIPAL_RE = /\b(?:req|request)\s*\.\s*(?:user|principal|auth|account|session\s*\.\s*(?:user|staff|account|uid|userId|staffId|accountId|clinicId|tenantId)\w*)\b|\bres\s*\.\s*locals\s*\.\s*(?:user|principal|auth|account)\b|\bctx\s*\.\s*state\s*\.\s*(?:user|auth)\b/;
+const TENANT_FIELD = /^(?:clinic|tenant|org|organi[sz]ation|account|practice|company|workspace|team|hospital)(?:_?id|Id|ID)$/;
+const ID_FIELD = /^(?:id|_id|uuid|guid|[A-Za-z][\w$]*?(?:_id|Id|ID|Uuid|_uuid))$/;
+const DATA_CALL_RE = /\.\s*(?:get|all|first|run|each|iterate|query|execute|exec|find\w*|select\w*|where|update\w*|delete\w*|destroy|remove|upsert|count\w*|aggregate|insert\w*|create\w*|save)\s*\(/;
+const escId = (s) => s.replace(/\$/g, '\\$');
+/**
+ * What a handler body does with record ids and tenant ids taken from the request: { tenant, idor } (each the first
+ * unscoped use, as { text, call }) or null. `touchesData(name)`: does the helper called `name` read or write a store.
+ */
+export function recordAuthz(body0, touchesData = () => false) {
+  const body = String(body0 || '');
+  if (body.length > 100_000 || !/\b(?:req|request)\s*\.\s*(?:params|query|body)\b/.test(body)) return null;
+  const { flat } = prepare(body);
+  const aliases = new Map();                       // local name -> { src, field }
+  const principals = new Set();                    // local names taken from the caller
+  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]{0,200})/g)) {
+    if (PRINCIPAL_RE.test(m[2])) { principals.add(m[1]); continue; }
+    if (DATA_CALL_RE.test(m[2])) continue;
+    REQ_FIELD.lastIndex = 0; const f = REQ_FIELD.exec(m[2]); REQ_FIELD.lastIndex = 0;
+    if (f && (f[2] || f[4])) aliases.set(m[1], { src: f[1], field: f[2] || f[4], decl: m.index });
+  }
+  for (const m of body.matchAll(/\b(?:const|let|var)\s*\{([^{}]*)\}\s*=\s*([^;\n]{0,120})/g)) {
+    const fromReq = m[2].match(/^\s*(?:req|request)\s*\.\s*(params|query|body)\b\s*(?:[;\n]|$)/);
+    const fromUser = PRINCIPAL_RE.test(m[2]);
+    for (const part of m[1].split(',')) {
+      const [k, v] = part.split(':').map(x => x.split('=')[0].trim());
+      const local = v || k; if (!/^[A-Za-z_$][\w$]*$/.test(local || '')) continue;
+      if (fromUser) principals.add(local); else if (fromReq) aliases.set(local, { src: fromReq[1], field: k, decl: m.index });
+    }
+  }
+  const princRes = [...principals].map(n => new RegExp(String.raw`(?<![\w$.])${escId(n)}(?![\w$])`));
+  const hasPrincipal = (seg) => PRINCIPAL_RE.test(seg) || princRes.some(re => re.test(seg));
+  const uses = [];
+  for (const m of body.matchAll(REQ_FIELD)) { const field = m[2] || m[4]; if (field) uses.push({ pos: m.index, src: m[1], field, text: m[0].replace(/\s+/g, '') }); }
+  for (const [name, a] of aliases) for (const m of flat.matchAll(new RegExp(String.raw`(?<![\w$.])${escId(name)}(?![\w$:])`, 'g'))) if (m.index > a.decl + 4) uses.push({ pos: m.index, src: a.src, field: a.field, text: `${name} (req.${a.src}.${a.field})` });
+  // an ownership test that refuses: if (<row field> !== req.user.x) return 403/404 (or a negated ===)
+  const owners = [];
+  for (const m of flat.matchAll(/\bif\s*\(/g)) {
+    const open = m.index + m[0].length - 1; const close = matching(flat, open); if (close < 0 || close - open > 600) continue;
+    const cond = body.slice(open + 1, close);
+    if (!hasPrincipal(cond) || !/[!=]==?/.test(cond)) continue;
+    const x = ifExtent(flat, open); if (!x) continue;
+    const then = body.slice(x.T.s, x.T.e);
+    if (REJECT_RE.test(then) && EXITS_RE.test(flat.slice(x.T.s, x.T.e))) owners.push(m.index);
+  }
+  const out = { tenant: null, idor: null };
+  for (const u of uses.sort((a, b) => a.pos - b.pos)) {
+    const tenant = TENANT_FIELD.test(u.field);
+    if (!tenant && !ID_FIELD.test(u.field) && u.src !== 'params') continue;
+    const ctx = exprContext(flat, u.pos);
+    if (ctx.cond != null) continue;                                          // a test of the value, not a lookup
+    const end = statementEnd(flat, ctx.start);
+    const seg = body.slice(ctx.start, Math.min(end + 1, ctx.start + 3000));
+    if (/^\s*(?:const|let|var)\s/.test(seg) && !DATA_CALL_RE.test(seg) && ![...seg.matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)].some(c => touchesData(c[1]))) continue;   // an alias or a plain value
+    const calls = [...seg.matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)].map(c => c[1]);
+    const isData = DATA_CALL_RE.test(seg) || SQL_VERB.test(seg) || calls.some(c => touchesData(c));
+    if (!isData || hasPrincipal(seg)) continue;
+    const write = WRITE_RE.test(seg);
+    if (owners.some(p => (write ? p < ctx.start : true))) continue;
+    const call = seg.replace(/\s+/g, ' ').trim().slice(0, 90);
+    if (tenant) out.tenant ||= { text: u.text, call };
+    else out.idor ||= { text: u.text, call };
+  }
+  return out.tenant || out.idor ? out : null;
 }
 /** Round 24 (ruling 1): an async verifier (bcrypt.compare, argon2.verify, jose jwtVerify ...) whose Promise is not awaited. */
 function unawaitedVerify(flat, vm, open, close) {
@@ -2361,6 +2542,15 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   // a constant string the file defines (`const LIST_SQL = 'SELECT ...'`), for a query passed by name
   const constOf = (name) => { const m = code.match(new RegExp(`\\b(?:const|let|var)\\s+${name.replace(/\$/g, '\\$')}\\s*=\\s*('(?:\\\\.|[^'\\\\\\n])*'|"(?:\\\\.|[^"\\\\\\n])*"|\`[^\`]*\`)`)); return m ? m[1].slice(1, -1) : null; };
   const publicData = opts.publicData instanceof Set ? opts.publicData : new Set((opts.publicData || []).map(x => String(x).toLowerCase()));
+  // round 25 (ruling 1): does the helper called `name` read or write a data store (followed two levels)?
+  const dataMemo = new Map();
+  const touchesDataHelper = (name) => {
+    if (dataMemo.has(name)) return dataMemo.get(name);
+    let v = false;
+    if (!NOT_HELPER.test(name)) { const d = defOf(name); if (d && !d.pkg && d.body != null && d.body.length < 60_000) { const t = expanded(d.body); v = WRITE_RE.test(t) || dataReads(t, constOf).touches; } }
+    dataMemo.set(name, v);
+    return v;
+  };
   // round 22 (ruling 3): code loaded by a name chosen at run time is an unresolved mount: an unknown entry each
   for (const d of dynamicLoads(code, flat, mask)) {
     entryPoint(d.pos, 'mount', 'unknown', d.why);
@@ -2647,31 +2837,72 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     }
     const line = li.lineOf(r.pos);
     // round 20 (fifth pass, REVIEW4 ruling 1): every route is an entry in the network-surface inventory
-    const entry = (state, why) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full });
+    // round 25: `issue` names a problem that is not about who may call the entry (a declaration cannot cover it)
+    const entry = (state, why, issue = null) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full, ...(issue ? { issue } : {}) });
     const mws = r.mws.map(a => code.slice(a.start, a.end).trim());
     const judged = mws.map(t => ({ t, ...gate(t) }));
     // round 24 follow-up (V11): a role check in the handler or in a middleware of this route's chain that does not
     // refuse before the protected action is no authorization: the route is a gap, whatever authenticates the caller
+    // round 25 (ruling 1): an async role helper used without await, an awaited one whose result is ignored, and a
+    // check that refuses the very role it should let through are no authorization either
+    const roleWords = (who, rc, mw) => {
+      const p = rc.problems?.[0];
+      if (p?.kind === 'unawaited') return `${who} calls ${p.name}() without await: ${p.name} is async, so the check tests a Promise, which is always truthy, and never refuses (${p.text}); anyone who passes the login check gets through`;
+      if (p?.kind === 'ignored') return `${who} awaits ${p.name}() but its result is ignored (${p.text}): nothing refuses a caller without the role, so anyone who passes the login check gets through`;
+      if (p?.kind === 'inverted') return `${who} refuses the role it should let through (${p.text} answers 4xx): the check is inverted, so every other signed-in caller gets through`;
+      return mw ? `${who} tests the caller's role (${rc.first}) but calls next() without refusing when the check fails: anyone who passes the login check gets through`
+        : `${who} tests the caller's role (${rc.first}) but does not refuse when the check fails before it acts: anyone who passes the login check can do what the role check was meant to stop`;
+    };
+    const ownRole = hr.resolved ? roleChecks(hr.body, defOf) : null;
+    const mwRoles = mws.map(t => { const nm = t.match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*(?:\(|$)/); const body = FN_LIT.test(t) ? t : nm ? defOf(nm[1])?.body : null; return { t, rc: body ? roleChecks(body, defOf) : null }; });
     const roleProblem = (() => {
-      const own = hr.resolved ? roleChecks(hr.body) : null;
-      if (own && own.refusing < own.checks) return `${selfWhoOf()} tests the caller's role (${own.first}) but does not refuse when the check fails before it acts: anyone who passes the login check can do what the role check was meant to stop`;
-      for (const t of mws) {
-        const nm = t.match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*(?:\(|$)/);
-        const body = FN_LIT.test(t) ? t : nm ? defOf(nm[1])?.body : null;
-        const rc = body ? roleChecks(body) : null;
-        if (rc && rc.refusing < rc.checks) return `the middleware ${t.slice(0, 40)} tests the caller's role (${rc.first}) but calls next() without refusing when the check fails: anyone who passes the login check gets through`;
-      }
+      if (ownRole && (ownRole.refusing < ownRole.checks || ownRole.problems.length)) return roleWords(selfWhoOf(), ownRole, false);
+      for (const { t, rc } of mwRoles) if (rc && (rc.refusing < rc.checks || rc.problems.length)) return roleWords(`the middleware ${t.slice(0, 40)}`, rc, true);
       return null;
     })();
     function selfWhoOf() { return hr.file && hr.file !== relPath ? `the route handler (${hr.file})` : 'the handler'; }
+    const lineText = () => code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200);
+    let facts = null;
+    const pathFacts = () => (facts ||= graph?.pathFacts ? graph.pathFacts(relPath, obj, routePath, r.pos) : { spoofs: null, role: false });
     const gatedOr = (why) => {
-      if (!roleProblem) { entry('gated', why); return; }
-      if (opts.authStats) opts.authStats.endpoints++;
-      entry('gap', `${roleProblem} (it is behind a gate: ${String(why).slice(0, 120)})`);
-      findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200),
-        message: `${method.toUpperCase()} ${full || '(dynamic path)'}: ${roleProblem} (an authorization check that does not refuse is no gate).`, roleCheck: true });
+      // round 25 (ruling 2): a middleware on the path that sets req.user from a header, cookie or query without verifying
+      // it lets any caller claim any identity, whatever gate tests req.user afterwards
+      const spoof = judged.find(j => j.spoofs) || null;
+      const spoofWhy = spoof ? spoof.why : pathFacts().spoofs;
+      if (spoofWhy) {
+        if (opts.authStats) opts.authStats.endpoints++;
+        entry('gap', `the caller's identity is set from the request without verification by ${String(spoofWhy).slice(0, 160)}: any caller can claim any identity, so the gate that tests req.user later (${String(why).slice(0, 100)}) checks a value the caller chose`, 'identity');
+        findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: lineText(), message: `${method.toUpperCase()} ${full || '(dynamic path)'}: req.user is set from the request (a header, cookie or query value) without verification before the gate tests it, so any caller can claim any identity.`, roleCheck: true });
+        return;
+      }
+      if (roleProblem) {
+        if (opts.authStats) opts.authStats.endpoints++;
+        entry('gap', `${roleProblem} (it is behind a gate: ${String(why).slice(0, 120)})`, 'role');
+        findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: lineText(),
+          message: `${method.toUpperCase()} ${full || '(dynamic path)'}: ${roleProblem} (an authorization check that does not refuse is no gate).`, roleCheck: true });
+        return;
+      }
+      // round 25 (ruling 1): authorization is deny-by-default. A record or tenant named by the request must be tied to
+      // the caller in the lookup, or an ownership or role check must refuse first
+      const az = hr.resolved && !r.catchAll ? recordAuthz(hr.body, touchesDataHelper) : null;
+      if (az?.tenant) {
+        if (opts.authStats) opts.authStats.endpoints++;
+        entry('gap', `it takes the tenant (${az.tenant.text}) from the request instead of the verified caller and reads or changes records with it (${az.tenant.call}): any signed-in caller can name another clinic or tenant; take it from req.user (it is behind a gate: ${String(why).slice(0, 100)})`, 'tenant');
+        findings.push({ ruleId: 'express/tenant-from-request', line, col: li.colOf(r.pos), snippet: lineText(), message: `${method.toUpperCase()} ${full || '(dynamic path)'} takes the tenant id from the request (${az.tenant.text}) instead of the signed-in caller, so any signed-in caller can read or change another tenant's records.`, roleCheck: true });
+        return;
+      }
+      const roleOk = (ownRole && ownRole.checks && ownRole.refusing === ownRole.checks) || mwRoles.some(x => x.rc && x.rc.checks && x.rc.refusing === x.rc.checks) || judged.some(j => j.gate && j.role) || pathFacts().role;
+      if (az?.idor && !roleOk) { entry('authz-unknown', `it loads or changes a record by an id from the request (${az.idor.text} in ${az.idor.call}) and the lookup is not scoped to the caller: no where-term ties the row to req.user's id or tenant, and no ownership or role check refuses first, so whether one signed-in caller can reach another's records cannot be told (it is behind a gate: ${String(why).slice(0, 100)})`, 'authz'); return; }
+      entry('gated', why);
     };
-    const chainGate = judged.find(j => j.gate);
+    // round 25 (ruling 2): a gate whose path bypass covers this entry does not gate it
+    const chainGate = judged.find(j => j.gate && !bypassCovers(j.bypass, routePath) && !bypassCovers(j.bypass, full));
+    // round 25 (ruling 3): a write authenticated by a cookie session with no CSRF token check and no SameSite=strict
+    if (!isRead && opts.csrf?.session && !opts.csrf.protected && opts.csrf.sameSite !== 'strict') {
+      const viaSession = (chainGate && chainGate.session) || st.session || (hr.resolved && /\b(?:req|request)\s*\.\s*(?:session|signedCookies|cookies)\b/.test(expanded(hr.body)));
+      if (viaSession) findings.push({ ruleId: 'express/csrf', line, col: li.colOf(r.pos), snippet: lineText(), severity: opts.csrf.sameSite === 'none' ? 'high' : 'medium',
+        message: `${method.toUpperCase()} ${full || '(dynamic path)'} changes data for a caller recognised by a cookie session (${opts.csrf.where}, SameSite ${opts.csrf.sameSite}) and the app checks no CSRF token: another site can make a signed-in user's browser send this request.` });
+    }
     const touchesPhi = PHI_ROUTE.test(full) || PHI_DATA.test(handlerText) || touchesPhiBody(hr.body);
     // round 24 (ruling 3): a write of the whole request body is a gap on every route, gated or not: behind a gate, any
     // signed-in caller can still set its own role, admin or permission flag (the 164.312(a)(1) failure)
@@ -2679,7 +2910,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     if (mass) {
       const gatedBy = chainGate ? chainGate.why : st.state === 'gated' ? st.why : null;
       if (opts.authStats) opts.authStats.endpoints++;
-      entry('gap', `it writes the whole request body into the store (${mass})${gatedBy ? `; it is behind a gate (${String(gatedBy).slice(0, 120)}), but any caller who passes it` : ': the caller'} can set any field, a role, admin or permission flag included; pick the fields explicitly`);
+      entry('gap', `it writes the whole request body into the store (${mass})${gatedBy ? `; it is behind a gate (${String(gatedBy).slice(0, 120)}), but any caller who passes it` : ': the caller'} can set any field, a role, admin or permission flag included; pick the fields explicitly`, 'mass-assignment');
       findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200),
         message: `${method.toUpperCase()} ${full || '(dynamic path)'} writes the whole request body into the store (${mass})${gatedBy ? ' behind its gate: any signed-in caller' : ' with no gate: the caller'} can set any field, including a role or admin flag (mass assignment).`, massAssignment: true });
       continue;
@@ -2757,7 +2988,9 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     if (!isRead && captchaGated.has(`${method} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) { entry('gap', 'a public form behind a captcha: a captcha checks for a person, not who the person is, so this write has no gate'); ls(`${method.toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path`); continue; }
     // a captcha stops bots, not strangers: a write to ONE resource (`/:id/email`) is not a public form (heldout2 V5)
     if (st.state === 'orphan' && graph && graph.appGate && !graph.appGate.byName) { entry('unknown', 'mount not found; the app registers a gate for every later route'); ls(`this router's mount was not found in the scanned files; ${graph.appGate.file} registers a gate on the app for every later route: ${graph.appGate.why}`); continue; }
-    entry('gap', 'no gate on its path from the app, and it reads or changes protected data');
+    // round 25 (ruling 2): name the gate that does not always run (a bypass before verification, a path it skips)
+    const skippedGates = [...judged.filter(j => j.bypassed || (j.gate && j !== chainGate && j.bypass)).map(j => j.why), ...(st.mount && /skips|bypass/.test(st.mount) ? [st.mount] : [])];
+    entry('gap', `no gate on its path from the app, and it reads or changes protected data${skippedGates.length ? `: ${skippedGates.join('; ').slice(0, 300)}` : ''}`);
     findings.push({ ...base, message: msg(decoyNote + mountNote) });
   }
 }

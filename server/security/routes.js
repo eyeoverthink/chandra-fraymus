@@ -8,7 +8,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { can, adminActor, pageVia } from '../mcp/auth.js';
 import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
-import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor, servedCoverage } from './findings.js';
+import { recordScan, listScanFindings, getScanFinding, setFindingStatus, findingsSummary, scanInWorker, FINDING_STATUSES, inventoryPage, confirmInventory, hipaaAppFor, servedCoverage, approvePublicEntry } from './findings.js';
 import { hipaaSection } from './hipaa.js';
 import { createEngagement, getEngagement, listEngagements, revokeEngagement, checkTarget, scopeEvents } from './scope.js';
 import { addFinding, listFindings, linkRun, addEngagementFile, buildEvidencePack, exportEvidencePack, verifyEvidencePack, verifyEvidencePackDir, packDirFor, CRITERIA } from './evidence.js';
@@ -82,6 +82,15 @@ export function installSecurityRoutes(app) {
     const c = confirmInventory(String(req.body.root), { note: req.body?.note, scanId: req.body?.scanId ?? null, codeHash: req.body?.codeHash ?? null, inventoryHash: req.body?.inventoryHash ?? null, optionsHash: req.body?.optionsHash ?? null }, { by: actor.principal, via: actor.via });
     res.locals.auditDetail = { action: 'inventory.confirm', root: c.root, scan: c.scanId, codeHash: c.codeHash, optionsHash: c.optionsHash, entryCount: c.entryCount, confirmation: c.id, ...(c.singleOperator ? { singleOperator: true, status: 'confirmed on a single-operator install' } : {}) };
     res.status(201).json(c);
+  }));
+  // round 25 (ruling 3): an admin approves an entry the scan root declares public by design ({ root, id, note }). It
+  // counts once two different named admins approved it; an admin write (ADMIN_API_ROUTES), so it leaves a receipt.
+  app.post('/api/security/findings/public-entries/approve', route((req, res) => {
+    if (!req.body?.root || !req.body?.id) return res.status(400).json({ error: 'send { root, id, note }' });
+    const actor = adminActor(req);
+    const d = approvePublicEntry(String(req.body.root), { id: String(req.body.id), note: req.body?.note }, { by: actor.principal, via: actor.via });
+    res.locals.auditDetail = { action: 'public-entry.approve', root: String(req.body.root), entry: d.id, method: d.method, path: d.path, approvedBy: d.approvedBy, approved: d.approved };
+    res.status(201).json(d);
   }));
   app.get('/api/security/findings/:fp', findingsRead, route((req, res) => {
     const f = getScanFinding(req.params.fp);

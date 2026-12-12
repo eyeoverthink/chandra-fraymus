@@ -120,6 +120,22 @@ const CASES = [
   ['express/missing-auth',
     "const app = express();\napp.put('/api/items/:id', (req, res) => { db.save({ item: req.body.item }); res.json({}); });",
     "const app = express();\napp.use('/api/items', isAuthorized());\napp.put('/api/items/:id', (req, res) => { db.save({ item: req.body.item }); res.json({}); });"],
+  // round 25: tenant from the request, CSRF on a cookie session, uploads, Math.random tokens, secret compares
+  ['express/tenant-from-request',
+    "const app = express();\napp.use(requireAuth);\napp.get('/api/charts', (req, res) => res.json(db.prepare('SELECT * FROM charts WHERE clinic_id = ?').all(req.query.clinicId)));",
+    "const app = express();\napp.use(requireAuth);\napp.get('/api/charts', (req, res) => res.json(db.prepare('SELECT * FROM charts WHERE clinic_id = ?').all(req.user.clinicId)));"],
+  ['express/csrf',
+    "const session = require('express-session');\nconst app = express();\napp.use(session({ secret: process.env.S, cookie: { sameSite: 'none', secure: true } }));\napp.post('/api/notes', (req, res) => { if (!req.session.userId) return res.status(401).end(); db.save({ t: req.body.t, by: req.session.userId }); res.json({}); });",
+    "const session = require('express-session');\nconst app = express();\napp.use(session({ secret: process.env.S, cookie: { sameSite: 'strict', secure: true } }));\napp.post('/api/notes', (req, res) => { if (!req.session.userId) return res.status(401).end(); db.save({ t: req.body.t, by: req.session.userId }); res.json({}); });"],
+  ['js/unsafe-upload',
+    "const upload = multer({ dest: 'public/uploads' });",
+    "const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 1000000 }, fileFilter: (req, f, cb) => cb(null, f.mimetype === 'image/png') });"],
+  ['js/weak-random',
+    "function issue(user) { const resetToken = Math.random().toString(36).slice(2); return save(user, resetToken); }",
+    "function issue(user) { const resetToken = crypto.randomBytes(32).toString('hex'); return save(user, resetToken); }"],
+  ['js/insecure-secret-compare',
+    "app.post('/hook', (req, res) => { if (req.headers['x-api-key'] != process.env.HOOK_KEY) return res.status(401).end(); res.json({}); });",
+    "const KEY = Buffer.from(String(process.env.HOOK_KEY || ''));\napp.post('/hook', (req, res) => { const got = Buffer.from(String(req.headers['x-api-key'] || '')); if (!KEY.length || got.length !== KEY.length || !crypto.timingSafeEqual(got, KEY)) return res.status(401).end(); res.json({}); });"],
 ];
 
 test('each rule fires on its vulnerable fixture and stays quiet on the safe twin', () => {
