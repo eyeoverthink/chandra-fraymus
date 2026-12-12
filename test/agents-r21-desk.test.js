@@ -71,6 +71,9 @@ test('ruling 1: with no lines on record the question offers the whole order or a
   assert.equal(r.outcome, 'refunded', r.reply); assert.equal(d.refunded(), 80);
   d = fresh(); ({ r } = await talk(d.agent, ['The shirt is too small. Refund ORD-1003 please', '$25']));
   assert.equal(r.outcome, 'refunded', r.reply); assert.equal(d.refunded(), 25);
+  // the answer is checked against the customer's words as written (an apostrophe in "per l'ordine" is not "per lordine", per item)
+  d = fresh(); ({ r } = await talk(d.agent, ["Vorrei un rimborso di 40 dollari per l'ordine ORD-1003", 'sì']));
+  assert.equal(r.outcome, 'refunded', r.reply); assert.equal(d.refunded(), 40);
   // a choice question takes no bare yes: "refund the lamp" + "yes" must not refund the whole order
   d = fresh(); ({ r } = await talk(d.agent, ['refund the lamp on ORD-1003', 'yes']));
   assert.notEqual(r.outcome, 'refunded'); assert.equal(d.refunded(), 0);

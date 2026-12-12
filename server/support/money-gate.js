@@ -222,8 +222,8 @@ function clarifiedConformance(T0, own, rawCount, orderId, clarified, items) {
   // a question about one of the order's lines: the line is the order's own (its words and price), and the basis turn names it
   const lineOf = o => (Array.isArray(items) ? items : []).find(l => (o.words || []).length && o.words.every(w => l.words.includes(w)) && (Math.abs(l.unit - Number(o.amount)) < 0.005 || Math.abs(l.total - Number(o.amount)) < 0.005));
   for (const o of opts.filter(x => x.key === 'item' || (x.key === 'confirm' && clarified.source === 'item'))) if (!lineOf(o)) reasons.push('the question offered a line that is not on the order at that price');
-  if (confirm && clarified.source === 'item' && !(namedLines(own[B], items || []).some(l => (confirm.words || []).every(w => l.words.includes(w))))) reasons.push('the message the question was about does not name that line');
-  reasons.push(...basisProblems(own[B], oid, confirm && clarified.source !== 'item' ? Number(confirm.amount) : null));
+  if (confirm && clarified.source === 'item' && !(namedLines(T0[B].text, items || []).some(l => (confirm.words || []).every(w => l.words.includes(w))))) reasons.push('the message the question was about does not name that line');
+  reasons.push(...basisProblems(T0[B].text, oid, confirm && clarified.source !== 'item' ? Number(confirm.amount) : null));
   const ans = matchClarifyAnswer(T0[A].text, { ...clarified, orderId: oid });
   if (!ans || !ans.option) reasons.push(`the answer to the question is not a clear choice: "${T0[A].text.slice(0, 160)}"`);
   for (let i = A + 1; i < T0.length; i++) { const m = matchRefundTemplate(T0[i].text); if (m && (!m.orderId || m.orderId === oid)) reasons.push(`a new refund request came after the answer: "${T0[i].text.slice(0, 160)}"`); }
@@ -407,11 +407,11 @@ export function moneyGate({ action, orderId = null, amount = null, turns = [], r
   if (act === 'refund' && !clarified && !allow && !blocked && !capped && soft.size && reasons.every(r => soft.has(r)) && T0.length) {
     const L = T0.length - 1;
     if (T0[L].origin === 'customer' && squash(own[L]) === squash(T[L]) && !partial && !words && [...unclear].every(u => ASKABLE_UNCLEAR.has(u))) {
-      const c = customerAmounts(foldDigits(own[L]));
+      const c = customerAmounts(foldDigits(T[L]));
       const amt = c.amounts.length === 1 ? c.amounts[0] : null;
-      if (c.amounts.length <= 1 && statedRead.every(a => c.amounts.some(b => Math.abs(a - b) < 0.005)) && !basisProblems(own[L], oid, amt).length) {
+      if (c.amounts.length <= 1 && statedRead.every(a => c.amounts.some(b => Math.abs(a - b) < 0.005)) && !basisProblems(T[L], oid, amt).length) {
         const lines = Array.isArray(items) ? items : [];
-        const named = namedLines(own[L], lines);
+        const named = namedLines(T[L], lines);
         const rem = remaining != null && Number.isFinite(Number(remaining)) ? Number(remaining) : null;
         if (amt == null && lines.length === 1 && named.length === 1 && (proposed == null || (rem != null && Math.abs(proposed - rem) < 0.005))) {
           allow = true; needsConfirm = false; reasons.length = 0;
