@@ -207,6 +207,15 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
     driverMemo.set(v, !!r);
     return !!r;
   };
+  const driverImport = (n) => {
+    for (const m of code.matchAll(/\b(?:const|let|var)\s+\{([^}]*)\}\s*=\s*require\s*\(\s*['"](?:mysql2?|sqlstring)(?:\/promise)?['"]\s*\)|\bimport\s+\{([^}]*)\}\s+from\s+['"](?:mysql2?|sqlstring)(?:\/promise)?['"]/g)) {
+      for (const part of (m[1] || m[2]).split(',')) {
+        const [a, b] = part.split(/\s*(?::|\bas\b)\s*/).map(x => x.trim());
+        if (/^(?:format|escape|escapeId)$/.test(a) && (b || a) === n) return true;
+      }
+    }
+    return false;
+  };
   // functions defined in this file (one pass), so the numeric-wrapper check below only looks up names that exist here
   // round 20 (second pass): local definitions are indexed in one pass (a regex per name was 10% of a monorepo scan)
   let localMap = null;
@@ -235,6 +244,8 @@ function makeSanitizerClassifier(code, flat, model, relPath) {
     // round 20 (fourth pass): `my.escape(x)` / `conn.escapeId(x)` / `mysql.format(sql, values)` on a mysql driver or pool
     const dm = name.match(/^([A-Za-z_$][\w$]*)\.(escape|escapeId|format)$/);
     if (dm && driverVar(dm[1])) { const out = { ctx: ['sql'], label: `${name}(), the database driver's own escaping` }; cache.set(name, out); return out; }
+    // round 21 (ruling 5): `const { format } = require('mysql2')` or `import { format as f } from 'sqlstring'`
+    if (/^[A-Za-z_$][\w$]*$/.test(name) && driverImport(name)) { const out = { ctx: ['sql'], label: `${name}(), the database driver's own escaping (imported from the driver)` }; cache.set(name, out); return out; }
     // only known sanitizers and sanitizer-named functions are looked up (a plain helper never neutralises anything),
     // except a numeric wrapper: a function (here or in another package) whose every return is a number
     if (!knownSanitizer(name) && !SAN_NAMEISH.test(name)) {
@@ -331,7 +342,7 @@ function constTable(code, flat, name) {
 function blank(s, from, to) { return s.slice(0, from) + ' '.repeat(Math.max(0, to - from)) + s.slice(to); }
 
 /** Blank allow-list ternaries in `e` (flat text) using the matching `c` (same span of code text, strings intact). */
-function stripAllowList(e, c, isTable = null) {
+function stripAllowList(e, c, isTable = null, isConst = null) {
   // round 20 (fourth pass): also `COLS.has(x) ? x : 'name'` / `ALLOWED.includes(x) ? x : 'asc'` over a constant table
   const re = /(?:\[\s*(?:(['"`])[^'"`]*\1\s*,?\s*)+\]|(?<![\w$.])([A-Za-z_$][\w$]*))\s*\.(?:includes|has)\s*\(/g; let m;
   while ((m = re.exec(c))) {
@@ -351,7 +362,8 @@ function stripAllowList(e, c, isTable = null) {
     let altEnd = colon + 1; depth = 0;
     for (; altEnd < e.length; altEnd++) { const ch = e[altEnd]; if ('([{'.includes(ch)) depth++; else if (')]}'.includes(ch)) { if (depth === 0) break; depth--; } else if ((ch === ',' || ch === ';') && depth === 0) break; }
     const alt = c.slice(colon + 1, altEnd).trim();
-    if (norm(cons) === norm(arg) && STR_LIT.test(alt)) e = blank(e, m.index, altEnd);
+    // round 21 (ruling 5): the fallback may be a constant identifier (`: DEFAULT_SORT`, const DEFAULT_SORT = 'name')
+    if (norm(cons) === norm(arg) && (STR_LIT.test(alt) || (isConst && /^[A-Za-z_$][\w$]*$/.test(alt) && isConst(alt)))) e = blank(e, m.index, altEnd);
   }
   return e;
 }
@@ -399,7 +411,7 @@ function buildTaint(file, refined = false, { lookups = 'all', deadline, helperSp
       if (rootTainted(bm[1], pos) || SOURCEISH_ROOT.test(bm[1]) || !constTable(code, flat, bm[1])) continue;
       const close = matching(e, bm.index + bm[0].length - 1); if (close > 0) e = blank(e, bm.index, close + 1);
     }
-    return stripAllowList(e, code.slice(exprStart, exprStart + e.length), (n) => constTable(code, flat, n));
+    return stripAllowList(e, code.slice(exprStart, exprStart + e.length), (n) => constTable(code, flat, n), (n) => constString(code, n) != null);
   };
   const taintedAt = (exprStart, exprEnd, pos) => {
     let e = stripSafe(flat, exprStart, exprEnd, strips);
@@ -677,7 +689,11 @@ export function analyzeSource(relPath, text, opts = {}) {
   /** Sanitized: neither the context state nor its unrefined twin sees the flow, the raw state does -> likely-safe reason. */
   // an allow-list ternary with a constant fallback in the argument (`COLS.has(x) ? x : 'name'`, `['a','b'].includes(x) ? x : 'a'`)
   const allowListArg = (a) => { if (!a || Array.isArray(a)) return false; const t0 = code.slice(a.start, a.end); return allowListText(t0) || [...new Set(t0.match(/(?<![\w$.'"`])[A-Za-z_$][\w$]*(?![\w$])/g) || [])].some(id => { const d = new RegExp('\\b(?:const|let|var)\\s+' + id.replace(/\$/g, '\\$') + '\\s*=\\s*').exec(flat); return !!d && allowListText(code.slice(d.index + d[0].length, statementEnd(flat, d.index + d[0].length))); }); };
-  const allowListText = (t) => { const mm = t.match(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\[[^\]]+\]\s*(?:\?\?|\|\|)\s*(['"`])[^'"`]*\2/); if (mm && constTable(code, flat, mm[1])) return true; const m = t.match(/(?:\[\s*(?:(['"`])[^'"`]*\1\s*,?\s*)+\]|(?<![\w$.])([A-Za-z_$][\w$]*))\s*\.(?:includes|has)\s*\([^()]*\)\s*\?\s*[^:?]+:\s*(['"`])[^'"`]*\3/); return !!m && (!m[2] || constTable(code, flat, m[2])); };
+  const allowListText = (t) => {
+    const mm = t.match(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\[[^\]]+\]\s*(?:\?\?|\|\|)\s*(?:(['"`])[^'"`]*\2|([A-Za-z_$][\w$]*))/); if (mm && constTable(code, flat, mm[1]) && (!mm[3] || constString(code, mm[3]) != null)) return true;
+    const m = t.match(/(?:\[\s*(?:(['"`])[^'"`]*\1\s*,?\s*)+\]|(?<![\w$.])([A-Za-z_$][\w$]*))\s*\.(?:includes|has)\s*\([^()]*\)\s*\?\s*[^:?]+:\s*(?:(['"`])[^'"`]*\3|([A-Za-z_$][\w$]*))/);
+    return !!m && (!m[2] || constTable(code, flat, m[2])) && (!m[4] || constString(code, m[4]) != null);
+  };
   const _unusedAllow = 0;
   const sanitized = (args, pos, ctx) => {
     for (const a of [].concat(args).filter(Boolean)) {
@@ -863,7 +879,7 @@ export function analyzeSource(relPath, text, opts = {}) {
     if (/^[A-Za-z_$][\w$]*$/.test(t)) { if (constString(code, t) != null) return true; const r = constRhs(t); return r != null && constSql(r, depth + 1); }
     // round 20 (fifth pass, REVIEW4 ruling 4): `mysql.format('... ? ...', [values])` / pg-format's format('%L', v) bind values
     const fm = t.match(/^(?:([A-Za-z_$][\w$]*)\s*\.\s*)?format\s*\(/);
-    if (fm && (fm[1] ? /^(?:mysql2?|SqlString|sqlstring|\w*[Pp]ool|conn\w*|connection|db)$/.test(fm[1]) : /['"]pg-format['"]/.test(code))) { const g = matching(t, fm[0].length - 1); if (g === t.length - 1) { const a0 = splitArgs(prepare(t).flat, fm[0].length, g)[0]; if (a0 && constSql(t.slice(a0.start, a0.end), depth + 1)) return true; } }
+    if (fm && (fm[1] ? /^(?:mysql2?|SqlString|sqlstring|\w*[Pp]ool|conn\w*|connection|db)$/.test(fm[1]) : (/['"]pg-format['"]/.test(code) || /\{[^}]*\bformat\b[^}]*\}\s*(?:=\s*require\s*\(\s*|from\s+)['"](?:mysql2?|sqlstring)(?:\/promise)?['"]/.test(code)))) { const g = matching(t, fm[0].length - 1); if (g === t.length - 1) { const a0 = splitArgs(prepare(t).flat, fm[0].length, g)[0]; if (a0 && constSql(t.slice(a0.start, a0.end), depth + 1)) return true; } }
     const mm = t.match(/^([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)$/); if (mm && constMember(code, flat, mm[1], mm[2]) != null) return true;
     if (t.startsWith('(') && matching(t, 0) === t.length - 1) return constSql(t.slice(1, -1), depth + 1);
     const { flat: tf } = prepare(t); const parts = []; let d = 0, from = 0;
@@ -1663,7 +1679,21 @@ const PHI_ROUTE = /(?:^|[/_-])(?:patients?|records?|ehr|emr|phi|medical|diagnos[
 export const UNMODELLED_FW = ['fastify', '@nestjs/common', '@nestjs/core', '@hapi/hapi', 'hapi', 'restify', '@feathersjs/feathers', '@feathersjs/express', 'h3', 'elysia', '@adonisjs/core', 'sails', '@loopback/rest', 'micro', 'next', 'routing-controllers', 'tsoa', '@trpc/server', '@sveltejs/kit', '@remix-run/node', '@remix-run/server-runtime', '@remix-run/react', '@react-router/node', 'nuxt', 'astro', 'ws', 'socket.io', '@apollo/server', 'apollo-server', 'apollo-server-express', 'graphql-yoga', 'graphql-http', 'express-graphql', 'mercurius', 'uWebSockets.js'];
 const UNMODELLED_FW_RE = /(?:require\s*\(\s*|\bfrom\s+|\bimport\s+)['"](fastify|@nestjs\/(?:common|core)|@hapi\/hapi|hapi|restify|@feathersjs\/feathers|h3|elysia|@adonisjs\/core|sails|@loopback\/rest|routing-controllers|tsoa)['"]/;
 const ROUTE_LIKE_RE = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*(get|post|put|patch|delete|del|all)\s*\(\s*(['"`])(\/[^'"`]*)\3\s*,/g;
-const PHI_DATA = /\b(?:FROM|JOIN)\s+["'`]?(?:\w+\.)?(?:patients?|appointments?|visits?|encounters?|medical_records?|records|diagnos[ei]s|prescriptions?|medications?|lab_?results?|claims?|charts?|clinical_notes?)\b|\b(?:Patient|Appointment|Encounter|MedicalRecord|Prescription|Diagnosis|LabResult|Visit)s?\s*\.\s*(?:find\w*|get\w*|query|all|where)\s*\(|\bprisma\s*\.\s*(?:patient|appointment|encounter|medicalRecord|prescription|diagnosis|labResult|visit)\b/;
+// round 21 (ruling 3): "touches patient data" is judged on the RESOLVED handler body (and the helpers it calls), with
+// wider table, query-builder, model and field shapes: patient_profiles, knex('patients'), .from(patients), getRepository(
+// Patient), db.patient., collection('visits'), *_profiles with person-like columns, diagnosis / rx / insurance fields
+const PHI_TABLE = String.raw`(?:\w+_)?(?:patients?\w*|patient_\w+|appointments?|visits?|visit_\w+|encounters?|medical_\w+|records?|record_\w+|diagnos[ei]s\w*|prescriptions?|rx_\w+|medications?|lab_?results?|claims?|charts?|chart_\w+|clinical_\w+|immunizations?|allerg(?:y|ies)|vitals|insurance\w*)`;
+const PERSON_FIELD = String.raw`(?:dob|date_of_birth|dateOfBirth|birth_?date|ssn|social_security\w*|mrn|medical_record_(?:no|number)|diagnos[ei]s(?:_code|Code)?|icd_?10\w*|insurance_(?:id|number|member\w*|policy\w*)|insuranceId|policy_number|rx_\w+|prescription\w*|last_visit|lastVisit)`;
+const PHI_DATA = new RegExp([
+  String.raw`\b(?:FROM|from|JOIN|join|INTO|into|UPDATE|update)\s+["'\x60\[]?(?:\w+\.)?${PHI_TABLE}\b`,
+  String.raw`(?<![\w$])(?:knex|db|database|trx|tx|qb|sql|conn|connection|client|pool|this\.knex|this\.db)\s*(?:\.\s*(?:table|from|into|collection|model|selectFrom|insertInto|deleteFrom|updateTable))?\s*\(\s*["'\x60]${PHI_TABLE}["'\x60]`,
+  String.raw`\.\s*(?:from|table|into|update|collection|selectFrom|insertInto|deleteFrom|updateTable)\s*\(\s*["'\x60]?(?:schema\.)?${PHI_TABLE}\b`,
+  String.raw`\b(?:Patient\w*|Appointment|Encounter|MedicalRecord|Prescription|Diagnosis|LabResult|Visit|Chart|Claim|InsurancePolicy)s?\s*\.\s*(?:find\w*|get\w*|query|all|where|select|aggregate|count\w*)\s*\(`,
+  String.raw`\bgetRepository\s*\(\s*(?:Patient\w*|Appointment|Encounter|MedicalRecord|Prescription|Diagnosis|LabResult|Visit|Chart)\b|\bmodel\s*\(\s*["'\x60](?:Patient\w*|Visit|Chart|MedicalRecord|Encounter)["'\x60]`,
+  String.raw`\b(?:prisma|db|database|ctx\.db|ctx\.prisma)\s*\.\s*(?:query\s*\.\s*)?(?:patients?\w*|appointments?|encounters?|medicalRecords?|prescriptions?|diagnos[ei]s|labResults?|visits?|charts?|records)\b`,
+  String.raw`\b\w+_profiles?\b[\s\S]{0,400}?\b${PERSON_FIELD}\b|\b${PERSON_FIELD}\b[\s\S]{0,400}?\b\w+_profiles?\b`,
+  String.raw`\b(?:SELECT|RETURNING)\b[^;]{0,300}?\b${PERSON_FIELD}\b`,
+].join('|'));
 const USE_RE = /(?<![\w$])(\w+)\.(use|all)\s*\(/g;
 
 function pathToRegex(p) {
@@ -1702,6 +1732,51 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   const unmodelled = (pos, why, kind = 'route') => { entryPoint(pos, kind, 'unmodelled', why); if (opts.authUnmodelled) opts.authUnmodelled.push({ file: relPath, line: li.lineOf(pos), why }); };
   const argsAt = (open) => { const close = matching(flat, open); return close < 0 ? null : { close, args: splitArgs(flat, open + 1, close) }; };
   const txt = (a) => code.slice(a.start, a.end).trim();
+  const lineSnippet = (line) => code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200);
+  // round 21 (ruling 3): a handler is judged from its RESOLVED body. A function literal is its own body; a name (local,
+  // imported, a member of an imported module) or a factory call resolves through the repo's definitions. The helpers it
+  // calls are followed one level more, so a route calling svc.recent(), which reads visits, touches patient data.
+  const defOf = (expr) => { try { return (expr.includes('.') ? model.resolveMember?.(expr, relPath) : model.resolveName?.(expr, relPath)) || null; } catch { return null; } };
+  const resolveHandler = (t0) => {
+    const t = String(t0 || '').trim();
+    if (FN_LIT.test(t)) return { body: t, resolved: true };
+    const m2 = t.match(/^((?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*)\s*(\([\s\S]*\))?$/);
+    if (!m2) return { body: t, resolved: false, why: `the handler ${t.slice(0, 40)} is not code the scanner can read` };
+    const expr = m2[1].replace(/\s+/g, '');
+    let d = defOf(expr);
+    if (d && d.call && d.body == null) { const c = defOf(d.call); d = c && c.body != null ? c : null; }     // const h = makeHandler(...)
+    if (!d || d.pkg || d.body == null) return { body: t, resolved: false, why: `its handler ${expr} could not be resolved to code in the scanned folder${d?.pkg ? ` (it comes from the package ${d.pkg})` : ''}, so whether it touches patient data cannot be told` };
+    return { body: d.body, resolved: true, file: d.file };
+  };
+  const NOT_HELPER = /^(?:if|for|while|switch|catch|function|return|await|typeof|require|next|Number|String|Boolean|parseInt|parseFloat|(?:res|req|ctx|c|console|JSON|Object|Array|Math|Promise|Date|URL|path|fs)\.[\w$]+)$/;
+  const phiCache = new Map();
+  const touchesPhiBody = (body0) => {
+    const body = String(body0 || '');
+    if (phiCache.has(body)) return phiCache.get(body);
+    let text = body, budget = 30; const seen = new Set();
+    const follow = (b, depth) => {
+      if (depth >= 2) return;
+      for (const cm of String(b).matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)) {
+        const name = cm[1];
+        if (seen.has(name) || NOT_HELPER.test(name)) continue;
+        seen.add(name);
+        if (--budget < 0) return;
+        const d = defOf(name);
+        if (d && !d.pkg && d.body != null && d.body.length < 60_000) { text += '\n' + d.body; follow(d.body, depth + 1); }
+      }
+    };
+    if (!PHI_DATA.test(body)) follow(body, 0);
+    const v = PHI_DATA.test(text);
+    phiCache.set(body, v);
+    return v;
+  };
+  const gapAt = (pos, kind, why, message, extra = {}) => {
+    entryPoint(pos, kind, 'gap', why, extra);
+    if (opts.authStats) opts.authStats.endpoints++;
+    const line = li.lineOf(pos);
+    findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(pos), snippet: lineSnippet(line), message });
+  };
+  const unknownAt = (pos, kind, why, extra = {}) => { entryPoint(pos, kind, 'unknown', why, extra); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line: li.lineOf(pos), method: extra.method || 'ALL', path: extra.path || '/', why }); };
   // round 20 (fifth pass, REVIEW4 ruling 1): the network surface. Every place this file can receive a request goes into
   // the inventory: modelled (gated / gap / public) or unmodelled. Route syntax alone is not the surface.
   const useAround = (pos) => {
@@ -1720,6 +1795,31 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const status = graph && graph.isNode(relPath, um[1]) ? graph.routeStatus(relPath, um[1], path || '/', k) : null;
     return { obj: um[1], path, gates, status, pos: k };
   };
+  // round 21 (ruling 4): a Vercel / Next / Netlify function: the default export of a file under api/ (pages/api too),
+  // functions/ or netlify/functions/ answers requests at a path taken from the file name. Its resolved body decides: a
+  // credential check makes it gated; patient data with no check is a gap (a finding); anything else is unmodelled.
+  let apiHandled = false;
+  if (/(?:^|\/)(?:api|functions)\//.test(relPath) && !/(?:^|\/)app\/(?:[^/]+\/)*route\.[cm]?[jt]sx?$/.test(relPath) && !/(?:^|\/)_[^/]*$/.test(relPath)) {
+    const dm = /\bexport\s+default\b|\bmodule\.exports\s*=(?!=)/.exec(flat);
+    if (dm && !mask[dm.index]) {
+      apiHandled = true;
+      const urlPath = '/' + relPath.replace(/^(?:.*?\/)?(?:pages\/)?((?:netlify\/)?(?:api|functions)\/.*)$/, '$1').replace(/\.[cm]?[jt]sx?$/, '').replace(/\/index$/, '');
+      const exprM = flat.slice(dm.index + dm[0].length, dm.index + dm[0].length + 120).match(/^\s*([A-Za-z_$][\w$]*)\s*;?\s*(?:$|\n)/);
+      const dd = (model.defs?.get('<default>') || []).find(d => d.file === relPath && d.body != null) || null;
+      const label = `the ${/netlify/.test(relPath) ? 'Netlify' : /pages\/api/.test(relPath) ? 'Next.js API route' : 'serverless'} function ${urlPath}`;
+      if (exprM && graph && graph.isNode(relPath, exprM[1])) entryPoint(dm.index, 'serverless', 'modelled', `${label} exports the app ${exprM[1]}; its routes are in this inventory`, { path: urlPath });
+      else {
+        const h = dd ? { body: dd.body, resolved: true } : exprM && !/^(?:function|async|class)$/.test(exprM[1]) ? resolveHandler(exprM[1]) : { resolved: false };
+        if (!h.resolved) unmodelled(dm.index, `${label}: its default export could not be read, so who may call it is not modelled`, 'serverless');
+        else {
+          const g = gateBehaviour(h.body);
+          if (g) entryPoint(dm.index, 'serverless', 'gated', `${label} checks the caller itself: ${g}`, { path: urlPath, method: 'ALL' });
+          else if (PHI_ROUTE.test(urlPath) || touchesPhiBody(h.body)) gapAt(dm.index, 'serverless', `${label} touches patient data and checks no credential`, `${label} reads or changes protected records and checks no credential before it does.`, { path: urlPath, method: 'ALL' });
+          else unmodelled(dm.index, `${label}: a serverless function that touches no patient data the scanner can see; who may call it is not modelled`, 'serverless');
+        }
+      }
+    }
+  }
   const SURFACE = [
     [/\bexport\s+(?:const|let|var)\s+handler\s*=|\bexport\s+(?:async\s+)?function\s+handler\s*\(|\b(?:module\.)?exports\.handler\s*=|\bexport\s+default\s+\{[^}]{0,200}?\bfetch\b|\bmodule\.exports\s*=\s*(?:async\s*)?(?:function\s*\w*\s*)?\(\s*(?:event|req|request)\b/g, 'serverless', 'a serverless / fetch handler export: no model of what authenticates its callers'],
     [/\b(?:Bun|Deno)\s*\.\s*serve\s*\(/g, 'listener', 'Bun.serve / Deno.serve: its fetch handler is not modelled'],
@@ -1731,6 +1831,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     for (const sm of code.matchAll(re)) {
       if (mask[sm.index + 1] && mask[sm.index]) continue;
       if (kind === 'websocket' && /^new\s+Server/.test(sm[0]) && !/['"]socket\.io['"]/.test(code)) continue;
+      if (kind === 'serverless' && apiHandled && /module\.exports|export\s+default/.test(sm[0])) continue;   // judged above
       if (kind === 'serverless' && /module\.exports/.test(sm[0]) && /^[^)]*\bnext\b/.test(code.slice(sm.index + sm[0].length, sm.index + sm[0].length + 80))) continue;   // a middleware, not a handler
       if (kind === 'graphql' && /createHandler/.test(sm[0]) && !/['"]graphql-http/.test(code)) continue;
       if (kind === 'graphql' || kind === 'listener') {
@@ -1742,20 +1843,52 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   }
   // raw Node servers: http.createServer(handler) with a function literal (or nothing) is a handler no model covers;
   // createServer(app) with a modelled app is that app
+  // round 21 (ruling 4): new http.Server(handler) too, and the handler (inline or a resolved name) is read: patient data
+  // with no credential check is a gap; a check somewhere in a hand-written router is unknown (it may not cover every
+  // branch); anything else stays unmodelled (its own routing is not modelled)
+  const rawServer = (pos, last, label) => {
+    if (/^[A-Za-z_$][\w$]*$/.test(last) && graph && graph.isNode(relPath, last)) { entryPoint(pos, 'listener', 'modelled', `serves the app ${last}`); return; }
+    const h = last && !/^\{/.test(last) ? resolveHandler(last) : { resolved: false };
+    if (!h.resolved) { unmodelled(pos, `${label}${last ? ` with handler ${last.slice(0, 30)}` : ''}: its request handling is not modelled`, 'listener'); return; }
+    const g = gateBehaviour(h.body); const phi = touchesPhiBody(h.body);
+    if (phi && !g) { gapAt(pos, 'listener', `${label}: its handler reads patient data and checks no credential`, `${label} answers requests with a handler that reads protected records and checks no credential.`, { path: '/', method: 'ALL' }); return; }
+    if (phi) { unknownAt(pos, 'listener', `${label}: its handler checks a credential (${g}), but its own routing is not modelled, so whether the check covers every branch cannot be told`); return; }
+    unmodelled(pos, `${label}: its own routing is not modelled (it touches no patient data the scanner can see)`, 'listener');
+  };
+  const httpMods = /['"](?:node:)?https?['"]|['"](?:node:)?http2['"]/.test(code);
   for (const cs of code.matchAll(/(?<![\w$])(?:(?:https?|http2|node:https?)\s*\.\s*)?create(?:Secure)?Server\s*\(/g)) {
-    if (mask[cs.index]) continue;
-    if (!/['"](?:node:)?https?['"]|['"](?:node:)?http2['"]/.test(code)) continue;
+    if (mask[cs.index] || !httpMods) continue;
     const g = argsAt(cs.index + cs[0].length - 1); if (!g) continue;
-    const last = g.args.length ? txt(g.args[g.args.length - 1]) : '';
-    if (/^[A-Za-z_$][\w$]*$/.test(last) && graph && graph.isNode(relPath, last)) { entryPoint(cs.index, 'listener', 'modelled', `serves the app ${last}`); continue; }
-    unmodelled(cs.index, `a raw HTTP server${last ? ` with handler ${last.slice(0, 30)}` : ''}: its request handling is not modelled`, 'listener');
+    rawServer(cs.index, g.args.length ? txt(g.args[g.args.length - 1]) : '', 'a raw HTTP server');
+  }
+  const httpNames = new Set([...code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"](?:node:)?(?:https?|http2)['"]\s*\)|\bimport\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s+from\s+['"](?:node:)?(?:https?|http2)['"]/g)].map(x => x[1] || x[2]));
+  const bareServer = /\{[^}]*\bServer\b[^}]*\}\s*(?:=\s*require\s*\(\s*|from\s+)['"](?:node:)?https?['"]/.test(code);
+  for (const ns of code.matchAll(/\bnew\s+(?:([A-Za-z_$][\w$]*)\s*\.\s*)?Server\s*\(/g)) {
+    if (mask[ns.index] || !(ns[1] ? httpNames.has(ns[1]) : bareServer)) continue;
+    const g = argsAt(ns.index + ns[0].length - 1); if (!g) continue;
+    rawServer(ns.index, g.args.length ? txt(g.args[g.args.length - 1]) : '', `new ${ns[1] ? ns[1] + '.' : ''}Server`);
   }
   // static serving: a patient-data folder with no gate is a finding; other folders are public assets
   const PHI_DIR = /(?:^|[\/\\_.-])(?:patients?|records?|phi|medical|ehr|emr|dicom|imaging|charts?|lab-?results?|uploads?)(?:$|[\/\\_.-])/i;
-  for (const sm of code.matchAll(/(?<![\w$])(?:express\s*\.\s*static|serveStatic|serve_static|koaStatic|staticFiles)\s*\(/g)) {
+  // round 21 (ruling 4): static middleware under ANY import name: koa-static, serve-static, sirv, serve-handler,
+  // express-static-gzip, @fastify/static (registered with { root }), and `<name bound to express>.static(...)`
+  const staticNames = new Set(['serveStatic', 'serve_static', 'koaStatic', 'staticFiles']); const expressNames = new Set(['express']); const fastifyStatic = [];
+  const STATIC_PKG = /^(?:serve-static|koa-static|koa-static-cache|sirv|serve-handler|express-static-gzip|@fastify\/static|fastify-static|@koa\/static)$/;
+  for (const im of code.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"]([^'"]+)['"]\s*\)|\bimport\s+([A-Za-z_$][\w$]*)(?:\s*,\s*\{[^}]*\})?\s+from\s+['"]([^'"]+)['"]|\bimport\s+\{\s*default\s+as\s+([A-Za-z_$][\w$]*)\s*\}\s+from\s+['"]([^'"]+)['"]/g)) {
+    const name = im[1] || im[3] || im[5], pkg = im[2] || im[4] || im[6];
+    if (/^(?:@fastify\/static|fastify-static)$/.test(pkg)) fastifyStatic.push(name); else if (STATIC_PKG.test(pkg)) staticNames.add(name); else if (pkg === 'express') expressNames.add(name);
+  }
+  const STATIC_CALL = new RegExp(`(?<![\\w$.])(?:(?:${[...expressNames].map(x => x.replace(/\$/g, '\\$')).join('|')})\\s*\\.\\s*static|${[...staticNames].map(x => x.replace(/\$/g, '\\$')).join('|')})\\s*\\(`, 'g');
+  const staticSites = [...code.matchAll(STATIC_CALL)].map(sm => ({ index: sm.index, open: sm.index + sm[0].length - 1, root: false }));
+  if (fastifyStatic.length) for (const rm of code.matchAll(new RegExp(`\\.\\s*register\\s*\\(\\s*(?:${fastifyStatic.map(x => x.replace(/\$/g, '\\$')).join('|')})\\s*,`, 'g'))) staticSites.push({ index: rm.index + 1, open: rm.index + rm[0].indexOf('('), root: true });
+  for (const sm of staticSites) {
     if (mask[sm.index]) continue;
-    const g = argsAt(sm.index + sm[0].length - 1); if (!g || !g.args.length) continue;
-    const dirLits = [...txt(g.args[0]).matchAll(/(['"`])([^'"`]+)\1/g)].map(x => x[2]);
+    const g = argsAt(sm.open); if (!g || !g.args.length) continue;
+    if (sm.root && !g.args[1]) continue;
+    const dirArg = sm.root ? { start: g.args[1].start + Math.max(0, code.slice(g.args[1].start, g.args[1].end).search(/\broot\s*:/)), end: g.args[1].end } : g.args[0];
+    if (sm.root && !/\broot\s*:/.test(code.slice(g.args[1].start, g.args[1].end))) continue;
+    const dirLits = [...code.slice(dirArg.start, sm.root ? Math.min(dirArg.end, statementEnd(flat, dirArg.start), dirArg.start + 200) : dirArg.end).matchAll(/(['"`])([^'"`]+)\1/g)].map(x => x[2]);
+    if (sm.root) g.args[0] = dirArg;
     const dir = dirLits.join('/') || txt(g.args[0]);
     const u = useAround(sm.index);
     if (u && (u.gates.length || u.status?.state === 'gated')) { entryPoint(sm.index, 'static', 'gated', u.gates[0]?.why || u.status.why, { path: u.path, dir }); continue; }
@@ -1774,7 +1907,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
   }
   // round 20 (fourth pass, REVIEW3 ruling 1): detection is broad, modelling is narrow. File-system routes, decorator
   // routes and RPC procedures have no model here: each is reported as unmodelled with its line, never treated as absent
-  if (/(?:^|\/)pages\/api\//.test(relPath)) unmodelled(Math.max(0, code.search(/\bexport\s+default\b/)), 'a Next.js API route (pages/api): file-system routes are not modelled');
+  if (/(?:^|\/)pages\/api\//.test(relPath) && !apiHandled) unmodelled(Math.max(0, code.search(/\bexport\s+default\b/)), 'a Next.js API route (pages/api): file-system routes are not modelled');
   if (/(?:^|\/)app\/(?:[^/]+\/)*route\.[cm]?[jt]sx?$/.test(relPath) || /(?:^|\/)\+server\.[jt]s$/.test(relPath)) for (const em of code.matchAll(/\bexport\s+(?:async\s+)?(?:function\s+|const\s+)(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS|fallback)\b/g)) unmodelled(em.index, `an exported ${em[1]} handler in a file-system route (${/\+server/.test(relPath) ? 'SvelteKit' : 'Next.js app router'}): not modelled`);
   if (/(?:^|\/)routes\//.test(relPath)) for (const em of code.matchAll(/\bexport\s+(?:async\s+)?(?:function\s+|const\s+)(loader|action)\b/g)) unmodelled(em.index, `a Remix / React Router ${em[1]} export: not modelled`);
   for (const dm of code.matchAll(/@(Get|Post|Put|Patch|Delete|All|Head|Options|Controller|JsonController|Route)\s*\(/g)) if (!mask[dm.index]) unmodelled(dm.index, `@${dm[1]}() decorator route (NestJS / routing-controllers / tsoa): not modelled`);
@@ -1795,13 +1928,52 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     if (/^[A-Za-z_$][\w$]*$/.test(t)) return constString(code, t);
     const mm = t.match(/^([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)$/); return mm ? constMember(code, flat, mm[1], mm[2]) : null;
   };
+  // round 21 (ruling 4): an array of paths is one route per path; a regex path is a route whose path is the regex
+  // source with its escapes removed (`/^\/charts\/(\d+)$/` -> /charts/(\d+)), judged like any other
+  const pathsOf = (a) => {
+    const t = txt(a);
+    if (t.startsWith('[') && t.endsWith(']')) {
+      const items = t.slice(1, -1).split(',').map(x => x.trim()).filter(Boolean);
+      const lits = items.map(x => (x.match(/^(['"`])([^'"`]*)\1$/) || [])[2]).filter(x => x != null);
+      return items.length && lits.length === items.length ? lits : null;
+    }
+    const rx = t.match(/^\/((?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\\n[])+)\/[a-z]*$/);
+    if (rx) return [rx[1].replace(/^\^/, '').replace(/\$$/, '').replace(/\\\//g, '/') || '/'];
+    const one = pathOf(a); return one == null ? null : [one];
+  };
   for (const rm of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?:\.\s*(get|post|put|patch|delete)|\[\s*(['"])(get|post|put|patch|delete|all)\3\s*\])\s*\(/g)) {
     if (mask[rm.index] || !routeObj(rm[1])) continue;
     const g = argsAt(rm.index + rm[0].length - 1); if (!g || !g.args[1]) continue;
-    const routePath = pathOf(g.args[0]); if (routePath == null) continue;
+    const paths = pathsOf(g.args[0]);
+    if (paths == null) { if (/^\[/.test(txt(g.args[0]))) { modelled.add(rm.index); unmodelled(rm.index, `${rm[1]}.${rm[2] || rm[4]}(${txt(g.args[0]).slice(0, 40)}, ...) has an array of paths the scanner could not resolve to constants`); } continue; }
     modelled.add(rm.index);
     const method = rm[2] || (rm[4] === 'all' ? 'post' : rm[4]);
-    routes.push({ obj: rm[1], method, pos: rm.index, routePath, mws: g.args.slice(1, -1), handler: g.args[g.args.length - 1], close: g.close });
+    for (const routePath of paths) routes.push({ obj: rm[1], method, pos: rm.index, routePath, mws: g.args.slice(1, -1), handler: g.args[g.args.length - 1], close: g.close });
+  }
+  // Hono: app.on('GET' | ['GET', 'POST'], path | [paths], ...mw, handler)
+  const HTTP_M = new Set(['get', 'post', 'put', 'patch', 'delete', 'head', 'options']);
+  for (const om of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*on\s*\(/g)) {
+    if (mask[om.index] || !routeObj(om[1])) continue;
+    const g = argsAt(om.index + om[0].length - 1); if (!g || g.args.length < 3) continue;
+    const ms = [...txt(g.args[0]).matchAll(/(['"`])([A-Za-z]+)\1/g)].map(x => x[2].toLowerCase());
+    if (!ms.length || !ms.every(x => HTTP_M.has(x))) continue;
+    modelled.add(om.index);
+    const paths = pathsOf(g.args[1]);
+    if (paths == null) { unmodelled(om.index, `${om[1]}.on(${txt(g.args[0]).slice(0, 30)}, ${txt(g.args[1]).slice(0, 30)}, ...) has a path the scanner could not resolve to a constant`); continue; }
+    for (const method of ms) for (const routePath of paths) routes.push({ obj: om[1], method, pos: om.index, routePath, mws: g.args.slice(2, -1), handler: g.args[g.args.length - 1], close: g.close });
+  }
+  // app.use([path,] ...mw, <inline function>): the inline function receives every request under the path: a catch-all
+  // entry (method ALL), judged like a route. An inline gate is left to the router graph; an error handler is not an entry.
+  for (const um of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*use\s*\(/g)) {
+    if (mask[um.index] || !routeObj(um[1])) continue;
+    const g = argsAt(um.index + um[0].length - 1); if (!g || !g.args.length) continue;
+    const last = txt(g.args[g.args.length - 1]);
+    if (!FN_LIT.test(last)) continue;
+    const params = (last.match(/^(?:async\s+)?(?:function\s*\w*\s*)?\(([^)]*)\)/) || [])[1];
+    if (params != null && params.split(',').filter(x => x.trim()).length >= 4) continue;   // (err, req, res, next)
+    if (gate(last).gate) continue;
+    const p0 = g.args.length > 1 ? txt(g.args[0]).match(/^(['"`])([^'"`]*)\1$/) : null;
+    routes.push({ obj: um[1], method: 'all', pos: um.index, routePath: p0 ? p0[2] : '/', mws: g.args.slice(p0 ? 1 : 0, -1), handler: g.args[g.args.length - 1], close: g.close, catchAll: true });
   }
   for (const rc of code.matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)\s*\.\s*route\s*\(\s*(['"`])([^'"`]*)\2\s*\)/g)) {
     if (mask[rc.index]) continue;
@@ -1858,23 +2030,30 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     budgetCheck(opts.deadline);
     const { obj, routePath, close } = r;
     const method = r.method;
-    const isRead = method === 'get';
+    // a catch-all (method ALL) serves reads too: like a read, it is a gap only when it touches protected records
+    const isRead = method === 'get' || method === 'head' || method === 'options' || method === 'all';
     if (!routeObj(obj)) continue;
     // how this endpoint is reached from the app root: gated | ungated | unknown | orphan (its mount was not found)
     const st = graph ? graph.routeStatus(relPath, obj, routePath, r.pos) : { state: 'orphan', full: routePath };
     const full = st.full || routePath;
     const handlerText = code.slice(r.handler.start, close);
+    // round 21 (ruling 3): the handler's RESOLVED body (and the helpers it calls) decides whether it touches patient data
+    const hr = resolveHandler(code.slice(r.handler.start, r.handler.end));
     const line = li.lineOf(r.pos);
     // round 20 (fifth pass, REVIEW4 ruling 1): every route is an entry in the network-surface inventory
     const entry = (state, why) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full });
     const mws = r.mws.map(a => code.slice(a.start, a.end).trim());
     const judged = mws.map(t => ({ t, ...gate(t) }));
     const chainGate = judged.find(j => j.gate);
-    const touchesPhi = PHI_ROUTE.test(full) || PHI_DATA.test(handlerText);
+    const touchesPhi = PHI_ROUTE.test(full) || PHI_DATA.test(handlerText) || touchesPhiBody(hr.body);
     // a read is a gap only when it serves protected records: a patient-data path or query, or one record (`/:id`)
     // next to routes or routers that need a login. Other reads are public by design (REVIEW4 ruling 3).
     if (isRead && !(touchesPhi || (/:[A-Za-z_$]/.test(routePath) && (objGatesSome.has(obj) || (graph && graph.siblingGated(relPath, obj)))))) {
-      entry(chainGate || st.state === 'gated' ? 'gated' : st.state === 'unknown' ? 'unknown' : 'public', chainGate ? chainGate.why : st.state === 'gated' ? st.why : st.state === 'unknown' ? st.why : 'a read that touches no patient data (no patient path, table or model, and no record id next to gated routes)');
+      if (chainGate || st.state === 'gated') { entry('gated', chainGate ? chainGate.why : st.why); continue; }
+      if (st.state === 'unknown') { entry('unknown', st.why); continue; }
+      // ruling 3: public by design only when the handler was read; an unresolvable handler is unknown
+      if (!hr.resolved) { entry('unknown', hr.why); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why: hr.why }); continue; }
+      entry('public', r.catchAll ? 'a catch-all handler that touches no patient data (its resolved body reads no patient path, table, model or field)' : 'a read that touches no patient data (its resolved handler reads no patient path, table, model or field, and it is no record id next to gated routes)');
       continue;
     }
     if (opts.authStats) opts.authStats.endpoints++;
@@ -1898,11 +2077,12 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const mountNote = st.state === 'ungated' ? ` It is ${st.mount || st.why}.` : '';
     // 4. public by design (REVIEW4 ruling 3): sign-in, sign-up, health and OAuth endpoints that touch no patient data are
     // listed in the inventory as public, with the reason; they are not findings and do not lower the status
-    if (PUBLIC_BY_DESIGN.test(routePath) && !PHI_DATA.test(handlerText)) { entry('public', `"${routePath}" is a sign-in / sign-up / health / OAuth endpoint and touches no patient data: public by design`); continue; }
+    if (PUBLIC_BY_DESIGN.test(routePath) && !touchesPhi && !hr.resolved) { unknown(`"${routePath}" looks like a sign-in / health endpoint, but ${hr.why}`); continue; }
+    if (PUBLIC_BY_DESIGN.test(routePath) && !touchesPhi) { entry('public', `"${routePath}" is a sign-in / sign-up / health / OAuth endpoint and its resolved handler touches no patient data: public by design`); continue; }
     // 5. the precision checks: listed, never dropped
     const selfGate = FN_LIT.test(handlerText.trim()) ? gateBehaviour(handlerText) : null;
     if (selfGate) { entry('gated', `the handler checks the caller itself: ${selfGate}`); ls(`the handler checks the caller itself: ${selfGate}`); continue; }
-    if (PUBLIC_PATH.test(routePath) && !touchesPhi) { entry('public', `the path "${routePath}" looks public by its name`); ls(`the path "${routePath}" looks public by its name (login, webhook, health, token, status ...): confirm it is meant to be anonymous`, decoyNote + mountNote); continue; }
+    if (PUBLIC_PATH.test(routePath) && !touchesPhi) { if (hr.resolved) entry('public', `the path "${routePath}" looks public by its name`); else { entry('unknown', `the path "${routePath}" looks public by its name, but ${hr.why}`); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why: hr.why }); } ls(`the path "${routePath}" looks public by its name (login, webhook, health, token, status ...): confirm it is meant to be anonymous`, decoyNote + mountNote); continue; }
     if (!isRead && captchaGated.has(`${method} ${routePath}`) && !/:[A-Za-z_]/.test(routePath)) { entry('public', 'a public form behind a captcha'); ls(`${method.toUpperCase()} ${routePath} is a public form: a captcha-verifying middleware is registered on this method and path`); continue; }
     // a captcha stops bots, not strangers: a write to ONE resource (`/:id/email`) is not a public form (heldout2 V5)
     if (st.state === 'orphan' && graph && graph.appGate && !graph.appGate.byName) { entry('unknown', 'mount not found; the app registers a gate for every later route'); ls(`this router's mount was not found in the scanned files; ${graph.appGate.file} registers a gate on the app for every later route: ${graph.appGate.why}`); continue; }
