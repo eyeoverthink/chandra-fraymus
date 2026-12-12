@@ -457,7 +457,7 @@ export function scanRepo(root, opts = {}) {
     for (let i = findings.length - 1; i >= 0; i--) {
       const f = findings[i];
       if (f.ruleId !== 'express/missing-auth' || isLikelySafe(f)) continue;
-      if (f.massAssignment) continue;                     // round 24 (ruling 3): a gate does not stop a whole-body write
+      if (f.massAssignment || f.roleCheck) continue;                     // round 24 (ruling 3): a gate does not stop a whole-body write
       const src = texts.get(f.file); if (!src) continue;
       const lineText = src.split('\n')[f.line - 1] || '';
       const why = handlerSelfChecks(lineText, authModel, f.file);

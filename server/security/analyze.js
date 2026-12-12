@@ -2161,6 +2161,42 @@ function credentialGates(body, target) {
   }
   return false;
 }
+// ── Round 24 follow-up (V11): an authorization / role check counts only when its failing branch refuses ─────────────
+// A role, admin, permission or scope of the caller tested in a comparison, an includes(), a negation or an if; or a
+// hasRole()/isAdmin()-style call. The protected action is the first data-store call (or next()) after the check.
+const ROLE_EXPR = /\b(?:req|request|ctx\s*\.\s*state|res\s*\.\s*locals)\s*\.\s*(?:user|principal|auth|account|session\s*\.\s*user)\s*\??\.\s*(?:role|roles|isAdmin|is_admin|admin|permissions|scopes?|groups|isStaff|superuser)\b|\b(?:hasRole|hasAnyRole|hasPermission|hasScope|isAdmin)\s*\(/g;
+const PROTECTED_ACTION = /\.\s*(?:query|all|run|exec|execute|find\w*|insert\w*|update\w*|delete\w*|destroy|remove|save|create\w*|upsert|bulkWrite|aggregate)\s*\(|(?<![\w$.])next\s*\(\s*\)/g;
+/**
+ * The role checks written in `body` and whether each refuses before the protected action after it:
+ * { checks, refusing, first } (first: the first check that does not refuse, as text), or null when there is none.
+ */
+export function roleChecks(body0) {
+  const body = String(body0 || '');
+  if (body.length > 200_000) return null;
+  ROLE_EXPR.lastIndex = 0;
+  const any = ROLE_EXPR.test(body); ROLE_EXPR.lastIndex = 0;
+  if (!any) return null;
+  const { flat } = prepare(body);
+  let checks = 0, refusing = 0, first = null;
+  for (const m of flat.matchAll(ROLE_EXPR)) {
+    const pos = m.index;
+    let end = pos + m[0].length;
+    if (m[0].endsWith('(')) { const c = matching(flat, end - 1); end = c < 0 ? end : c + 1; }
+    const after = flat.slice(end, end + 60), before = flat.slice(Math.max(0, pos - 3), pos);
+    const cmp = after.match(/^\s*(?:!==?|===?)\s*(?:(['"`])[^'"`]*\1|[\w$.]+)/) || after.match(/^\s*\??\.\s*(?:includes|indexOf|some|has|every)\s*\(/);
+    if (cmp && cmp[0].endsWith('(')) { const c = matching(flat, end + cmp[0].length - 1); end = c < 0 ? end + cmp[0].length : c + 1; }
+    else if (cmp) end += cmp[0].length;
+    const isCheck = !!cmp || /!\s*\(?\s*$/.test(before) || m[0].endsWith('(') || exprContext(flat, pos).cond != null;
+    if (!isCheck) continue;
+    PROTECTED_ACTION.lastIndex = end;
+    const act = PROTECTED_ACTION.exec(flat);
+    if (!act) continue;                                                                           // nothing protected after it
+    checks++;
+    if (boolGates(body, flat, pos, end, act.index)) refusing++;
+    else first ||= body.slice(pos, end).replace(/\s+/g, ' ').slice(0, 60);
+  }
+  return checks ? { checks, refusing, first } : null;
+}
 /** Round 24 (ruling 1): an async verifier (bcrypt.compare, argon2.verify, jose jwtVerify ...) whose Promise is not awaited. */
 function unawaitedVerify(flat, vm, open, close) {
   return ASYNC_VERIFY.test(vm[0]) && !awaitedAt(flat, vm.index, open, close);
@@ -2614,6 +2650,27 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const entry = (state, why) => entryPoint(r.pos, 'route', state, why, { method: method.toUpperCase(), path: full });
     const mws = r.mws.map(a => code.slice(a.start, a.end).trim());
     const judged = mws.map(t => ({ t, ...gate(t) }));
+    // round 24 follow-up (V11): a role check in the handler or in a middleware of this route's chain that does not
+    // refuse before the protected action is no authorization: the route is a gap, whatever authenticates the caller
+    const roleProblem = (() => {
+      const own = hr.resolved ? roleChecks(hr.body) : null;
+      if (own && own.refusing < own.checks) return `${selfWhoOf()} tests the caller's role (${own.first}) but does not refuse when the check fails before it acts: anyone who passes the login check can do what the role check was meant to stop`;
+      for (const t of mws) {
+        const nm = t.match(/^((?:[A-Za-z_$][\w$]*\.)*[A-Za-z_$][\w$]*)\s*(?:\(|$)/);
+        const body = FN_LIT.test(t) ? t : nm ? defOf(nm[1])?.body : null;
+        const rc = body ? roleChecks(body) : null;
+        if (rc && rc.refusing < rc.checks) return `the middleware ${t.slice(0, 40)} tests the caller's role (${rc.first}) but calls next() without refusing when the check fails: anyone who passes the login check gets through`;
+      }
+      return null;
+    })();
+    function selfWhoOf() { return hr.file && hr.file !== relPath ? `the route handler (${hr.file})` : 'the handler'; }
+    const gatedOr = (why) => {
+      if (!roleProblem) { entry('gated', why); return; }
+      if (opts.authStats) opts.authStats.endpoints++;
+      entry('gap', `${roleProblem} (it is behind a gate: ${String(why).slice(0, 120)})`);
+      findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200),
+        message: `${method.toUpperCase()} ${full || '(dynamic path)'}: ${roleProblem} (an authorization check that does not refuse is no gate).`, roleCheck: true });
+    };
     const chainGate = judged.find(j => j.gate);
     const touchesPhi = PHI_ROUTE.test(full) || PHI_DATA.test(handlerText) || touchesPhiBody(hr.body);
     // round 24 (ruling 3): a write of the whole request body is a gap on every route, gated or not: behind a gate, any
@@ -2632,12 +2689,12 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // touches no data store, or reads only tables on the scan root's public-data list; another table is "unknown"; a
     // credential column, or a session issued with no credential check first, is a gap.
     if (isRead && !(touchesPhi || (/:[A-Za-z_$]/.test(routePath) && (objGatesSome.has(obj) || (graph && graph.siblingGated(relPath, obj)))))) {
-      if (chainGate || st.state === 'gated') { entry('gated', chainGate ? chainGate.why : st.why); continue; }
+      if (chainGate || st.state === 'gated') { gatedOr(chainGate ? chainGate.why : st.why); continue; }
       if (st.state === 'unknown') { entry('unknown', st.why); continue; }
       // ruling 3: public by design only when the handler was read; an unresolvable handler is unknown
       if (!hr.resolved) { entry('unknown', hr.why); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why: hr.why }); continue; }
       const readGate = gateBehaviour(hr.body);
-      if (readGate) { entry('gated', `the handler checks the caller itself: ${readGate}`); continue; }
+      if (readGate) { gatedOr(`the handler checks the caller itself: ${readGate}`); continue; }
       const af = authFlow(hr.body);
       const dr = dataReads(expanded(hr.body), constOf);
       if (af.issue && af.verifiedFirst) { entry('public', `a real sign-in or OAuth callback: its handler checks a credential (${af.verify.what}) and a failed check refuses the caller on every path before it issues a session or token (${af.issue.what})`); continue; }
@@ -2656,13 +2713,13 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const msg = (extra = '') => `${method.toUpperCase()} ${full || '(dynamic path)'} ${isRead ? 'reads protected records' : 'writes data'} and no authentication gate is on its path from the app.${extra}`;
     const ls = (why, extra = '') => suppressed.push({ ...base, message: msg(extra), suppressedBecause: why });
     // 1. a gate in the route's own chain (every argument but the final handler)
-    if (chainGate) { entry('gated', chainGate.why); continue; }       // by behaviour, or by name for code not in the scanned folder
+    if (chainGate) { gatedOr(chainGate.why); continue; }       // by behaviour, or by name for code not in the scanned folder
     const decoys = judged.filter(j => j.known && !j.gate && /auth|guard|protect|require|ensure|check|verify|session|token|login/i.test(j.t));
     const decoyNote = decoys.length ? ` ${decoys.map(d => d.why).join('; ')}.` : '';
     // 2. a gate on its own path from the app root: its router before it, the mount, or a parent before the mount
-    if (st.state === 'gated') { entry('gated', st.why); continue; }
+    if (st.state === 'gated') { gatedOr(st.why); continue; }
     const pg = prefixGates.find(g => full === g.prefix || full.startsWith(g.prefix.replace(/\/$/, '') + '/'));
-    if (pg) { entry('gated', pg.why); continue; }
+    if (pg) { gatedOr(pg.why); continue; }
     // 3. a mount the scanner could not resolve, or a conditional gate: "auth unknown" (HIPAA reads it as not assessed)
     const unknown = (why) => { entry('unknown', why); if (opts.authUnknown) opts.authUnknown.push({ file: relPath, line, method: method.toUpperCase(), path: full, why }); };
     if (st.state === 'unknown') { unknown(st.why); continue; }
@@ -2680,7 +2737,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const af = hr.resolved ? authFlow(hr.body) : null;
     // a handler that checks a credential it was sent and then issues a session or token is a sign-in (public by design);
     // one that checks the caller and issues nothing is gated by that check
-    if (selfGate && !(af?.issue && af.verifiedFirst)) { entry('gated', `${selfWho} checks the caller itself: ${selfGate}`); ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
+    if (selfGate && !(af?.issue && af.verifiedFirst)) { gatedOr(`${selfWho} checks the caller itself: ${selfGate}`); if (roleProblem) continue; ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
     // round 23 (ruling 2) / round 24 (ruling 3): a write of the whole request body was judged above, gated or not
     if (af?.verifiedFirst) { entry('public', `a real sign-in, sign-up or OAuth callback: its handler checks a credential (${af.verify.what})${af.issue ? ` and a failed check refuses the caller on every path before it issues a session or token (${af.issue.what})` : ', and refuses the caller otherwise'}`); continue; }
     const acct = !isRead && hr.resolved ? accountFlow(hr.body) : null;
