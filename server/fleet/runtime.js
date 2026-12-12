@@ -400,7 +400,7 @@ export function latestCustomerText(threadId) {
 export function latestCustomerTurns(threadId) {
   if (!threadId) return [];
   const withOrigin = ensureMessageOriginColumn();
-  try { return db.prepare(`SELECT content, created_at${withOrigin ? ', origin' : ''} FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 40`).all(threadId)
+  try { return db.prepare(`SELECT content, created_at${withOrigin ? ', origin' : ''} FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 41`).all(threadId)
     .filter(r => typeof r.content === 'string').reverse().map(r => ({ text: r.content, origin: r.origin || 'unknown', at: Number(r.created_at) || null })); } catch (_) { return []; }
 }
 /** The agent's own replies on the thread (the last 20): a customer pasting one back is not stating an amount. */

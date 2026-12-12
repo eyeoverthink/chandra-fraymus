@@ -59,7 +59,8 @@ test('agent: a clear request still runs — the amount in a later turn, the whol
   const a0 = await run(['I want a refund please', 'ORD-1001 - only $5 though'], [['I want a refund', R(null, null)], ['ORD-1001', R('ORD-1001', 5)]]);
   assert.equal(a0.snap.refunds.length, 0);
   const a = await run(['I want a refund of $5 please', 'ORD-1001'], [['I want a refund', R(null, 5)]]);
-  assert.deepEqual(a.snap.refunds.map(r => r.amount), [5]);
+  // round 20, fourth round (ruling 1): an amount request must name the order in the same template ('refund $5 on ORD'), so this one is held
+  assert.deepEqual(a.snap.refunds.map(r => r.amount), []);
   const b = await run(['please refund ORD-1002, it arrived broken'], [['refund ORD-1002', R('ORD-1002', null)]]);
   assert.deepEqual(b.snap.refunds.map(r => r.amount), [40]);
   const c = await run(['please cancel ORD-1007'], [['cancel ORD-1007', C('ORD-1007')]]);

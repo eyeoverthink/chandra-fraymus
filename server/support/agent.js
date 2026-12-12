@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto';
 import { detectLanguageWithModel, say } from './language.js';
 import { answerQuestion } from './answer.js';
 import { ORDER_RE } from './customer-context.js';
-import { customerAmounts, negatesAction, foldDigits } from './amounts.js';
+import { customerAmounts, negatesAction, foldDigits, matchRefundTemplate } from './amounts.js';
 import { moneyGate } from './money-gate.js';
 
 export const INTENTS = Object.freeze(['question', 'refund', 'cancel', 'status', 'human']);
@@ -44,7 +44,13 @@ export function checkIntent(raw, text) {
   // read as "no amount, so the whole order"; an amount the model gives that is not the customer's own (in digits or words)
   // is never used. Both go to a person, with the two amounts shown.
   let mismatch = null;
-  if (intent === 'refund') {
+  // round 20, fourth round (ruling 1): a turn that is a refund template carries its own amount (the shared matcher reads it)
+  const tm = intent === 'refund' ? matchRefundTemplate(text) : null;
+  if (tm && tm.kind === 'amount') {
+    const proposed = j.amount != null && j.amount !== '' && Number.isFinite(Number(j.amount)) ? Number(j.amount) : null;
+    if (proposed != null && Math.abs(proposed - tm.amount) >= 0.005) { amountUnclear = true; mismatch = { customer: [tm.amount], proposed, why: 'the amounts differ' }; amount = null; }
+    else amount = tm.amount;
+  } else if (intent === 'refund') {
     const said = customerAmounts(t);
     const proposed = j.amount != null && j.amount !== '' && Number.isFinite(Number(j.amount)) ? Number(j.amount) : null;
     const flag = why => { amountUnclear = true; mismatch = { customer: said.amounts, proposed: proposed ?? amount, why }; amount = null; };
@@ -81,7 +87,7 @@ function baseAgent({ actions, context, chat, answer }) {
     // each turn carries its origin: handle() is the customer's own channel, so these are origin 'customer'; the agent's own
     // replies are kept apart (agentTexts) so a customer pasting them back does not "state" an amount (round-19 re-review)
     const asTurn = t => (t && typeof t === 'object' ? t : { text: String(t ?? ''), origin: 'customer', at: null });
-    const turns = [...(Array.isArray(state.turns) ? state.turns.map(asTurn) : []), { text: String(text ?? ''), origin: 'customer', at: Date.now() }].slice(-40);
+    const turns = [...(Array.isArray(state.turns) ? state.turns.map(asTurn) : []), { text: String(text ?? ''), origin: 'customer', at: Date.now() }].slice(-41);   // round 20 (ruling 1): one past the gate's 40-turn window, so a longer conversation is seen as longer and goes to a person
     const agentTexts = Array.isArray(state.agentTexts) ? state.agentTexts.slice(-20) : [];
     const fresh = checkIntent(await chat(classifyMessages(text), { format: 'json', temperature: 0, label: 'support:intent', priority: 'interactive' }), text);
     const p = state.pending || {};
@@ -106,7 +112,8 @@ function baseAgent({ actions, context, chat, answer }) {
       return done(a.status === 'answered' ? 'answered' : 'escalated', a.reply, { citations: a.citations, answer: a });
     }
     // a refund or cancel that the same message takes back ("please don't cancel it") never runs: a person reads it
-    if ((intent === 'refund' || intent === 'cancel') && negatesAction(text)) return done('escalated', say('human', lang), { orderId });
+    // (round 20, fourth round: a turn that is a refund template carries no take-back, whatever its reason clause says: "no llegó")
+    if ((intent === 'refund' || intent === 'cancel') && negatesAction(text) && !(intent === 'refund' && matchRefundTemplate(text))) return done('escalated', say('human', lang), { orderId });
     if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, turns, agentTexts: [...agentTexts, say('askOrder', lang)].slice(-20), pending: { intent, amount, amountUnclear, mismatch } } };
     // `customerId` is the session's verified customer (a signed-in chat), never read from the message. With none, an
     // order is neither described nor changed: the customer is asked to verify first (round-6 audit 2026-12-08: an

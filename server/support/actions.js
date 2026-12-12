@@ -244,7 +244,7 @@ export function createSupportActions({ db, backend, policy = DEFAULT_POLICY, clo
   /** Refunds already executed on this ORDER, in any thread or ticket (round 20, REVIEW2 ruling C): [{ amount, at, approvedBy }]. */
   function refundsOnOrder(orderId) {
     if (!orderId) return [];
-    return db.prepare("SELECT amount, created_at AS at, approved_by AS approvedBy FROM support_actions WHERE action = 'refund' AND order_id = ? ORDER BY created_at")
+    return db.prepare("SELECT amount, created_at AS at, approved_by AS approvedBy FROM support_actions WHERE action = 'refund' AND UPPER(TRIM(order_id)) = ? ORDER BY created_at")
       .all(String(orderId).trim().toUpperCase()).filter(r => Number(r.amount) > 0);
   }
   return { check, perform, verify, list, lookup, lookupFor, history, refundsInThread, refundsOnOrder, policy, backend };

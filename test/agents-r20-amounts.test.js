@@ -41,7 +41,8 @@ test('r20: the auditor\'s unclear and other-currency requests never auto-execute
 });
 
 test('r20: plain requests still run (M27, M28) and "it never arrived" is a reason, not hesitation (M29)', () => {
-  assert.equal(gate('it is $20 cheaper now, refund the difference on ORD-1001', 20).allow, true, 'M27');
+  // round 20, fourth round (ruling 1): 'refund the difference' is no template, so a person reads it (it was allowed before)
+  assert.equal(gate('it is $20 cheaper now, refund the difference on ORD-1001', 20).allow, false, 'M27');
   assert.equal(gate('please refund $25 on ORD-1001', 25).allow, true, 'M28');
   assert.equal(gate('please refund $25 on ORD-1001', 25, { orderCurrency: 'USD' }).allow, true, 'M28 with the order currency');
   for (const t of ['please refund ORD-1001, it never arrived', 'it never arrived, please refund ORD-1001', 'ORD-1001 never came, refund it please',
