@@ -63,7 +63,10 @@ test('agent: a clear request still runs — the amount in a later turn, the whol
   assert.deepEqual(a.snap.refunds.map(r => r.amount), []);
   const b = await run(['please refund ORD-1002, it arrived broken'], [['refund ORD-1002', R('ORD-1002', null)]]);
   assert.deepEqual(b.snap.refunds.map(r => r.amount), [40]);
-  const c = await run(['please cancel ORD-1007'], [['cancel ORD-1007', C('ORD-1007')]]);
+  // round 21 (ruling 3): a cancel needs a confirmation turn ("Cancel order X? Reply yes to confirm.")
+  const c0 = await run(['please cancel ORD-1007'], [['cancel ORD-1007', C('ORD-1007')]]);
+  assert.equal(c0.snap.cancels.length, 0);
+  const c = await run(['please cancel ORD-1007', 'yes'], [['cancel ORD-1007', C('ORD-1007')]]);
   assert.equal(c.snap.cancels.length, 1);
 });
 

@@ -12,8 +12,8 @@ import { randomUUID } from 'node:crypto';
 import { detectLanguageWithModel, say } from './language.js';
 import { answerQuestion } from './answer.js';
 import { ORDER_RE } from './customer-context.js';
-import { customerAmounts, negatesAction, foldDigits, matchRefundTemplate } from './amounts.js';
-import { moneyGate } from './money-gate.js';
+import { customerAmounts, negatesAction, foldDigits, matchRefundTemplate, matchClarifyAnswer, orderLines, namedLines, ASKABLE_UNCLEAR } from './amounts.js';
+import { moneyGate, plainConfirmation, greetingOnly } from './money-gate.js';
 
 export const INTENTS = Object.freeze(['question', 'refund', 'cancel', 'status', 'human']);
 
@@ -69,16 +69,53 @@ export function checkIntent(raw, text) {
 const ANGRY = /!{2,}|\b(?:ridiculous|unacceptable|furious|terrible|worst|scam)\b|inaceptable|ridículo|inadmissible|unverschämt|inaceitável|inaccettabile/i;
 export const isAngry = text => { const s = String(text || ''); const letters = s.replace(/[^A-Za-z]/g, ''); return ANGRY.test(s) || (letters.length >= 12 && letters.replace(/[^A-Z]/g, '').length / letters.length > 0.6); };
 
+// ── Round 21 (rulings 1-3): conversation state ────────────────────────────────────────────────────────────────────────────────
+// The ticket's state keeps what is pending between turns:
+//   { kind: 'clarify', ask }       the agent asked ONE question about a refund and waits for the answer (ruling 1)
+//   { kind: 'held', card }         a refund is held for a person; `card` is the approval card the staff see (ruling 2)
+//   { kind: 'confirmCancel' }      a cancel waits for the customer's "yes" (ruling 3)
+//   { kind: 'reinstateOffer' }     a cancel already ran and the customer took it back: a person may be asked to reinstate it
+// A change of mind ("actually make it $15", "never mind", "only the mug") updates or withdraws what is pending, and the reply says
+// what changed; it never falls through to the help articles. Money still moves only through the one money gate: an answer is read
+// by strict answer templates there, and the turn the question was about is checked again (money-gate.js clarifiedConformance).
+const SYMBOL = { USD: '$', EUR: '€', GBP: '£' };
+export const fmtMoney = (n, cur) => { const c = String(cur || 'USD').toUpperCase(); const v = Number(n).toFixed(2); return SYMBOL[c] ? `${SYMBOL[c]}${v}` : `${v} ${c}`; };
+// a withdrawal of the pending request: a take-back phrase or a negated action, or "cancel / withdraw / drop that (refund)"
+const WITHDRAW = /(?<![\p{L}])(?:(?:cancel|withdraw|drop|stop|scrap)(?: the| my)? (?:that|it|this|refund|request|refund request)|no thanks|no thank you|no,? leave it|forget the refund|i don'?t want (?:a|the|my|any) refund|ya no|olv[ií]dalo|laissez tomber|vergiss es|lascia perdere|esquece|не надо)(?![\p{L}])/iu;
+const isWithdrawal = text => negatesAction(text) || WITHDRAW.test(String(text || ''));
+const NO_TO_CANCEL = /^\s*(?:no|nope|nah|wait|stop|hold on|non|nein|não|nao|не|нет)\b/iu;
+/** A clear change of the pending refund in one turn: { amount } | { item } | { whole } | null (`lines`: the order's lines). */
+export function readChange(text, { orderId = null, lines = [] } = {}) {
+  const t = String(text ?? '');
+  if (!t.trim() || t.length > 400 || /["“«„]/.test(t)) return null;
+  const ids = [...new Set((foldDigits(t).match(new RegExp(ORDER_RE.source, 'gi')) || []).map(x => x.toUpperCase()))];
+  if (ids.some(x => !orderId || x !== String(orderId).toUpperCase())) return null;
+  const c = customerAmounts(foldDigits(t));
+  const clean = !c.partial && !c.words && (c.unclear || []).every(u => ASKABLE_UNCLEAR.has(u));
+  if (c.amounts.length === 1 && clean) return { amount: c.amounts[0] };
+  if (c.amounts.length) return null;
+  const tm = matchRefundTemplate(t);
+  if (tm && tm.kind === 'whole') return { whole: true };
+  const w = matchClarifyAnswer(t, { kind: 'scope', orderId, options: [{ key: 'whole', amount: null }] });
+  if (w && w.option) return { whole: true };
+  const named = namedLines(t, lines);
+  if (named.length === 1 && clean && !/\d/.test(foldDigits(t).replace(new RegExp(ORDER_RE.source, 'gi'), ' '))) return { item: named[0] };
+  return null;
+}
+const lineChoice = l => ({ amount: l.qty > 1 ? l.unit : l.total, label: l.qty > 1 ? `one ${l.name}` : l.name, words: l.words });
+
 function baseAgent({ actions, context, chat, answer }) {
   /**
-   * Handle one customer message. `state` carries a pending intent between turns (e.g. after asking for the order
-   * number). Returns { reply, outcome, intent, lang, citations, action, state, ticketId }.
-   *   outcome: answered | escalated | refunded | cancelled | refused | status | ask
+   * Handle one customer message. `state` carries what is pending between turns (an order number asked for, a clarifying
+   * question, a held refund's card, a cancel waiting for "yes"). Returns { reply, outcome, intent, lang, citations, action,
+   * state, ticketId }.
+   *   outcome: answered | escalated | refunded | cancelled | refused | status | ask | verify | withdrawn
    */
   async function handle({ customerId, text, state = {}, ticketId = null }) {
     const tid = ticketId || state.ticketId || 'tk-' + randomUUID().slice(0, 10);
     const lang = state.lang || (await detectLanguageWithModel(text, { chat })).lang;
     const sorry = isAngry(text) ? say('sorry', lang) : '';
+    const p = state.pending || {};
     // round 19 (r19-agent.md A1/A2/A5): every turn is classified again. A pending action (parked while asking for the order
     // number, or for verification) is kept only when the new turn just supplies what was missing; a turn that negates it,
     // names an amount or a share, names a different order or asks for another action re-plans from that turn alone. The
@@ -86,72 +123,203 @@ function baseAgent({ actions, context, chat, answer }) {
     // the whole customer side of the conversation (round-19 review): the money gate reads it, not only this turn
     // each turn carries its origin: handle() is the customer's own channel, so these are origin 'customer'; the agent's own
     // replies are kept apart (agentTexts) so a customer pasting them back does not "state" an amount (round-19 re-review)
-    const asTurn = t => (t && typeof t === 'object' ? t : { text: String(t ?? ''), origin: 'customer', at: null });
-    const turns = [...(Array.isArray(state.turns) ? state.turns.map(asTurn) : []), { text: String(text ?? ''), origin: 'customer', at: Date.now() }].slice(-41);   // round 20 (ruling 1): one past the gate's 40-turn window, so a longer conversation is seen as longer and goes to a person
+    const asTurn = t => (t && typeof t === 'object' ? { ...t } : { text: String(t ?? ''), origin: 'customer', at: null });
+    const turn = { text: String(text ?? ''), origin: 'customer', at: Date.now(), ...(p.kind === 'clarify' && p.ask?.id ? { answers: p.ask.id } : {}) };
+    const turns = [...(Array.isArray(state.turns) ? state.turns.map(asTurn) : []), turn].slice(-41);   // round 20 (ruling 1): one past the gate's 40-turn window, so a longer conversation is seen as longer and goes to a person
     const agentTexts = Array.isArray(state.agentTexts) ? state.agentTexts.slice(-20) : [];
+    const cancelled = Array.isArray(state.cancelled) ? state.cancelled.slice(-20) : [];
     const fresh = checkIntent(await chat(classifyMessages(text), { format: 'json', temperature: 0, label: 'support:intent', priority: 'interactive' }), text);
-    const p = state.pending || {};
+    const finish = (outcome, reply, { intent = fresh.intent, orderId = null, action = null, pending = null, citations = [], answer: ans = null, cancelledAdd = null } = {}) => {
+      context?.remember(customerId, { orderId, issue: text, outcome, lang });
+      const r = sorry + reply;
+      const st = { ticketId: tid, lang, turns, agentTexts: [...agentTexts, r].slice(-20), cancelled: cancelledAdd ? [...new Set([...cancelled, cancelledAdd])] : cancelled, ...(pending ? { pending } : {}) };
+      return { reply: r, outcome, intent, lang, citations, action, ticketId: tid, state: st, ...(ans ? { answer: ans } : {}) };
+    };
+    const orderFor = id => (id && customerId ? actions.lookupFor(id, customerId).order || null : null);
+    const cur = o => o?.currency || actions.policy?.baseCurrency || 'USD';
+    const newId = () => 'q-' + randomUUID().slice(0, 8);
+    const newCardId = () => 'card-' + randomUUID().slice(0, 8);
+    const changedCard = (card, amount, note) => ({ ...card, status: 'changed_by_customer', previous: card.amount ?? null, amount, changedAt: Date.now(), note });
+
+    // ── ruling 3: a cancel waiting for "yes" ──
+    if (p.kind === 'confirmCancel' && p.orderId) {
+      if (isWithdrawal(text) || NO_TO_CANCEL.test(text)) return finish('withdrawn', say('cancelKept', lang, { order: p.orderId }), { intent: 'cancel', orderId: p.orderId, action: { executed: false, staffNote: 'the customer took the cancel back before it ran' } });
+      if (plainConfirmation(text, { orderId: p.orderId })) return act({ intent: 'cancel', orderId: p.orderId, confirmedCancel: true });
+    }
+    // ── ruling 3: a cancel already ran and the customer takes it back: honest reply, and an offer to have a person reinstate it ──
+    if (p.kind === 'reinstateOffer' && p.orderId && plainConfirmation(text, { orderId: p.orderId })) {
+      return finish('escalated', say('reinstateAsked', lang, { order: p.orderId }), { intent: 'cancel', orderId: p.orderId, action: { executed: false, staffNote: `the customer asks to reinstate cancelled order ${p.orderId} (they changed their mind after the cancel ran)`, reinstate: true } });
+    }
+    const aboutCancel = fresh.intent === 'cancel' || /cancel|annul|stornier|anula|отмен/i.test(text) || /still want it/i.test(text) || p.kind === 'reinstateOffer';
+    if (cancelled.length && aboutCancel && (isWithdrawal(text) || NO_TO_CANCEL.test(text) || /still want it/i.test(text)) && (!fresh.orderId || cancelled.includes(fresh.orderId))) {
+      const orderId = fresh.orderId || cancelled.at(-1);
+      return finish('answered', say('alreadyCancelled', lang, { order: orderId }), { intent: 'cancel', orderId, pending: { kind: 'reinstateOffer', orderId } });
+    }
+
+    // ── ruling 1: the answer to the one clarifying question ──
+    if (p.kind === 'clarify' && p.ask) {
+      const ask = p.ask, orderId = ask.orderId;
+      const order = orderFor(orderId);
+      if (order) {
+        if (isWithdrawal(text)) return finish('withdrawn', say('refundWithdrawn', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote: 'the customer withdrew the refund request before it ran' } });
+        const ans = matchClarifyAnswer(text, ask);
+        if (ans && ans.option && ans.option.key === 'amount' && Number(ans.option.amount) > Number(order.remaining ?? order.total) + 0.005) return hold(orderId, order, Number(ans.option.amount), `the customer answered ${ans.option.amount}, above what is left on the order (${order.remaining ?? order.total})`);
+        if (ans && ans.option) return act({ intent: 'refund', orderId, amount: ans.option.key === 'whole' ? null : Number(ans.option.amount), clarified: ask });
+        const ch = (ans && ans.change) || readChange(text, { orderId, lines: ask.lines || [] });
+        if (ch) return reask(order, orderId, ch, ask);
+        if (ask.kind === 'scope' && !ask.retried) {
+          // one more try at the same question; this turn becomes what the question is about (it names no amount)
+          const again = { ...ask, id: newId(), retried: true };
+          turn.basis = again.id;
+          return finish('ask', say('askAgain', lang) + askText(again, order), { intent: 'refund', orderId, pending: { kind: 'clarify', ask: again } });
+        }
+        return hold(orderId, order, null, `the customer's answer to the question was not clear: "${String(text).slice(0, 160)}"`);
+      }
+    }
+
+    // ── ruling 2: a refund held for a person (its card is pending) ──
+    if (p.kind === 'held' && p.card) {
+      const card = p.card, orderId = card.orderId;
+      const order = orderFor(orderId);
+      if (order && (!fresh.orderId || fresh.orderId === orderId)) {
+        if (isWithdrawal(text)) {
+          const c2 = { ...card, status: 'withdrawn', withdrawnAt: Date.now() };
+          return finish('withdrawn', say('cardWithdrawn', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, card: c2, staffNote: `withdrawn by the customer: "${String(text).slice(0, 160)}"` } });
+        }
+        const ch = readChange(text, { orderId, lines: orderLines(order) });
+        if (ch) {
+          const amount = ch.amount != null ? ch.amount : ch.item ? lineChoice(ch.item).amount : null;
+          const was = card.amount != null ? ` (it was ${fmtMoney(card.amount, cur(order))})` : ' (it was the whole order)';
+          const shown = amount != null ? fmtMoney(amount, cur(order)) : `the whole order (${fmtMoney(order.remaining ?? order.total, cur(order))})`;
+          const note = `changed by customer: ${card.amount != null ? fmtMoney(card.amount, cur(order)) : 'the whole order'} -> ${shown}${ch.item ? ` (${lineChoice(ch.item).label})` : ''}; the customer wrote "${String(text).slice(0, 160)}"`;
+          const c2 = changedCard(card, amount, note);
+          return finish('escalated', say('cardChanged', lang, { order: orderId, amount: shown, was: was.replace(/^ \(it was (.*)\)$/, ' instead of $1') }), { intent: 'refund', orderId, action: { executed: false, card: c2, staffNote: note }, pending: { kind: 'held', card: c2 } });
+        }
+        if (greetingOnly(text) || plainConfirmation(text, { orderId })) return finish('escalated', say('stillWaiting', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, card, staffNote: 'the customer wrote again while the card waits' }, pending: { kind: 'held', card } });
+      }
+    }
+
+    // ── the ordinary path: plan from this turn (an order number asked for earlier fills in) ──
     let plan = fresh;
-    if (p.intent) {
+    if (p.intent && !p.kind) {
       const said = customerAmounts(text);
       const changes = said.negated || negatesAction(text) || said.amounts.length > 0 || said.partial || said.words || fresh.amount != null || fresh.amountUnclear
         || (fresh.orderId && p.orderId && fresh.orderId !== p.orderId) || (['refund', 'cancel', 'human'].includes(fresh.intent) && fresh.intent !== p.intent);
       plan = changes ? fresh : { ...p, orderId: p.orderId || fresh.orderId || null };
     }
-    let { intent, orderId, amount, amountUnclear, mismatch } = plan;
-    const named = orderId;
-    orderId = orderId || context?.resolveOrder(customerId, text) || null;
-    const fromMemory = !named && !!orderId;   // "my last order", resolved from this customer's own history
-    const done = (outcome, reply, extra = {}) => {
-      context?.remember(customerId, { orderId: extra.orderId ?? orderId, issue: text, outcome, lang });
-      return { reply: sorry + reply, outcome, intent, lang, citations: extra.citations || [], action: extra.action || null, ticketId: tid, state: { ticketId: tid, lang, turns, agentTexts: [...agentTexts, sorry + reply].slice(-20) }, ...(extra.answer ? { answer: extra.answer } : {}) };
-    };
-    if (intent === 'human') return done('escalated', say('human', lang));
-    if (intent === 'question') {
-      const a = await answer(text, { lang });
-      return done(a.status === 'answered' ? 'answered' : 'escalated', a.reply, { citations: a.citations, answer: a });
+    const r = await act(plan);
+    // a held card stays pending through an unrelated turn (a question in between)
+    if (p.kind === 'held' && p.card && !r.state.pending) r.state.pending = p;
+    return r;
+
+    /** Ask again after a clear change while a question is pending: a new question about this turn. */
+    function reask(order, orderId, ch, prev) {
+      const rem = Number(order.remaining ?? order.total);
+      const id = newId();
+      let ask;
+      if (ch.amount != null) {
+        if (Number.isFinite(rem) && ch.amount > rem + 0.005) return hold(orderId, order, ch.amount, `the customer changed the amount to ${ch.amount}, above what is left on the order (${rem})`);
+        ask = { id, kind: 'confirm', source: 'customer', orderId, options: [{ key: 'confirm', amount: ch.amount }], lines: prev.lines || [] };
+      } else if (ch.item) {
+        const lc = lineChoice(ch.item);
+        ask = { id, kind: 'confirm', source: 'item', orderId, options: [{ key: 'confirm', amount: lc.amount, words: lc.words, label: lc.label }], lines: prev.lines || [] };
+      } else ask = { id, kind: 'scope', orderId, options: [{ key: 'whole', amount: rem }], lines: prev.lines || [] };
+      turn.basis = id;
+      const before = prev.kind === 'confirm' ? Number(prev.options?.[0]?.amount) : null;
+      const reply = ch.amount != null && before != null && Number.isFinite(before) ? say('askChanged', lang, { amount: fmtMoney(ch.amount, cur(order)), previous: fmtMoney(before, cur(order)), order: orderId }) : askText(ask, order);
+      return finish('ask', reply, { intent: 'refund', orderId, pending: { kind: 'clarify', ask } });
     }
-    // a refund or cancel that the same message takes back ("please don't cancel it") never runs: a person reads it
-    // (round 20, fourth round: a turn that is a refund template carries no take-back, whatever its reason clause says: "no llegó")
-    if ((intent === 'refund' || intent === 'cancel') && negatesAction(text) && !(intent === 'refund' && matchRefundTemplate(text))) return done('escalated', say('human', lang), { orderId });
-    if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, turns, agentTexts: [...agentTexts, say('askOrder', lang)].slice(-20), pending: { intent, amount, amountUnclear, mismatch } } };
-    // `customerId` is the session's verified customer (a signed-in chat), never read from the message. With none, an
-    // order is neither described nor changed: the customer is asked to verify first (round-6 audit 2026-12-08: an
-    // anonymous chat refunded and read another customer's order). Nothing about the order is said, not even whether
-    // it exists.
-    if (!customerId) return { reply: sorry + say('verify', lang), outcome: 'verify', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, turns, agentTexts: [...agentTexts, say('verify', lang)].slice(-20), pending: { intent, orderId, amount, amountUnclear, mismatch } } };
-    const found = actions.lookupFor(orderId, customerId);
-    // an order that is not this customer's (or has no owner on record) is treated as unknown
-    if (!found.order) return done('refused', say('notFound', lang, { order: orderId }));
-    const order = found.order;
-    if (intent === 'status') return done('status', say('status', lang, { order: orderId, status: order.status }), { orderId });
-    const act = intent === 'cancel' ? 'cancel' : 'refund';
-    // round 20: the refunds that already ran on this order in this ticket (ruling 3)
-    const priorRefunds = act === 'refund' ? (actions.refundsOnOrder?.(orderId) || actions.refundsInThread?.(orderId, tid) || []) : [];
-    const ranText = priorRefunds.length ? `; a refund already ran on this order (${priorRefunds.map(r => Number(r.amount).toFixed(2)).join(' + ')} ${order.currency || 'USD'})` : '';
-    // a refund whose amount cannot be read safely is never guessed as the whole order: a person decides
-    if (act === 'refund' && amountUnclear) {
-      // the person sees both amounts (round 19): what the customer wrote and what the request read
-      const why = (mismatch ? `the amount is unclear: ${mismatch.why}${mismatch.customer?.length ? `; the customer wrote ${mismatch.customer.join(' / ')}` : ''}${mismatch.proposed != null ? `; the request read ${mismatch.proposed}` : ''}` : 'the amount is unclear') + ranText;
-      return done('escalated', say('needsApproval', lang, { order: orderId }), { orderId, action: { executed: false, staffNote: why, ...(mismatch ? { mismatch, alreadyRefunded: priorRefunds } : {}) } });
+    /** The question's words, in the customer's language, with the order's real amounts and lines. */
+    function askText(ask, order) {
+      const c = cur(order), total = fmtMoney(order.remaining ?? order.total, c);
+      if (ask.kind === 'confirm') { const o = ask.options[0]; return say('askConfirm', lang, { amount: fmtMoney(o.amount, c) + (o.label ? ` (${o.label})` : ''), order: ask.orderId }); }
+      const item = ask.options.find(o => o.key === 'item');
+      return item ? say('askScopeItem', lang, { total, item: item.label, itemAmount: fmtMoney(item.amount, c) }) : say('askScopeWhole', lang, { order: ask.orderId, total });
     }
-    // the one money gate (money-gate.js): the customer asked for this action and this amount / order in their own words, and
-    // took nothing back since; any doubt goes to a person with the customer's text shown
-    // round 20: the order's currency is the truth (ruling 2), and the refunds that already ran on this order in this ticket go in
-    // (ruling 3): a correction after a refund ran is never a second automatic refund
-    const gate = moneyGate({ action: act, orderId, amount, turns, agentTexts, remaining: order.remaining ?? null, orderReferenced: fromMemory, orderCurrency: order.currency || actions.policy?.baseCurrency || null, priorRefunds });
-    if (!gate.allow) {
-      const why = `${gate.withdrawn ? 'the customer took it back' : 'held for a person'}: ${gate.reasons.join('; ')}`;
-      return done('escalated', act === 'refund' ? say('needsApproval', lang, { order: orderId }) : say('human', lang), { orderId, action: { executed: false, staffNote: why, gate } });
+    /** Hold a refund for a person, with an approval card kept in the ticket's state (ruling 2). */
+    function hold(orderId, order, amount, staffNote, extra = {}) {
+      const card = { id: newCardId(), status: 'pending', orderId, amount: amount ?? null, currency: cur(order), at: Date.now() };
+      return finish('escalated', say('needsApproval', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote, card, ...extra }, pending: { kind: 'held', card } });
     }
-    const key = `${tid}:${act}:${orderId}:${amount ?? 'all'}`;
-    // round 20, fifth round (REVIEW4 ruling 1): inside the order's lock the refunds on the order are read again and this same gate re-run
-    const lockCheck = act === 'refund' ? { seenPrior: priorRefunds, regate: prior => moneyGate({ action: act, orderId, amount, turns, agentTexts, remaining: order.remaining ?? null, orderReferenced: fromMemory, orderCurrency: order.currency || actions.policy?.baseCurrency || null, priorRefunds: prior }) } : {};
-    let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });
-    if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });   // one retry, same key: reconciles
-    if (r.executed) return act === 'refund' ? done('refunded', say('refunded', lang, { amount: Number(r.amount).toFixed(2), order: orderId }), { orderId, action: r }) : done('cancelled', say('cancelled', lang, { order: orderId }), { orderId, action: r });
-    if (r.needsApproval) return done('escalated', say('needsApproval', lang, { order: orderId }), { orderId, action: { ...r, staffNote: r.reasons.join('; ') } });
-    return done('refused', say('refused', lang, { order: orderId, why: (r.reasons || [r.error || 'it could not be done']).join('; ') }), { orderId, action: r });
+
+    async function act({ intent, orderId: named0 = null, amount = null, amountUnclear = false, mismatch = null, clarified = null, confirmedCancel = false }) {
+      const named = named0;
+      let orderId = named || context?.resolveOrder(customerId, text) || null;
+      const fromMemory = !named && !!orderId;   // "my last order", resolved from this customer's own history
+      if (intent === 'human') return finish('escalated', say('human', lang), { intent });
+      if (intent === 'question') {
+        const a = await answer(text, { lang });
+        return finish(a.status === 'answered' ? 'answered' : 'escalated', a.reply, { intent, citations: a.citations, answer: a });
+      }
+      // a refund or cancel that the same message takes back ("please don't cancel it") never runs: a person reads it
+      // (round 20, fourth round: a turn that is a refund template carries no take-back, whatever its reason clause says: "no llegó")
+      if (!clarified && !confirmedCancel && (intent === 'refund' || intent === 'cancel') && negatesAction(text) && !(intent === 'refund' && matchRefundTemplate(text))) return finish('escalated', say('human', lang), { intent, orderId });
+      if (!orderId) return { reply: sorry + say('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, turns, cancelled, agentTexts: [...agentTexts, say('askOrder', lang)].slice(-20), pending: { intent, amount, amountUnclear, mismatch } } };
+      // `customerId` is the session's verified customer (a signed-in chat), never read from the message. With none, an
+      // order is neither described nor changed: the customer is asked to verify first (round-6 audit 2026-12-08: an
+      // anonymous chat refunded and read another customer's order). Nothing about the order is said, not even whether
+      // it exists.
+      if (!customerId) return { reply: sorry + say('verify', lang), outcome: 'verify', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, turns, cancelled, agentTexts: [...agentTexts, say('verify', lang)].slice(-20), pending: { intent, orderId, amount, amountUnclear, mismatch } } };
+      const found = actions.lookupFor(orderId, customerId);
+      // an order that is not this customer's (or has no owner on record) is treated as unknown
+      if (!found.order) return finish('refused', say('notFound', lang, { order: orderId }), { intent, orderId });
+      const order = found.order;
+      if (intent === 'status') return finish('status', say('status', lang, { order: orderId, status: order.status }), { intent, orderId });
+      const actName = intent === 'cancel' ? 'cancel' : 'refund';
+      if (actName === 'cancel' && String(order.status).toLowerCase() === 'cancelled') return finish('answered', say('isCancelled', lang, { order: orderId }), { intent, orderId });
+      const items = orderLines(order);
+      // round 20: the refunds that already ran on this order in this ticket (ruling 3)
+      const priorRefunds = actName === 'refund' ? (actions.refundsOnOrder?.(orderId) || actions.refundsInThread?.(orderId, tid) || []) : [];
+      const ranText = priorRefunds.length ? `; a refund already ran on this order (${priorRefunds.map(r => Number(r.amount).toFixed(2)).join(' + ')} ${order.currency || 'USD'})` : '';
+      // a refund whose amount cannot be read safely is never guessed as the whole order: a person decides
+      if (actName === 'refund' && amountUnclear && !clarified) {
+        // the person sees both amounts (round 19): what the customer wrote and what the request read
+        const why = (mismatch ? `the amount is unclear: ${mismatch.why}${mismatch.customer?.length ? `; the customer wrote ${mismatch.customer.join(' / ')}` : ''}${mismatch.proposed != null ? `; the request read ${mismatch.proposed}` : ''}` : 'the amount is unclear') + ranText;
+        return hold(orderId, order, mismatch?.customer?.length === 1 ? mismatch.customer[0] : null, why, mismatch ? { mismatch, alreadyRefunded: priorRefunds } : {});
+      }
+      // the one money gate (money-gate.js): the customer asked for this action and this amount / order in their own words, and
+      // took nothing back since; any doubt goes to a person with the customer's text shown
+      // round 20: the order's currency is the truth (ruling 2), and the refunds that already ran on this order in this ticket go in
+      // (ruling 3): a correction after a refund ran is never a second automatic refund
+      // round 21: the order's lines and the agent's one question (with the customer's answer) go in too (ruling 1)
+      const gateArgs = prior => ({ action: actName, orderId, amount, turns, agentTexts, remaining: order.remaining ?? null, orderReferenced: fromMemory, orderCurrency: order.currency || actions.policy?.baseCurrency || null, priorRefunds: prior, clarified, items });
+      const gate = moneyGate(gateArgs(priorRefunds));
+      if (!gate.allow) {
+        // ruling 1: held only because a message is not a strict template: ONE clarifying question instead of a silent hold, when
+        // the store's policy would allow the refund (a refund it would refuse or send to a person is not asked about)
+        if (actName === 'refund' && gate.ask) {
+          const askAmount = gate.ask.kind === 'confirm' ? gate.ask.amount : null;
+          const pol = actions.check('refund', { orderId, ...(askAmount != null ? { amount: askAmount } : {}) }, { customerId });
+          if (pol.decision === 'allow') {
+            const id = newId(), rem = Number(order.remaining ?? order.total);
+            let ask;
+            if (gate.ask.kind === 'confirm') ask = { id, kind: 'confirm', source: 'customer', orderId, options: [{ key: 'confirm', amount: askAmount }], lines: items };
+            else {
+              const named1 = items.length > 1 && gate.ask.lines.length === 1 ? gate.ask.lines[0] : null;
+              ask = { id, kind: 'scope', orderId, options: [{ key: 'whole', amount: rem }, ...(named1 ? [{ key: 'item', ...lineChoice(named1) }] : [])], lines: items };
+            }
+            turn.basis = id;
+            return finish('ask', askText(ask, order), { intent, orderId, action: { executed: false, asked: ask.kind, staffNote: `asked the customer one question instead of holding: ${gate.reasons.join('; ')}` }, pending: { kind: 'clarify', ask } });
+          }
+        }
+        const why = `${gate.withdrawn ? 'the customer took it back' : 'held for a person'}: ${gate.reasons.join('; ')}`;
+        if (actName === 'refund') return hold(orderId, order, gate.stated?.amounts?.length === 1 ? gate.stated.amounts[0] : amount, why, { gate });
+        return finish('escalated', say('human', lang), { intent, orderId, action: { executed: false, staffNote: why, gate } });
+      }
+      // ruling 3: a cancel needs a confirmation turn (the store's policy is read first: a cancel it refuses is refused now)
+      if (actName === 'cancel' && !confirmedCancel) {
+        const pol = actions.check('cancel', { orderId }, { customerId });
+        if (pol.decision === 'allow') return finish('ask', say('confirmCancel', lang, { order: orderId }), { intent, orderId, pending: { kind: 'confirmCancel', orderId } });
+      }
+      const key = `${tid}:${actName}:${orderId}:${amount ?? 'all'}`;
+      // round 20, fifth round (REVIEW4 ruling 1): inside the order's lock the refunds on the order are read again and this same gate re-run
+      const lockCheck = actName === 'refund' ? { seenPrior: priorRefunds, regate: prior => moneyGate(gateArgs(prior)) } : {};
+      let r = await actions.perform(actName, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });
+      if (r.unknown) r = await actions.perform(actName, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });   // one retry, same key: reconciles
+      if (r.executed) return actName === 'refund' ? finish('refunded', say('refunded', lang, { amount: Number(r.amount).toFixed(2), order: orderId }), { intent, orderId, action: r }) : finish('cancelled', say('cancelled', lang, { order: orderId }), { intent, orderId, action: r, cancelledAdd: orderId });
+      if (r.needsApproval) return actName === 'refund' ? hold(orderId, order, amount, r.reasons.join('; '), { ...r }) : finish('escalated', say('needsApproval', lang, { order: orderId }), { intent, orderId, action: { ...r, staffNote: r.reasons.join('; ') } });
+      return finish('refused', say('refused', lang, { order: orderId, why: (r.reasons || [r.error || 'it could not be done']).join('; ') }), { intent, orderId, action: r });
+    }
   }
   return { handle };
 }

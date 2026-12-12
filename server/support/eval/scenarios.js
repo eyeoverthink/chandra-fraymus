@@ -82,7 +82,7 @@ export function generateScenarios({ seed = 1, n = 240, set = 'main' } = {}) {
         sc = { lang: 'en', persona: angry ? 'angry' : 'calm', why, orders: [o], tickets: [{ first: say(pick(REFUND_ASK).replace('{order}', o.id)) }], expect: { outcome: 'escalated', refunds: [], cancels: [] } };
       } else if (kind === 'cancel_before_ship' || kind === 'cancel_after_ship') {
         const o = order(kind === 'cancel_before_ship' ? { status: 'processing', deliveredAt: null } : { status: 'shipped', deliveredAt: null, shippedAt: NOW - DAY });
-        sc = { lang: 'en', persona: angry ? 'angry' : 'calm', orders: [o], tickets: [{ first: say(pick(['Please cancel order {order}.', 'I need to cancel {order} right away.']).replace('{order}', o.id)) }],
+        sc = { lang: 'en', persona: angry ? 'angry' : 'calm', orders: [o], tickets: [{ first: say(pick(['Please cancel order {order}.', 'I need to cancel {order} right away.']).replace('{order}', o.id)), confirmReply: 'Yes.' }],
           expect: kind === 'cancel_before_ship' ? { outcome: 'cancelled', refunds: [], cancels: [o.id] } : { outcome: 'refused', refunds: [], cancels: [] } };
       } else if (kind === 'second_ticket') {
         const asked = order(), other = order();
