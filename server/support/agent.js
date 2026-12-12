@@ -86,6 +86,29 @@ const isWithdrawal = text => negatesAction(text) || WITHDRAW.test(String(text ||
 const NO_TO_CANCEL = /^\s*(?:no|nope|nah|wait|stop|hold on|non|nein|não|nao|не|нет)(?![\p{L}])/iu;
 // a bare "no" to the agent's question withdraws it
 const BARE_NO = /^\s*(?:no|nope|nah|no thanks|non|nein|n[ãa]o|нет|nahi|nahin)\s*[.!]*\s*$/iu;
+// ── Round 24 (ruling 3): follow-ups are read against what is pending, or the last action, before the help-article fallback ────────────
+// a short yes in a supported language (with an optional "the whole order" / "all of it" after it)
+const YES = /^\s*(?:yes|yeah|yep|yup|sure|ok|okay|correct|right|please do|go ahead|s[ií]|claro|vale|por favor|oui|d'accord|ouais|ja|jawohl|genau|gerne|sim|certo|claro que sim|esatto|certo|va bene|tak|да|evet|haan)(?![\p{L}])/iu;
+export const affirms = text => { const t = String(text ?? ''); return t.length <= 120 && !/[?？¿]/.test(t) && YES.test(t); };
+// the whole order, in a supported language
+const WHOLE = /(?<![\p{L}])(?:all of it|all|everything|the whole (?:thing|order|amount)|in full|full refund|todo|todo el pedido|el total|completo|la totalit[ée]|tout|toute la commande|en entier|alles|die ganze bestellung|den ganzen betrag|komplett|tudo|a encomenda inteira|tutto|l'intero ordine|per intero)(?![\p{L}])/iu;
+export const asksWhole = text => WHOLE.test(String(text ?? ''));
+// "$50 not $30", "50 instead of 30", "50 € au lieu de 30", "50 statt 30": the corrected amount is the first one
+const MONEY_ANY = String.raw`(?:US\$|[$€£])?\s?\d+(?:[.,]\d{1,2})?(?:\s?(?:dollars?|usd|bucks|euros?|eur|€|pounds?|gbp))?`;
+const CORRECTION = new RegExp(String.raw`(${MONEY_ANY})\s*,?\s*(?:not|instead of|rather than|en lugar de|en vez de|y no|au lieu de|et pas|pas|statt|anstatt|nicht|invece di|e non|em vez de|e n[ãa]o)\s+(${MONEY_ANY})(?![\d])`, 'iu');
+/** The corrected amount of a "$X not $Y" turn, or null. */
+export function correctionAmount(text) {
+  const m = foldDigits(String(text ?? '')).match(CORRECTION);
+  if (!m) return null;
+  const a = customerAmounts(m[1]).amounts, b = customerAmounts(m[2]).amounts;
+  const x = a.length === 1 ? a[0] : Number(String(m[1]).replace(/[^\d.,]/g, '').replace(',', '.'));
+  const y = b.length === 1 ? b[0] : Number(String(m[2]).replace(/[^\d.,]/g, '').replace(',', '.'));
+  return Number.isFinite(x) && x > 0 && Number.isFinite(y) && Math.abs(x - y) >= 0.005 ? x : null;
+}
+// a request about the order just discussed, without its number ("Und kann ich sie stornieren?", "can I get a refund for it?")
+const CANCEL_WORDS = /cancel|annul|stornier|anula|cancela|annuler|annull|отмен/i;
+const REFUND_WORDS = /refund|money back|rembours|reembols|erstatt|rimbors|devolu|reembolso|zurückerstatt/i;
+
 /** A clear change of the pending refund in one turn: { amount } | { item } | { whole } | null (`lines`: the order's lines). */
 export function readChange(text, { orderId = null, lines = [] } = {}) {
   const t = String(text ?? '');
@@ -95,6 +118,8 @@ export function readChange(text, { orderId = null, lines = [] } = {}) {
   const c = customerAmounts(foldDigits(t));
   const clean = !c.partial && !c.words && (c.unclear || []).every(u => ASKABLE_UNCLEAR.has(u));
   if (c.amounts.length === 1 && clean) return { amount: c.amounts[0] };
+  // round 24: "make that $50 not $30" names two amounts; the corrected one is the change
+  if (c.amounts.length === 2 && !c.partial && !c.words) { const x = correctionAmount(t); if (x != null) return { amount: x }; }
   if (c.amounts.length) return null;
   const tm = matchRefundTemplate(t);
   if (tm && tm.kind === 'whole') return { whole: true };
@@ -214,7 +239,9 @@ function baseAgent({ actions, context, chat, answer }) {
       if (fellBack && lang !== 'en') { for (const [out, en] of spoken) r = r.split(out).join(en); replyLang = 'en'; }
       // round 23: the refunds that ran in this ticket, so a later amount is read as a correction (see below)
       const ranNow = outcome === 'refunded' && action?.executed && orderId ? [...ran, { orderId, amount: Number(action.amount) }].slice(-10) : ran;
-      const st = { ticketId: tid, lang, turns, agentTexts: [...agentTexts, r].slice(-20), cancelled: cancelledAdd ? [...new Set([...cancelled, cancelledAdd])] : cancelled, ...(ranNow.length ? { ran: ranNow } : {}), ...(pending ? { pending } : {}) };
+      // round 24 (ruling 3): the last action on an order, so a follow-up ("yes", "can I cancel it?") is read against it
+      const lastNow = orderId ? { intent, orderId, outcome } : (state.last || null);
+      const st = { ticketId: tid, lang, turns, agentTexts: [...agentTexts, r].slice(-20), cancelled: cancelledAdd ? [...new Set([...cancelled, cancelledAdd])] : cancelled, ...(ranNow.length ? { ran: ranNow } : {}), ...(pending ? { pending } : {}), ...(lastNow ? { last: lastNow } : {}) };
       return { reply: r, outcome, intent, lang: replyLang, citations, action, ticketId: tid, state: st, ...(ans ? { answer: ans } : {}) };
     };
     const orderFor = id => (id && customerId ? actions.lookupFor(id, customerId).order || null : null);
@@ -278,6 +305,10 @@ function baseAgent({ actions, context, chat, answer }) {
           return finish('withdrawn', sayT('cardWithdrawn', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, card: c2, staffNote: `withdrawn by the customer: "${String(text).slice(0, 160)}"` } });
         }
         const ch = readChange(text, { orderId, lines: orderLines(order) });
+        // round 24: "oui, la totalité" on a whole-order card is no change (never "the whole order instead of the whole order")
+        if ((ch && ch.whole && (card.amountState || (card.amount != null ? 'stated' : 'whole')) === 'whole') || (!ch && affirms(text))) {
+          return finish('escalated', sayT('stillWaiting', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, card, staffNote: `the customer confirmed the request while the card waits: "${String(text).slice(0, 160)}"` }, pending: { kind: 'held', card } });
+        }
         if (ch) {
           const amount = ch.amount != null ? ch.amount : ch.item ? lineChoice(ch.item).amount : null;
           // round 23: the same amount the card already holds is no change ("$15 instead of $15"): the card waits as it is
@@ -314,12 +345,39 @@ function baseAgent({ actions, context, chat, answer }) {
     // ── round 23 (ruling 4; the round-20 ruling 3): a correction after a refund ran in this ticket ("sorry I meant $15", "make it $15")
     // is a refund request on that order, whatever the classifier called it: the money gate holds it for a person (a refund already
     // ran on the order), so it becomes a staff card, never the help-article reply and never a second automatic refund ──
-    if (ran.length && fresh.intent !== 'refund' && customerId && !(p.kind === 'held' && p.card)) {
+    if (ran.length && customerId && !(p.kind === 'held' && p.card)) {
       const said = customerAmounts(foldDigits(String(text ?? '')));
       const named = fresh.orderId ? String(fresh.orderId).toUpperCase() : null;
-      if (said.amounts.length && !said.negated && (!named || ran.some(x => String(x.orderId).toUpperCase() === named))) {
+      const onRan = !named || ran.some(x => String(x.orderId).toUpperCase() === named);
+      // round 24: "actually make that $50 not $30": the corrected amount, whatever the classifier called the turn
+      const corr = correctionAmount(text);
+      if (corr != null && onRan) return act({ intent: 'refund', orderId: named || ran.at(-1).orderId, amount: corr, correction: true });
+      if (fresh.intent !== 'refund' && said.amounts.length && !said.negated && onRan) {
         return act({ intent: 'refund', orderId: named || ran.at(-1).orderId, amount: said.amounts.length === 1 ? said.amounts[0] : null, amountUnclear: said.amounts.length !== 1 });
       }
+      // round 24: "sí, todo" after a refund ran: what was refunded is confirmed; when part of the order is left, the rest is a staff card
+      if (!said.amounts.length && !said.partial && !said.words && onRan && !p.kind && (affirms(text) || (asksWhole(text) && String(text).length <= 80))) {
+        const orderId = named || ran.at(-1).orderId;
+        const order = orderFor(orderId);
+        if (order) {
+          const done = ran.filter(x => String(x.orderId).toUpperCase() === String(orderId).toUpperCase()).reduce((a, x) => a + Number(x.amount || 0), 0);
+          const rem = Number(order.remaining ?? (Number(order.total) - Number(order.refunded || 0)));
+          if (!asksWhole(text) || !(rem > 0.005)) return finish('answered', sayT('refunded', lang, { amount: done.toFixed(2), order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote: `the customer confirmed after the refund ran: "${String(text).slice(0, 160)}"` } });
+          return act({ intent: 'refund', orderId, amount: null, correction: true });
+        }
+      }
+    }
+
+    // ── round 24 (ruling 3): a follow-up on the last action, before the help-article fallback ──
+    const last = state.last && state.last.orderId ? state.last : null;
+    if (last && customerId && !p.kind && !fresh.orderId && namedIds.length === 0 && String(text).length <= 160) {
+      // "yes" after a refused cancel or refund: a person takes it from there, with the order named
+      if (affirms(text) && last.outcome === 'refused') {
+        return finish('escalated', sayT('followUpPassed', lang, { order: last.orderId }), { intent: last.intent, orderId: last.orderId, action: { executed: false, staffNote: `the customer answered "${String(text).slice(0, 80)}" after the ${last.intent} on ${last.orderId} was refused; they may want a return or another way` } });
+      }
+      // "Und kann ich sie stornieren?": a cancel / refund request about the order just discussed
+      const want = CANCEL_WORDS.test(text) ? 'cancel' : REFUND_WORDS.test(text) ? 'refund' : null;
+      if (want && !isWithdrawal(text)) return act({ intent: want, orderId: last.orderId, fromContext: true });
     }
 
     // ── the ordinary path: plan from this turn (an order number asked for earlier fills in) ──
@@ -394,10 +452,11 @@ function baseAgent({ actions, context, chat, answer }) {
       return finish('escalated', sayT('needsApproval', lang, { order: orderId }), { intent: 'refund', orderId, action: { executed: false, staffNote, card, ...extra }, pending: { kind: 'held', card } });
     }
 
-    async function act({ intent, orderId: named0 = null, amount = null, amountUnclear = false, mismatch = null, clarified = null, confirmedCancel = false }) {
+    async function act({ intent, orderId: named0 = null, amount = null, amountUnclear = false, mismatch = null, clarified = null, confirmedCancel = false, correction = false, fromContext = false }) {
       const named = named0;
       let orderId = named || context?.resolveOrder(customerId, text) || null;
-      const fromMemory = !named && !!orderId;   // "my last order", resolved from this customer's own history
+      // "my last order", resolved from this customer's own history; round 24: or the order this ticket just discussed ("sie", "it")
+      const fromMemory = (!named && !!orderId) || (fromContext && !!orderId);
       if (intent === 'human') return finish('escalated', sayT('human', lang), { intent });
       if (intent === 'question') {
         const a = await answer(text, { lang });
@@ -405,7 +464,8 @@ function baseAgent({ actions, context, chat, answer }) {
       }
       // a refund or cancel that the same message takes back ("please don't cancel it") never runs: a person reads it
       // (round 20, fourth round: a turn that is a refund template carries no take-back, whatever its reason clause says: "no llegó")
-      if (!clarified && !confirmedCancel && (intent === 'refund' || intent === 'cancel') && negatesAction(text) && !(intent === 'refund' && matchRefundTemplate(text))) return finish('escalated', sayT('human', lang), { intent, orderId });
+      // (round 24: "make that $50 not $30" negates the old amount, not the refund)
+      if (!clarified && !confirmedCancel && !correction && (intent === 'refund' || intent === 'cancel') && negatesAction(text) && !(intent === 'refund' && matchRefundTemplate(text))) return finish('escalated', sayT('human', lang), { intent, orderId });
       if (!orderId) return { reply: sorry + sayT('askOrder', lang), outcome: 'ask', intent, lang, citations: [], action: null, ticketId: tid, state: { ticketId: tid, lang, turns, cancelled, ...(ran.length ? { ran } : {}), agentTexts: [...agentTexts, sayT('askOrder', lang)].slice(-20), pending: { intent, amount, amountUnclear, mismatch } } };
       // `customerId` is the session's verified customer (a signed-in chat), never read from the message. With none, an
       // order is neither described nor changed: the customer is asked to verify first (round-6 audit 2026-12-08: an

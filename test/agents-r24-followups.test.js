@@ -29,7 +29,7 @@ async function conv(cid, lines) {
   return res;
 }
 const notFallback = (b, l) => { assert.ok(!String(b.reply).includes(FALLBACK(l)), `got the help-article reply: ${b.reply}`); assert.ok(String(b.reply).trim(), 'a reply'); };
-const refundedOn = id => Number(h.store.orders?.find?.(o => o.id === id)?.refunded ?? 0);
+const refundedOn = id => Number(h.store.snapshot().orders.find(o => o.id === id)?.refunded ?? 0);
 
 test('r24 follow-up: "oui, la totalité" after a held whole-order card confirms the card (no change, no fallback)', async () => {
   const r = await conv('k6', ['Bonjour, je voudrais un remboursement', 'ORD-5006', 'oui, la totalité']);
