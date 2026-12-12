@@ -1393,6 +1393,119 @@ function residualSpans(payload, { mode = 'pii' } = {}) {
   return found;
 }
 
+// ── Round 25 (ruling 3): diagnoses by pattern, procedures, lab values, CJK and Arabic names ──────────────────────────────────────
+// The r25 audit: "metastatic pancreatic adenocarcinoma", IVF, gender dysphoria, 王小明 and محمد عبدالله (no "my name is" cue) were
+// stored in clear, because diagnoses were sealed from a fixed list and names in these scripts only after a few cues.
+//   diagnoses   a word with a medical ending (-oma, carcinoma, sarcoma, -itis, -emia / -aemia, -pathy, -osis, -plasia, -algia,
+//               -plegia, -penia), with the clinical modifiers and body sites written before it; a 1-3 word name before syndrome,
+//               disorder, disease, deficiency, dysphoria, dysmorphia, dysplasia (function words are not part of it)
+//   procedures  -ectomy / -otomy / -ostomy / -oplasty / -oscopy words, IVF / ICSI / IUI / HRT, egg retrieval, embryo transfer,
+//               chemo / radio / immuno / hormone therapy, dialysis, an organ transplant, a gastric bypass, a C-section
+//   lab values  an analyte (a wider list than the caller's) with its value, a value with a clinical unit, a blood pressure
+//   names       CJK: after 我是 / 患者 / 病人 and the like, a signature line, and a 2-4 character run standing alone in mostly
+//               non-CJK text; Arabic: after اسمي / أنا / المريض(ة) / السيد(ة) / a "Label:" , a signature line, and a 1-3 word run
+//               standing alone in mostly non-Arabic text
+const DX_END = String.raw`(?:adenocarcinomas?|carcinomas?|sarcomas?|[\p{L}]{3,}?(?:omas?|itis|itides|aemias?|emias?|pathy|pathies|osis|plasias?|algia|plegia|penia))`;
+const DX_WORD = new RegExp(String.raw`(?<![\p{L}\p{N}])(?:[\p{L}]+-)?${DX_END}(?![\p{L}\p{N}])`, 'giu');
+const DX_NOT = new Set(['aroma', 'aromas', 'diploma', 'diplomas', 'oklahoma', 'tacoma', 'sonoma', 'pomona', 'paloma', 'academia', 'bohemia', 'empathy', 'sympathy',
+  'apathy', 'telepathy', 'antipathy', 'homeopathy', 'naturopathy', 'osmosis', 'symbiosis', 'hypnosis', 'metamorphosis', 'apotheosis', 'diagnosis', 'diagnoses',
+  'prognosis', 'prognoses', 'mitosis', 'meiosis', 'nostalgia', 'kenosis', 'gnosis', 'hydrangea', 'stigma', 'dogma', 'comma', 'sigma', 'magma', 'enigma', 'karma']);
+const DX_MOD = /(?:(?:acute|chronic|metastatic|invasive|ductal|lobular|malignant|primary|secondary|severe|advanced|recurrent|relapsed|refractory|aggressive|early[- ]onset|late[- ]onset|small[- ]cell|non[- ]small[- ]cell|squamous|basal[- ]cell|triple[- ]negative|her2[- ]positive|hormone[- ]positive|stage\s+(?:[0-4]|i{1,3}v?|iv)[abc]?|grade\s+[1-4]|ovarian|breast|lung|prostate|colon|colorectal|rectal|pancreatic|skin|cervical|bladder|kidney|renal|liver|hepatic|brain|thyroid|stomach|gastric|bone|uterine|endometrial|testicular|oral|throat|esophageal|oesophageal|bowel|spinal|cardiac|pulmonary|hepatocellular|cholangio)[ \t]+)+$/iu;
+const DX_HEAD = /(?<![\p{L}\p{N}])(syndrome|disorder|disease|deficiency|dysphoria|dysmorphia|dysplasia|dystrophy|insufficiency|palsy|sclerosis)(?![\p{L}\p{N}])/giu;
+const DX_FUNC = new Set('a an the my his her their our your its this that these those with have has had having of for from and or is was are were be been being i me he she we they you it to in on at by about as if so but not no also just only very please thanks thank which who what when where how any some every each since got get gets diagnosed told said says say think thinks maybe probably possible possibly suspected likely new old'.split(' '));
+const PROC_WORD = /(?<![\p{L}\p{N}])[\p{L}]{3,}?(?:ectomy|ectomies|otomy|otomies|ostomy|ostomies|oplasty|oplasties|oscopy|oscopies)(?![\p{L}\p{N}])/giu;
+const PROC_NOT = new Set(['dichotomy', 'dichotomies', 'microscopy', 'telescopy', 'spectroscopy', 'stereoscopy']);
+const PROC_TERMS = /(?<![\p{L}\p{N}])(?:IVF|ICSI|IUI|HRT|in[- ]vitro fertili[sz]ation|egg (?:retrieval|freezing|collection)|embryo transfer|frozen embryo transfer|fertility treatment|(?:chemo|radio|immuno|hormone|radiation|targeted|gene)[- ]?therapy|chemo|dialysis|(?:kidney|liver|heart|lung|bone marrow|stem cell|cornea|pancreas) transplant|transplant surgery|gastric (?:bypass|sleeve|band)|bariatric surgery|c-section|caesarean(?: section)?|cesarean(?: section)?|gender[- ]affirming (?:surgery|care|treatment)|top surgery|bottom surgery|electroconvulsive therapy|methadone (?:program|treatment|clinic)|rehab(?:ilitation)? (?:program|clinic|stay))(?![\p{L}\p{N}])/gu;
+const PROC_TERMS_I = /(?<![\p{L}\p{N}])(?:in[- ]vitro fertili[sz]ation|egg (?:retrieval|freezing|collection)|embryo transfer|fertility treatment|(?:chemo|radio|immuno|hormone|radiation|targeted|gene)[- ]?therapy|chemo|dialysis|(?:kidney|liver|heart|lung|bone marrow|stem cell|cornea|pancreas) transplant|gastric (?:bypass|sleeve|band)|bariatric surgery|c-section|caesarean(?: section)?|cesarean(?: section)?|gender[- ]affirming (?:surgery|care|treatment))(?![\p{L}\p{N}])/giu;
+const LAB_ANALYTES = String.raw`(?:hba1c|a1c|glucose|blood sugar|sugar level|cholesterol|ldl|hdl|triglycerides|creatinine|egfr|gfr|bun|urea|h(?:a)?emoglobin|hgb|hb|hematocrit|haematocrit|tsh|t3|t4|free t4|psa|inr|cd4(?: count)?|viral load|alt|ast|alp|ggt|wbc|white (?:blood )?(?:cell )?count|white count|rbc|platelets?(?: count)?|neutrophils?|lymphocytes?|potassium|sodium|calcium|magnesium|phosphate|albumin|bilirubin|ferritin|iron|vitamin d|vitamin b12|b12|folate|troponin|bnp|nt-probnp|d-dimer|crp|esr|lipase|amylase|lactate|cortisol|testosterone|estradiol|oestradiol|progesterone|beta[- ]?hcg|hcg|amh|fsh|lh|prolactin|ca-?125|cea|afp|uric acid|oxygen sat(?:uration)?s?|sats|spo2|o2 sat|heart rate|pulse|resting heart rate|bp|blood pressure|fever of|bmi)`;
+const LAB_VALUE = new RegExp(String.raw`(?<![\p{L}\p{N}])${LAB_ANALYTES}(?![\p{L}\p{N}])(?:[ \t]+(?:level|levels|count|result|results|reading|readings|test))?[ \t]*(?:(?:is|was|were|are|came back|of|at|=|:|~|around|about|reads?|read|showed?|shows)[ \t]*){0,3}(\d{1,4}(?:[.,]\d{1,3})?(?:[ \t]*\/[ \t]*\d{2,3})?(?:[ \t]*(?:%|mg\/dl|mmol\/l|mmhg|bpm|g\/dl|g\/l|ng\/ml|pg\/ml|iu\/l|u\/l|µmol\/l|umol\/l|meq\/l|copies\/ml|cells\/mm3|x10\^?9\/l|°?[cf]|kg|lbs?))?)(?![\p{L}\p{N}])`, 'giu');
+const UNIT_VALUE = /(?<![\p{L}\p{N}.,])\d{1,4}(?:[.,]\d{1,3})?(?:[ \t]*\/[ \t]*\d{2,3})?[ \t]*(?:mg\/dl|mmol\/l|mmhg|g\/dl|ng\/ml|pg\/ml|iu\/l|µmol\/l|umol\/l|meq\/l|copies\/ml|cells\/mm3|x10\^?9\/l)(?![\p{L}\p{N}])/giu;
+const HAN = String.raw`[㐀-䶿一-鿿々]`;
+const ZH_CUE = new RegExp(String.raw`(?:我是|我系|本人是|本人|患者|病人|病患|联系人|聯絡人|签名|簽名|署名|您好，我是|这是|這是|家属|家屬)\s*[:：]?\s*(${HAN}{2,4})`, 'gu');
+const ZH_STOP_NEXT = new Set('今明昨已没很也和跟打来去现需可会能刚的是在说想要不了吗呢吧啊，。！？、：；我你他她它们这那有今天就都还再又才被把给对从向因所但而且请帮'.split(''));
+const CLOSING_LINE = /(?:^|\n)[ \t]*(?:thanks?(?: you)?|thank you|regards|best(?: regards)?|kind regards|cheers|sincerely|br|谢谢|謝謝|此致|敬礼|よろしくお願いします|よろしくお願いいたします|宜しくお願いします|ありがとうございます|감사합니다|شكرا|شكراً|مع التحية|مع خالص التحية|مع تحياتي|وشكرا)[ \t]*[,，.!。]*[ \t]*\n[ \t]*$/iu;
+const AR25_WORD = String.raw`[ء-يٮ-ۓۺ-ۿ][ء-ٟٮ-ۓۺ-ۿ]*`;
+const AR_CUE = new RegExp(String.raw`(?<![؀-ۿ])(?:اسم المريضة|اسم المريض|المريضة|المريض|السيدة|السيد|الأستاذة|الأستاذ|الدكتورة|الدكتور|الاسم|اسمي|إسمي|أنا|انا)(?![؀-ۿ])\s*[:：]?\s*((?:${AR25_WORD})(?:\s+${AR25_WORD}){0,2})`, 'gu');
+// a Latin-script label before a CJK or Arabic run ("Name: 王小明", "Patient: أحمد خالد", "Note: محمد عبدالله")
+const LATIN_LABEL = String.raw`(?<![\p{L}])(?:name|full name|patient|patient name|customer|client|contact|from|signed|sender|note|member|guest|caller|requester|attn|attention|dear|hi|hello|this is|i am|i'm|my name is)\s*[:：,]?\s*`;
+const AR25_STOP = new Set(['لا', 'لن', 'لم', 'في', 'من', 'على', 'إلى', 'الى', 'عن', 'مع', 'اليوم', 'غدا', 'غداً', 'الآن', 'هو', 'هي', 'أنا', 'انا', 'تستطيع', 'يستطيع', 'أريد', 'اريد', 'أرجو', 'ارجو',
+  'أود', 'يريد', 'تريد', 'عندي', 'لدي', 'لديه', 'لديها', 'الموعد', 'موعد', 'أن', 'ان', 'إن', 'هل', 'كيف', 'ما', 'ماذا', 'متى', 'لماذا', 'الذي', 'التي', 'هذا', 'هذه', 'ذلك', 'تلك', 'قد', 'كان', 'كانت',
+  'مريض', 'مريضة', 'بحاجة', 'يحتاج', 'تحتاج', 'لأن', 'لان', 'ولكن', 'لكن', 'أو', 'او', 'ثم', 'بعد', 'قبل', 'الطلب', 'طلب', 'تغيير', 'إلغاء', 'الغاء', 'شكرا', 'شكراً', 'مرحبا', 'السلام']);
+const AR_NOT_NAME = new Set(['الموعد', 'الطلب', 'المستشفى', 'العيادة', 'الدواء', 'الطبيب', 'المريض', 'المريضة', 'شكرا', 'شكراً', 'مرحبا', 'السلام', 'عليكم', 'من', 'فضلك']);
+function arName(run) {
+  const out = [];
+  for (const w of run.split(/\s+/)) {
+    if (!w || AR25_STOP.has(w) || AR_STOP.has(w) || (out.length && /^و\p{L}{2,}/u.test(w) && !/^(?:وليد|وفاء|وائل|وداد|وسام|وعد)/u.test(w))) break;
+    out.push(w);
+    if (out.length >= 3) break;
+  }
+  return out.length && !out.every(w => AR_NOT_NAME.has(w)) ? out.join(' ') : '';
+}
+function r25Spans(s, mode, names = true) {
+  const out = [];
+  const push = (start, end, type) => { if (end > start) out.push({ start, end, type, value: s.slice(start, end) }); };
+  if (mode === 'phi') {
+    const grow = start => { const pre = s.slice(Math.max(0, start - 80), start).match(DX_MOD); return pre ? start - pre[0].length : start; };
+    for (const m of s.matchAll(DX_WORD)) { if (DX_NOT.has(m[0].toLowerCase())) continue; push(grow(m.index), m.index + m[0].length, 'CLINICAL'); }
+    for (const m of s.matchAll(DX_HEAD)) {
+      const before = s.slice(Math.max(0, m.index - 60), m.index);
+      const ws = [...before.matchAll(/[\p{L}][\p{L}'’-]*/gu)].slice(-3);
+      while (ws.length && DX_FUNC.has(ws[0][0].toLowerCase().replace(/['’]s$/, ''))) ws.shift();
+      // the words must run up to the head with only spaces between them (no sentence break)
+      const keep = [];
+      for (let i = ws.length - 1; i >= 0; i--) {
+        const endOf = Math.max(0, m.index - 60) + ws[i].index + ws[i][0].length;
+        const gap = s.slice(endOf, keep.length ? Math.max(0, m.index - 60) + keep[0].index : m.index);
+        if (!/^[ \t]+$/.test(gap) || DX_FUNC.has(ws[i][0].toLowerCase())) break;
+        keep.unshift(ws[i]);
+      }
+      if (!keep.length) continue;
+      push(Math.max(0, m.index - 60) + keep[0].index, m.index + m[0].length, 'CLINICAL');
+    }
+    for (const m of s.matchAll(PROC_WORD)) if (!PROC_NOT.has(m[0].toLowerCase())) push(grow(m.index), m.index + m[0].length, 'CLINICAL');
+    for (const re of [PROC_TERMS, PROC_TERMS_I]) for (const m of s.matchAll(re)) push(m.index, m.index + m[0].length, 'CLINICAL');
+    for (const m of s.matchAll(LAB_VALUE)) { const st = m.index + m[0].length - m[1].length; push(st, st + m[1].length, 'CLINICAL'); }
+    for (const m of s.matchAll(UNIT_VALUE)) push(m.index, m.index + m[0].length, 'CLINICAL');
+  }
+  if (!names) return out;
+  const letters = (s.match(/\p{L}/gu) || []).length || 1;
+  if (/[㐀-鿿]/.test(s)) {
+    const hanShare = (s.match(/[぀-ヿ㐀-鿿가-힣]/g) || []).length / letters;
+    for (const m of s.matchAll(ZH_CUE)) {
+      let v = m[1];
+      if (v.length >= 3 && ZH_STOP_NEXT.has(v[2])) v = v.slice(0, 2);
+      else if (v.length === 4 && ZH_STOP_NEXT.has(v[3])) v = v.slice(0, 3);
+      if (v.length > 3 && !/[぀-ヿ]/.test(s)) v = v.slice(0, 3);
+      if (!ZH_SURNAMES.has(v[0]) || CJK_NOT_NAME.has(v)) continue;
+      const st = m.index + m[0].length - m[1].length; push(st, st + v.length, 'NAME');
+    }
+    // a signature: the last line holds only 2-4 CJK characters, after a closing line or with a known surname
+    const sig = s.match(new RegExp(String.raw`\n[ \t]*(${HAN}{2,4}|${HAN}{1,3}[ \t]${HAN}{1,3})[ \t]*$`, 'u'));
+    if (sig) {
+      const at = s.length - sig[0].length + sig[0].indexOf(sig[1]);
+      if ((ZH_SURNAMES.has(sig[1][0]) || CLOSING_LINE.test(s.slice(0, at))) && !CJK_NOT_NAME.has(sig[1])) push(at, at + sig[1].length, 'NAME');
+    }
+    // a 2-4 character run standing alone in a mostly non-CJK text ("Patient: 王小明", "this is 王小明, can you ...")
+    for (const m of s.matchAll(new RegExp(String.raw`${LATIN_LABEL}(${HAN}{2,4})(?![㐀-鿿])`, 'giu'))) if (!CJK_NOT_NAME.has(m[1])) { const st = m.index + m[0].length - m[1].length; push(st, st + m[1].length, 'NAME'); }
+    if (hanShare < 0.3) for (const m of s.matchAll(new RegExp(String.raw`(?<![぀-ヿ㐀-鿿가-힣])(${HAN}{2,4})(?![぀-ヿ㐀-鿿가-힣])`, 'gu')))
+      if (!CJK_NOT_NAME.has(m[1])) push(m.index, m.index + m[1].length, 'NAME');
+  }
+  if (/[؀-ۿ]/.test(s)) {
+    const arShare = (s.match(/[ء-يٮ-ۓۺ-ۿ]/g) || []).length / letters;
+    for (const m of s.matchAll(AR_CUE)) { const v = arName(m[1]); if (v) { const st = m.index + m[0].length - m[1].length; push(st, st + v.length, 'NAME'); } }
+    const sig = s.match(new RegExp(String.raw`\n[ \t]*((?:${AR25_WORD})(?:[ \t]+${AR25_WORD}){0,2})[ \t]*$`, 'u'));
+    if (sig) {
+      const at = s.length - sig[0].length + sig[0].indexOf(sig[1]);
+      if (CLOSING_LINE.test(s.slice(0, at))) { const v = arName(sig[1]); if (v) push(at, at + v.length, 'NAME'); }
+    }
+    for (const m of s.matchAll(new RegExp(String.raw`${LATIN_LABEL}(${AR25_WORD}(?:[ \t]+${AR25_WORD}){0,2})`, 'giu'))) { const v = arName(m[1]); if (v) { const st = m.index + m[0].length - m[1].length; push(st, st + v.length, 'NAME'); } }
+    if (arShare < 0.3) for (const m of s.matchAll(new RegExp(String.raw`(?<![؀-ۿ])(${AR25_WORD}(?:[ \t]+${AR25_WORD}){0,2})(?![؀-ۿ])`, 'gu'))) {
+      const v = arName(m[1]); if (v) push(m.index, m.index + v.length, 'NAME');
+    }
+  }
+  return out;
+}
+
 function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed = [], clinical = [], names = true, skipMembrane = null, skipFormats = false } = {}) {
   const orig = String(text ?? '');
   // detection runs on NFKC-folded text (full-width digits, odd spaces); spans keep the original characters
@@ -1488,6 +1601,8 @@ function detectPhiWhole(text, { mode = 'pii', terms = [], capTerms = [], typed =
   // identifiers written in words: spelled-out phones, member numbers, SSN last four, dates in words (round-4 S1)
   try { spans.push(...spelledSpans(s, { mode })); } catch (_) {}
   if (mode === 'phi') spans.push(...clinicalSpans(s, clinical));
+  // round 25: diagnoses by pattern, procedures and lab values (phi mode); CJK and Arabic names after a cue, in a label or a signature
+  try { for (const sp of r25Spans(s, mode, names)) spans.push(sp); } catch (_) { /* a fault here never stops the seal */ }
   growHyphenNames(s, spans);
   // round 19: a NAME guess that ends inside a word ("rosa delgado   da" from a fixed-width label reader) is cut back to its last whole
   // word, so it neither swallows part of the next label nor is dropped as a cut word (resealable) in favour of nothing
