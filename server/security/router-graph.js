@@ -13,7 +13,7 @@
 // passed through a function it cannot see, a required file that is not in the scanned folder, a computed mount path
 // under a path-scoped gate) makes the endpoint "auth unknown": it is not claimed as a gap and not claimed as safe.
 // Read-only text analysis; nothing in the target is run.
-import { prepare, matching, splitArgs } from './lexer.js';
+import { prepare, matching, splitArgs, own } from './lexer.js';
 
 const ID = '[A-Za-z_$][\\w$]*';
 const IDENT = new RegExp(`^${ID}$`);
@@ -56,6 +56,21 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
   const unresolved = [];            // [{ file, line, why }] mount sites that may mount any router
   const perFile = new Map();        // file -> { flat, code, mask, text, names: Map(name -> key) }
   const exportsCache = new Map();
+  // round 21b (memory): the prepared text of every router file (code, flat, mask and a brace index: about 7 bytes per
+  // character) was held for the whole build, the peak of a 5,000-file scan. Each file keeps only its text; its prepared
+  // form is rebuilt on demand and the most recent ones are kept (the phases read files one after another).
+  const prepCache = new Map();
+  const prepOf = (file, text) => {
+    let p = prepCache.get(file);
+    if (p) { prepCache.delete(file); prepCache.set(file, p); return p; }
+    p = { ...prepare(text), braces: null };
+    prepCache.set(file, p);
+    if (prepCache.size > 64) prepCache.delete(prepCache.keys().next().value);
+    return p;
+  };
+  const mkPf = (file, text, names) => ({ text, names,
+    get flat() { return prepOf(file, this.text).flat; }, get code() { return prepOf(file, this.text).code; }, get mask() { return prepOf(file, this.text).mask; },
+    get braces() { return prepOf(file, this.text).braces; }, set braces(v) { prepOf(file, this.text).braces = v; } });
   const lineOf = (text, pos) => { let n = 1; for (let i = text.indexOf('\n'); i >= 0 && i < pos; i = text.indexOf('\n', i + 1)) n++; return n; };
   const addEdge = (e) => { if (!edgesByChild.has(e.child)) edgesByChild.set(e.child, []); edgesByChild.get(e.child).push(e); };
   const implicitNode = (file, name) => { const key = `${file}#${name}`; if (!nodes.has(key)) nodes.set(key, { key, file, name, kind: 'implicit', prefix: '', gates: [], condGates: [], pos: -1 }); return nodes.get(key); };
@@ -70,7 +85,7 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
   for (const [file, text] of texts) {
     if (text.length > 400_000 || !/Router|express|Koa|Hono|fastify|polka|connect/.test(text)) continue;
     if (Date.now() > deadline) { late?.add(file); continue; }
-    const p = prepare(text);
+    const p = prepOf(file, text);
     const names = new Map();
     const re = new RegExp(`(?:^|[^\\w$.])(?:const|let|var)\\s+(${ID})\\s*(?::[^=;\\n]+)?=\\s*(?:module\\.exports\\s*=\\s*)?(require\\s*\\(\\s*['"](?:express|koa|@koa\\/router|koa-router)['"]\\s*\\)(?:\\s*\\.\\s*Router)?|(?:new\\s+)?(?:${ID}\\s*\\.\\s*)?${ID})\\s*\\(`, 'g');
     let m;
@@ -83,15 +98,16 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
       const opts = close > open ? p.code.slice(open + 1, close) : '';
       const prefix = (opts.match(/\bprefix\s*:\s*(['"`])([^'"`]*)\1/) || [])[2] || '';
       const key = `${file}#${m[1]}`;
-      if (!nodes.has(key)) nodes.set(key, { key, file, name: m[1], kind, prefix, gates: [], condGates: [], pos: m.index });
-      names.set(m[1], key);
+      const nm = own(m[1]);
+      if (!nodes.has(key)) nodes.set(key, { key, file, name: nm, kind, prefix, gates: [], condGates: [], pos: m.index });
+      names.set(nm, key);
       if (/module\.exports\s*=/.test(m[0])) exportsCache.set(file, null); // recomputed below with this default
     }
-    perFile.set(file, { ...p, text, names });
+    perFile.set(file, mkPf(file, text, names));
   }
   for (const [file, text] of texts) if (!perFile.has(file) && /\.\s*use\s*\(|\b(?:get|post|put|patch|delete)\s*\(/.test(text) && text.length <= 400_000) {
     if (Date.now() > deadline) { late?.add(file); continue; }
-    perFile.set(file, { ...prepare(text), text, names: new Map() });
+    perFile.set(file, mkPf(file, text, new Map()));
   }
   const nodeIn = (file, name) => perFile.get(file)?.names.get(name) || null;
   const hasNodes = (file) => (perFile.get(file)?.names.size || 0) > 0;
@@ -187,7 +203,7 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
       if (!key) {
         if (!ROUTE_OBJ_NAME.test(obj)) continue;
         if (method !== 'use' && !(args[0] && lit(code.slice(args[0].start, args[0].end)) !== null)) continue;
-        key = implicitNode(file, obj).key; pf.names.set(obj, key);
+        key = implicitNode(file, obj).key; pf.names.set(own(obj), key);
       }
       if (method !== 'use') { const g = args.slice(1, -1).some(a => gateOf(code.slice(a.start, a.end).trim(), file).gate); if (g) nodes.get(key).gatesSome = true; continue; }
       if (!args.length) continue;
@@ -294,7 +310,8 @@ export function buildRouterGraph({ texts, imports, files, packages, resolveModul
   let childMemo = null;
   const childrenOf = () => { if (!childMemo) { childMemo = new Map(); for (const [child, es] of edgesByChild) for (const e of es) { if (!childMemo.has(e.parent)) childMemo.set(e.parent, new Set()); childMemo.get(e.parent).add(child); } } return childMemo; };
   // the lexer output of every file is dropped once the graph is built (memory on a 16k-file monorepo)
-  for (const pf of perFile.values()) { pf.flat = pf.code = pf.mask = pf.braces = null; pf.text = null; }
+  prepCache.clear();
+  for (const pf of perFile.values()) pf.text = null;
   const appGate = repoGates.find(g => nodes.get(g.key)?.kind === 'app' && (!g.prefix || g.prefix === '/')) || null;
   return { nodes, edgesByChild, unresolved, routeStatus, isNode, siblingGated, appGate: appGate ? { file: appGate.file, why: appGate.why, byName: appGate.byName } : null };
 }
