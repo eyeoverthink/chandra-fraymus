@@ -110,7 +110,7 @@ const runPlan = (inv, cfg, responder) => {
 const v = (list, line) => list.find(x => x.line === line);
 
 test('verdicts: refused, open (with the proving probe), inconclusive; bodies are reduced to hash, size and PHI types', () => {
-  const ok = (p) => p.kind === 'baseline' ? answer(200, '{"ok":1}') : answer(401, '{"error":"no"}');
+  const ok = (p) => p.kind === 'baseline' || p.path === '/health' ? answer(200, '{"ok":1}') : answer(401, '{"error":"no"}');
   let list = runPlan(INV, CFG, ok);
   assert.equal(v(list, 3).verdict, 'verified-refused');
   assert.equal(v(list, 4).verdict, 'verified-refused');
@@ -147,6 +147,8 @@ test('verdicts: refused, open (with the proving probe), inconclusive; bodies are
   assert.equal(v(list, 2).verdict, 'verified-open');
   assert.match(v(list, 2).why, /declared public, but/);
   assert.equal(classify('no-credentials', { status: 422 }), 'unclear');
+  list = runPlan(INV, CFG, (p) => p.kind === 'baseline' ? answer(200) : answer(401));
+  assert.equal(v(list, 2).verdict, 'verified-refused', 'a route the scan thought public that refuses strangers reads refused');
 });
 
 test('verdicts: counts, all-verified, findings at high that override a static "gated"', () => {

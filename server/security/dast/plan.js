@@ -146,6 +146,7 @@ export function judge(plan, answers, { runFailed = null } = {}) {
       const none = get('no-credentials');
       if (none?.reads === 'accepted' && none.phi?.length) return { ...out, verdict: 'verified-open', proof: { kind: 'no-credentials', status: none.status, phi: none.phi }, why: `declared public, but ${PROOF['no-credentials']} got ${none.status} with patient-like data (${none.phi.join(', ')})`, probes };
       if (none?.reads === 'error') return { ...out, verdict: 'inconclusive', why: `the probe got ${none.status ?? none.error}`, probes };
+      if (none?.reads === 'refused') return { ...out, verdict: 'verified-refused', why: `declared or scanned as public, yet ${PROOF['no-credentials']} was refused (${none.status})`, probes };
       return { ...out, verdict: 'public-by-design', why: `public by design; ${PROOF['no-credentials']} got ${none?.status ?? 'no answer'} and no patient-like data`, probes };
     }
     const hit = stranger.find(p => p.reads === 'accepted');

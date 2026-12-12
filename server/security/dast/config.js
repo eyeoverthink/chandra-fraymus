@@ -118,7 +118,8 @@ export function readDynamicConfig(root) {
     for (const [i, u] of d.users.slice(0, 4).entries()) {
       if (!u || typeof u !== 'object') throw err(`dynamic.users[${i}] must be an object`);
       const token = str(u.token, `dynamic.users[${i}].token`, 2000);
-      if (looksSecret(token)) throw err(`dynamic.users[${i}].token looks like a real credential: use a test token your fixtures accept`);
+      // a test user's token is a credential by nature (often a JWT the fixtures accept), so it is not run through the
+      // secret detector; it is sent only to the app inside the sandbox and never stored with the results
       users.push({ name: str(u.name ?? `user${i + 1}`, `dynamic.users[${i}].name`, 40), token, params: params(u.params, `dynamic.users[${i}].params`) });
     }
   }
