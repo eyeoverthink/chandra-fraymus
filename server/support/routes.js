@@ -13,7 +13,21 @@ import { DEFAULT_POLICY } from './policy.js';
 import { parseContacts } from './scan-words.js';
 import { createSupportAgent } from './agent.js';
 import { createDesk } from './desk.js';
+import { pageVia } from '../mcp/auth.js';
+import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
 
+/** Round 22 review: desk tickets hold customer messages (possible PHI), so reading them takes the stricter gate the security findings
+ *  use (server/security/routes.js findingsReadProblem): a Bearer token of any scope, the local operator secret, or Chandra's own page
+ *  credentials. A tokenless loopback caller is refused. null when allowed, else the reason. */
+export function deskReadProblem(req) {
+  if (req.principal) return null;
+  const op = req.headers?.[OPERATOR_HEADER];
+  if (op != null && operatorSecretMatches(String(op))) return null;
+  const via = pageVia(req);
+  if (via === 'browser-page' || via === 'browser-page-unpaired') return null;
+  return via === 'cookie-only' ? "the page cookie alone is not enough: Chandra's page also sends X-Chandra-UI from the same origin" : 'no token, operator secret or page credentials';
+}
+const deskRead = (req, res, next) => { const why = deskReadProblem(req); if (why) return res.status(403).json({ error: `Support desk tickets need a Bearer token, the local operator secret, or Chandra's own page (${why}).` }); next(); };
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
 const int = (v, lo, hi, d) => Math.min(hi, Math.max(lo, parseInt(v, 10) || d));
 const str = (v, max) => String(v ?? '').slice(0, max);
@@ -85,12 +99,12 @@ export function installSupportRoutes(app, deps = {}) {
     const customer = b.customer && typeof b.customer === 'object' ? { id: b.customer.id } : null;
     res.json(await (await desk()).message({ customer, text: b.text, ticketId: b.ticketId ? str(b.ticketId, 40) : null }));
   }));
-  app.get('/api/support/desk/tickets/:id', route(async (req, res) => {
+  app.get('/api/support/desk/tickets/:id', deskRead, route(async (req, res) => {
     const t = (await desk()).ticket(str(req.params.id, 40), req.query.customerId != null ? str(req.query.customerId, 120) : null);
     if (!t) return res.status(404).json({ error: 'no such ticket' });
     res.json(t);
   }));
-  app.get('/api/support/desk/handoffs', route(async (req, res) => res.json({ tickets: (await desk()).handoffs({ limit: int(req.query.limit, 1, 500, 50) }) })));
+  app.get('/api/support/desk/handoffs', deskRead, route(async (req, res) => res.json({ tickets: (await desk()).handoffs({ limit: int(req.query.limit, 1, 500, 50) }) })));
   app.get('/api/support/actions', route(async (req, res) => { const s = await get(); res.json({ backend: s.backend?.name || null, actions: s.actions ? s.actions.list({ limit: int(req.query.limit, 1, 500, 50) }) : [] }); }));
   app.get('/api/support/actions/:id/verify', route(async (req, res) => { const s = await get(); if (!s.actions) return res.status(404).json({ error: 'no support backend configured' }); res.json(s.actions.verify(req.params.id)); }));
 }

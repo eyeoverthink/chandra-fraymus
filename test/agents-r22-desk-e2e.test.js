@@ -49,14 +49,37 @@ const chat = async (messages, opts = {}) => {
 };
 const deps = { db, chat, backend: store, embedder: null };
 fleet.addFleetTools(await createSupportFleetTools(deps));
-const app = express(); app.use(express.json());
+const { createToken, requireScopedApiAuth } = await import('../server/mcp/auth.js');
+const { uiCookieValue, UI_COOKIE, UI_HEADER, uiHeaderToken } = await import('../server/local-operator.js');
+const { LOCAL_ORIGINS } = await import('../server/config.js');
+const staffToken = createToken('local', 'r22-desk-test', ['read']).token;
+const adminToken = createToken('local', 'r22-desk-test', ['admin']).token;   // staff approving on the screen's API (an admin write)
+const app = express(); app.use('/api', requireScopedApiAuth()); app.use(express.json());
 installSupportRoutes(app, deps); installFleetRoutes(app);
 app.use((err, _req, res, _next) => res.status(err.status || 500).json({ error: err.message }));   // the app's JSON error handler
 const server = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
 after(() => new Promise(r => server.close(r)));
 const url = p => `http://127.0.0.1:${server.address().port}${p}`;
-const post = async (p, body) => { const r = await fetch(url(p), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() }; };
-const get = async p => { const r = await fetch(url(p)); return { status: r.status, body: await r.json() }; };
+const post = async (p, body) => { const r = await fetch(url(p), { method: 'POST', headers: { 'content-type': 'application/json', ...(p.startsWith('/api/fleet/approvals') ? { authorization: `Bearer ${adminToken}` } : {}) }, body: JSON.stringify(body) }); return { status: r.status, body: await r.json() }; };
+// staff reads carry a Bearer token (desk tickets hold customer messages: a tokenless loopback read is refused)
+const get = async (p, headers = { authorization: `Bearer ${staffToken}` }) => { const r = await fetch(url(p), { headers }); return { status: r.status, body: await r.json() }; };
+
+test('r22 desk e2e: reading tickets and hand-offs needs a token, the operator secret or the page: a tokenless loopback GET is refused', async () => {
+  const r = await say('hello, how long does shipping take?');
+  for (const p of [`/api/support/desk/tickets/${r.body.ticketId}?customerId=c1`, '/api/support/desk/handoffs']) {
+    const bare = await get(p, {});
+    assert.equal(bare.status, 403, p); assert.match(bare.body.error, /Bearer token, the local operator secret, or Chandra's own page/);
+    assert.equal((await get(p)).status, 200, `${p} with a token`);
+    const origin = url('');
+    LOCAL_ORIGINS.add(origin);
+    try {
+      const page = await get(p, { 'sec-fetch-site': 'same-origin', origin, cookie: `${UI_COOKIE}=${uiCookieValue()}`, [UI_HEADER]: uiHeaderToken() });
+      assert.equal(page.status, 200, `${p} with page credentials`);
+      const cookieOnly = await get(p, { cookie: `${UI_COOKIE}=${uiCookieValue()}` });
+      assert.equal(cookieOnly.status, 403, `${p} cookie only`);
+    } finally { LOCAL_ORIGINS.delete(origin); }
+  }
+});
 const refunds = () => store.snapshot().refunds;
 const say = (text, ticketId = null, id = 'c1') => post('/api/support/desk/messages', { customer: { id }, text, ...(ticketId ? { ticketId } : {}) });
 
