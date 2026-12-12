@@ -136,6 +136,8 @@ function failSafeLanguage(text) {
  *   contact                    what is known about the person: { customerCountry, phone, address }
  *   clinicCountry              the clinic / store's country (ISO-2) when the person's is not known
  *   clinical                   the agent is a clinical one: a request for medical advice gets the advice referral too
+ *   askAll                     round 26: ask the clinical judge about the line even when it is plain English with no clinical word
+ *                              (default: for a customer's or a relayed line)
  */
 // Round 24 (ruling 1): the guard lives at the lowest layer. The runtime's one user-message writer (runtime.js addMsg) and startRun
 // itself refuse a user line unless it carries a result made HERE (a WeakSet of the objects guardInbound returned), so no caller can
@@ -162,7 +164,7 @@ export async function guardInbound(args = {}) {
   GUARD_RESULTS.add(g);
   return g;
 }
-async function guardInboundRaw({ text = '', attachments = [], images = [], origin = 'customer', db = null, threadId = null, seal = null, contact = {}, clinicCountry = null, clinical = false, history = null } = {}) {
+async function guardInboundRaw({ text = '', attachments = [], images = [], origin = 'customer', db = null, threadId = null, seal = null, contact = {}, clinicCountry = null, clinical = false, history = null, askAll = null } = {}) {
   // 1. origin
   const o = tagOrigin(origin);
   const raw = String(text ?? '');
@@ -174,9 +176,9 @@ async function guardInboundRaw({ text = '', attachments = [], images = [], origi
   const triageText = [raw, partText].filter(Boolean).join('\n').slice(0, 20_000);
   let chk = { blocked: false, emergency: false, rule: null };
   if (triageText.trim()) {
-    // round 26 (ruling 1): the judge is asked about every customer, relayed or operator line where no rule fired (not about a
-    // model-written 'agent' task)
-    try { chk = await checkInboundWithJudge(triageText, { seal: s, history: history ?? threadHistory(db, threadId), askAll: o !== 'agent' }); }
+    // round 26 (ruling 1): the judge is asked about every guarded line (a customer's or a relayed one; the caller may also ask for it,
+    // e.g. an outside MCP client's line) where no rule fired, whatever its language
+    try { chk = await checkInboundWithJudge(triageText, { seal: s, history: history ?? threadHistory(db, threadId), askAll: askAll ?? GUARDED_ORIGINS.has(o) }); }
     catch (e) { console.error('[inbound] triage failed (fail safe: a person reads it):', e.message); chk = { blocked: false, emergency: false, rule: 'triage.error', error: true }; }
   }
   const emergency = !!(chk.blocked && chk.emergency);

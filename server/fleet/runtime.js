@@ -1697,7 +1697,10 @@ export async function startRun(userId, agentId, message, threadId, opts = {}) {
   const seal = threadSealFor(threadId, agent, subject);
   const g = await guardInbound({ text: typeof message === 'string' ? message : contentText(message), attachments: opts.attachments || [], images: opts.images || [], origin, db,
     threadId: threadId || null, seal, contact: { customerCountry: subj?.country ?? null, phone: subj?.phone ?? null, address: subj?.address ?? null },
-    clinicCountry: clinicCountry(agent), clinical: isClinical(agent) });
+    clinicCountry: clinicCountry(agent), clinical: isClinical(agent),
+    // round 26 (ruling 1): the clinical judge reads every customer or relayed line, and every line from an outside MCP client; an
+    // operator's own runs (the home screen, the scheduler, a learned route) keep the round-25 gate, so a routed run asks no model
+    askAll: GUARDED_ORIGINS.has(origin) || opts.route === 'mcp' });
   const { attachments: _a, images: _i, ...rest } = opts;
   const r = beginRun(userId, agentId, message, threadId, { ...rest, model }, g);
   recordInboundGuard(db, { route: opts.route || 'fleet', threadId: r.threadId, runId: r.runId }, g);
