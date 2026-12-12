@@ -274,13 +274,15 @@ test('the signed approvals export lets the CLI pass the clean app; a change to s
   await scanHttp(root, dana);
   const id = (await loadAs(dana, root)).entries.find(e => e.declared)?.declared.id;
   assert.equal((await approveAs(dana, { root, id, note: REASON })).status, 201);
+  // round 28: Dana and Sam are one administrator lineage; the second, independent approver signs in with Google
   assert.equal((await approveAs(sam, { root, id, note: REASON2 })).status, 201);
+  F.approvePublicEntry(root, { id, note: REASON2 }, { by: 'Gail Reviewer (gail@clinic.example)', via: 'google', google: { sub: 'g-gail', email: 'gail@clinic.example' }, googleNonce: F.issueSignoffNonce(F.publicEntryBinding(root, id)).nonce });
   const ex = await call('POST', '/api/security/findings/approvals/export', { token: dana, body: { root } });
   assert.equal(ex.status, 201, await ex.clone().text());
   const doc = await ex.json();
   assert.ok(doc.signature && doc.publicKeyHex && doc.body?.entries?.length, JSON.stringify(doc).slice(0, 300));
   const pe = doc.body.entries.find(e => e.kind === 'public-entry');
-  assert.ok(pe?.codeHash && pe.signers?.length === 2, JSON.stringify(pe));
+  assert.ok(pe?.codeHash && pe.signers?.length === 3 && pe.independent === true, JSON.stringify(pe));
   const file = join(SCRATCH, `approvals-${n}.json`);
   writeFileSync(file, JSON.stringify(doc));
   const key = doc.publicKeyHex;
@@ -307,10 +309,13 @@ test('accepted risks confirmed by two people are in the export and clear their f
   await scanHttp(v, dana);
   const crit = (await (await call('GET', `/api/security/findings?root=${encodeURIComponent(v)}`, { token: dana })).json()).findings.find(f => f.severity === 'critical');
   await call('POST', `/api/security/findings/${crit.fingerprint}/status`, { token: dana, body: { status: 'accepted_risk', note: RISK } });
-  assert.equal((await call('POST', `/api/security/findings/${crit.fingerprint}/status`, { token: sam, body: { status: 'accepted_risk', note: RISK + ' agreed' } })).status, 200);
+  // round 28: Sam is the same administrator lineage as Dana; the independent second person signs in with Google
+  const sameLineage = await call('POST', `/api/security/findings/${crit.fingerprint}/status`, { token: sam, body: { status: 'accepted_risk', note: RISK + ' agreed' } });
+  assert.equal((await sameLineage.json()).reviewState, 'one-lineage');
+  assert.equal(F.setFindingStatus(crit.fingerprint, { status: 'accepted_risk', note: RISK + ' agreed' }, { by: 'Gail Reviewer (gail@clinic.example)', via: 'google', google: { sub: 'g-gail5', email: 'gail@clinic.example' }, googleNonce: F.issueSignoffNonce(F.statusBinding(crit.fingerprint, 'accepted_risk')).nonce }).reviewState, 'confirmed');
   const doc = await (await call('POST', '/api/security/findings/approvals/export', { token: dana, body: { root: v } })).json();
   const ar = doc.body.entries.find(e => e.kind === 'accepted-risk');
-  assert.deepEqual(ar?.signers, ['Dana Ortiz 5', 'Sam Patel 5'], JSON.stringify(doc.body.entries));
+  assert.deepEqual(ar?.signers, ['Dana Ortiz 5', 'Gail Reviewer (gail@clinic.example)'], JSON.stringify(doc.body.entries));
   const file = join(SCRATCH, `approvals-${n}.json`); writeFileSync(file, JSON.stringify(doc));
   const before = cli(v, '--no-deps', '--fail-on', 'critical');
   assert.equal(before.status, 1);

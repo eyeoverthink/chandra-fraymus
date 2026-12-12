@@ -172,7 +172,12 @@ test('an admin mints tokens for named people over HTTP; a look-alike of an exist
   assert.ok(list.tokens.some(t => t.person === 'dr.lee'), 'the access list shows whom each token is for: ' + JSON.stringify(list.tokens.slice(0, 3)));
 });
 
-test('over HTTP only: two named admins approve the reset route, a third confirms, and access control reads no-gaps-found', async () => {
+// round 28: two people of this install are one administrator lineage; the second, independent person signs in with Google
+let gsub = 0;
+const googleApprove = (root, id, note) => F.approvePublicEntry(root, { id, note }, { by: `Reviewer ${++gsub} (r${gsub}@clinic.example)`, via: 'google', google: { sub: `g-r26-${gsub}`, email: `r${gsub}@clinic.example` }, googleNonce: F.issueSignoffNonce(F.publicEntryBinding(root, id)).nonce });
+const googleConfirm = (fp, status, note) => F.setFindingStatus(fp, { status, note }, { by: `Reviewer ${++gsub} (r${gsub}@clinic.example)`, via: 'google', google: { sub: `g-r26-${gsub}`, email: `r${gsub}@clinic.example` }, googleNonce: F.issueSignoffNonce(F.statusBinding(fp, status)).nonce });
+
+test('over HTTP: two named admins approve the reset route (one lineage), a Google-verified person makes it count, a third confirms, and access control reads no-gaps-found', async () => {
   const lee = await mintOk('dr.lee'), kim = await mintOk('dr.kim'), ann = await mintOk('nurse.ann');
   const root = clinic();
   await scanHttp(root, lee);
@@ -186,7 +191,10 @@ test('over HTTP only: two named admins approve the reset route, a third confirms
   const leeI = createToken('dr.Iee', TOKEN_NAME, ['admin']);
   const dup = await approveAs(leeI.token, { root, id, note: REASON2 });
   assert.equal(dup.status, 409, await dup.text());
-  assert.equal((await approveAs(kim, { root, id, note: REASON2 })).status, 201);
+  const k = await approveAs(kim, { root, id, note: REASON2 });
+  assert.equal(k.status, 201);
+  assert.equal((await k.json()).approved, false, 'dr.lee and dr.kim are one administrator lineage');
+  assert.equal(googleApprove(root, id, REASON2).approved, true);
   const v = await loadAs(ann, root);
   assert.equal(v.complete, true);
   const ok = await confirmAs(ann, M.confirmBody(root, NOTE, v.meta, v));
@@ -203,6 +211,8 @@ test('a handler change resets both approvals ("the route changed since approval"
   const id = (await loadAs(lee, root)).entries.find(e => e.declared)?.declared.id;
   assert.equal((await approveAs(lee, { root, id, note: REASON })).status, 201);
   assert.equal((await approveAs(kim, { root, id, note: REASON2 })).status, 201);
+  assert.equal(F.publicEntriesOf(root)[0].approved, false, 'one lineage');
+  googleApprove(root, id, REASON2);
   assert.equal(F.publicEntriesOf(root)[0].approved, true);
   // a rescan of the same code keeps the approvals
   await scanHttp(root, lee);
@@ -222,9 +232,9 @@ test('a handler change resets both approvals ("the route changed since approval"
   writeFileSync(join(root, 'app.js'), clinicApp());
   await scanHttp(root, lee);
   assert.equal(F.publicEntriesOf(root)[0].approved, false, 'a reset approval never revives');
-  // the same two people can approve the code as it now is
+  // people can approve the code as it now is
   assert.equal((await approveAs(lee, { root, id, note: REASON })).status, 201);
-  assert.equal((await approveAs(kim, { root, id, note: REASON2 })).status, 201);
+  googleApprove(root, id, REASON2);
   assert.equal(F.publicEntriesOf(root)[0].approved, true);
 });
 
@@ -233,7 +243,7 @@ test('a change to the middleware chain of the approved route resets the approval
   F.recordScan(root, scanRepo(root, OPTS), { by: 'r26-test' });
   const id = F.publicEntriesOf(root)[0].id;
   F.approvePublicEntry(root, { id, note: REASON }, { by: 'dr.lee' });
-  F.approvePublicEntry(root, { id, note: REASON2 }, { by: 'dr.kim' });
+  googleApprove(root, id, REASON2);
   assert.equal(F.publicEntriesOf(root)[0].approved, true);
   writeFileSync(join(root, 'app.js'), clinicApp({ chain: 'slowDown, ' }));
   F.recordScan(root, scanRepo(root, OPTS), { by: 'r26-test' });
@@ -249,7 +259,7 @@ test('a person\'s triage of a route finding is bound to the route\'s code: a han
   const f = F.listScanFindings({ root }).find(x => x.ruleId === 'express/missing-auth' && x.present);
   assert.ok(f, 'the undeclared reset route is a missing-auth finding');
   F.setFindingStatus(f.fingerprint, { status: 'accepted_risk', note: REASON }, { by: 'dr.lee' });
-  F.setFindingStatus(f.fingerprint, { status: 'accepted_risk', note: REASON2 }, { by: 'dr.kim' });
+  googleConfirm(f.fingerprint, 'accepted_risk', REASON2);
   assert.equal(F.getScanFinding(f.fingerprint).reviewState, 'confirmed');
   F.recordScan(root, scanRepo(root, OPTS), { by: 'r26-test' });
   assert.equal(F.getScanFinding(f.fingerprint).status, 'accepted_risk', 'the same code keeps the decision');
