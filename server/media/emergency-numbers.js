@@ -73,6 +73,17 @@ export const DIAL_CODES = {
   EC: '593', VE: '58', UY: '598', CR: '506', PA: '507', DO: '1', GT: '502', BO: '591', MN: '976',
 };
 
+// Round 21 review: how sure the table is, as data (it was only the UNCERTAIN note in the header). Every entry is
+// 'confirmed' except these, whose source could not be confirmed (regional, recently changed, or a roll-out still under
+// way). A site whose emergency number comes from one of them cannot publish until the owner confirms it in the CMS.
+export const UNCERTAIN_EMERGENCY = new Set(['TZ', 'EG', 'TN', 'CO', 'PK', 'IQ', 'DZ', 'ET', 'VE', 'BO', 'GT', 'AL', 'BA', 'ME', 'MK', 'MN']);
+/** 'confirmed' | 'uncertain' for a country in the table, null for one it does not know. */
+export function emergencyConfidence(country) {
+  const c = String(country || '').toUpperCase().trim();
+  if (!EMERGENCY_NUMBERS[c]) return null;
+  return UNCERTAIN_EMERGENCY.has(c) ? 'uncertain' : 'confirmed';
+}
+
 /** The numbers for one country, or null when the table does not know it. */
 export function emergencyNumbersFor(country) {
   const c = String(country || '').toUpperCase().trim();
@@ -207,5 +218,7 @@ export function checkEmergencyNumber(given, countries, { override = false } = {}
   const wrongFor = codes.filter(c => !tokens.some(t => accepted(c).includes(t)));
   const unlisted = codes.length ? tokens.filter(t => !listed.has(t)) : [];
   const mismatch = wrongFor.length > 0 || unlisted.length > 0;
-  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, badFormat, wrongCountryCode, dialCodes: Object.fromEntries(codes.map(c => [c, DIAL_CODES[c]]).filter(([, d]) => d)), override: override === true, blocked: badFormat || wrongCountryCode.length > 0 || (override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0)) };
+  // round 21 review: a number the table gives for a country whose entry is uncertain waits for the owner's word too
+  const uncertain = codes.filter(c => UNCERTAIN_EMERGENCY.has(c) && tokens.some(t => accepted(c).includes(t)));
+  return { given: text, expected, mismatch, wrongFor, unlisted, unresolved, unknown, uncertain, badFormat, wrongCountryCode, dialCodes: Object.fromEntries(codes.map(c => [c, DIAL_CODES[c]]).filter(([, d]) => d)), override: override === true, blocked: badFormat || wrongCountryCode.length > 0 || (override !== true && (mismatch || unresolved.length > 0 || unknown.length > 0 || uncertain.length > 0)) };
 }

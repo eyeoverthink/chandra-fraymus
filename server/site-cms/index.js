@@ -193,7 +193,7 @@ function reviewList(slug) {
   const englishNow = englishForNowOf(base), hidden = hiddenLocalesOf(spec);
   for (const r of out) if ((r.kind === 'translate' || r.kind === 'ui') && englishNow.has(String(r.locale || /\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$/.exec(r.path || '')?.[1] || '').toLowerCase())) r.blocking = false;
   const emp = problems.filter(p => p.kind === 'emergency');
-  if (emp.length) out.push({ collection: 'site', id: slug, path: 'emergency', kind: 'emergency', given: emp[0].given, reasons: emp.map(p => p.reason), canConfirm: emp.every(p => p.reason === 'unchecked' || p.reason === 'mismatch'), message: emp.map(p => p.message).join(' ') });
+  if (emp.length) out.push({ collection: 'site', id: slug, path: 'emergency', kind: 'emergency', given: emp[0].given, reasons: emp.map(p => p.reason), canConfirm: emp.every(p => p.reason === 'unchecked' || p.reason === 'mismatch' || p.reason === 'uncertain'), message: emp.map(p => p.message).join(' ') });
   for (const p of problems.filter(x => x.kind === 'formUrl')) out.push({ collection: 'site', id: slug, path: p.field, kind: 'formUrl', field: p.field, url: p.url, message: p.message });
   for (const p of problems.filter(x => x.kind === 'claim')) out.push({ collection: 'site', id: slug, path: p.path, kind: 'claim', key: p.key, message: p.message });
   for (const c of COLLECTIONS) for (const it of items(slug, c)) for (const f of bidiFields(it.data)) out.push({ collection: c, id: it.id, path: f.path, kind: 'bidi', message: bidiMessage(f) });
