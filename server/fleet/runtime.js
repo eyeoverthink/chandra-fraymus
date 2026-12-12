@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { routeFor, recordDecision, settleRun, resultFailed, skillReply } from './owned-routes-service.js';
 import { watch, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -327,6 +327,28 @@ function unsealSendFields(args, seal) {
 const sendFieldsSealed = args => { const walk = (v, inKey = false, depth = 0) => typeof v === 'string' ? inKey && PLACEHOLDER_RE.test(v)
   : Array.isArray(v) ? v.some(x => walk(x, inKey, depth + 1))
   : v && typeof v === 'object' && depth < 6 ? Object.entries(v).some(([k, x]) => walk(x, inKey || unsealKey(k), depth + 1)) : false; return walk(args); };
+// ── Round 20 (r20-agent.md §D, ruling 5): a cap on pending money approvals ─────────────────────────────────────────────────
+export const APPROVAL_CAP_THREAD = 5, APPROVAL_CAP_SUBJECT = 20;
+/** null when the money call may be queued, else { scope, pending, cap, message, subjectSha }. Non-money tools are never capped. */
+export function moneyApprovalCapped(toolName, ctx = {}) {
+  if (approvalTtlKind(toolName) !== 'money') return null;
+  try {
+    if (ctx.threadId) {
+      const n = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE thread_id = ? AND status = 'pending'").get(ctx.threadId).n;
+      if (n >= APPROVAL_CAP_THREAD) return { scope: 'thread', pending: n, cap: APPROVAL_CAP_THREAD, subjectSha: null,
+        message: `not queued: this conversation already has ${n} money actions waiting for a person (the limit is ${APPROVAL_CAP_THREAD}). Tell the customer a person will review the waiting requests first; do not ask again.` };
+    }
+    const subjectId = subjectIdFor(ctx.runId);
+    if (subjectId) {
+      ensureApprovalSubjectColumn();
+      const n = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE subject_id = ? AND status = 'pending'").get(subjectId).n;
+      if (n >= APPROVAL_CAP_SUBJECT) return { scope: 'subject', pending: n, cap: APPROVAL_CAP_SUBJECT, subjectSha: createHash('sha256').update(String(subjectId)).digest('hex').slice(0, 16),
+        message: `not queued: this customer already has ${n} money actions waiting for a person (the limit is ${APPROVAL_CAP_SUBJECT}). Tell the customer a person will review the waiting requests first; do not ask again.` };
+    }
+  } catch (e) { console.error('fleet: approval cap:', e.message); }
+  return null;
+}
+
 /** What a person approving this call is shown: the real recipient and body values when the run's seal is held. */
 export function approvalDisplayArgs(approvalId, argsJson) {
   let args; try { args = typeof argsJson === 'string' ? JSON.parse(argsJson || '{}') : (argsJson || {}); } catch { return argsJson; }
@@ -360,7 +382,7 @@ export function approvalCard(a, args, { approvedBy = null } = {}) {
   const tool = findTool(a?.tool);
   const customerText = latestCustomerText(a?.thread_id), customerTurns = latestCustomerTurns(a?.thread_id);
   let card = null;
-  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText, customerTurns, agentTexts: threadAgentTexts(a?.thread_id), approvedBy, cardCreatedAt: Number(a?.created_at) || null }); } catch (e) { console.error('fleet: approval card:', e.message); } }
+  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText, customerTurns, agentTexts: threadAgentTexts(a?.thread_id), approvedBy, cardCreatedAt: Number(a?.created_at) || null, threadId: a?.thread_id || null, runId: a?.run_id || null }); } catch (e) { console.error('fleet: approval card:', e.message); } }
   const modelText = card?.modelText || Object.entries(args && typeof args === 'object' ? args : {})
     .filter(([k, v]) => MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim())
     .map(([k, v]) => ({ field: k, text: v.slice(0, 600), untrusted: true, label: MODEL_TEXT_LABEL }));
@@ -968,6 +990,16 @@ async function executeTool(toolName, args, ctx) {
   }
 
   if (callNeedsApproval(ctx.agent, tool, args || {}, ctx.runId)) {
+    // round 20 (ruling 5): a money action is not queued past APPROVAL_CAP_THREAD pending cards on one thread or
+    // APPROVAL_CAP_SUBJECT on one customer subject: it is refused with a plain message and an audit entry
+    const capped = moneyApprovalCapped(toolName, ctx);
+    if (capped) {
+      try { ledger.record('fleet.approval_queue_refused', { tool: toolName, runId: ctx.runId, threadId: ctx.threadId || null, subjectSha: capped.subjectSha, scope: capped.scope, pending: capped.pending, cap: capped.cap }, 'fleet'); } catch (_) {}
+      const sealed = sealRefusal(toolName, capped.message);
+      persistEvidence(ctx.runId, ctx.step || 0, sealed);
+      noteToolCall(ctx.runId, { tool: toolName, args, refused: `approval queue full (${capped.scope})`, agentId: ctx.agent?.id });
+      return sealed;
+    }
     const approvalId = randomUUID();
     // the run's seal is held for this approval (in memory only), so a person's yes can send the real recipient and body
     const runSeal = runSeals.get(ctx.runId);
@@ -1829,7 +1861,7 @@ function expireApproval(a, ttl, userId, auth) {
 // thread before the agent continues. A rejection is written into the thread too, so the agent can
 // say what did not happen instead of the run ending silently.
 // `auth` (optional): { via, tokenId } of the bearer token that decided it; recorded in the signed receipt.
-export async function decideApproval(userId, approvalId, approve, auth = null, { confirmAmount = null } = {}) {
+export async function decideApproval(userId, approvalId, approve, auth = null, { confirmAmount = null, confirmCurrency = null } = {}) {
   ensureApprovalSubjectColumn();
   // Approvals raised by autonomous runs (goal executor, daemon) are stored under user 'system'. The person running
   // Chandra decides those too: until 2026-12-04 the home screen's Approve sent no user, the lookup used 'local' only,
@@ -1843,7 +1875,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
   const ttl = approve ? approvalTtlMs(a.tool, a.run_id) : null;
   if (ttl && Number(a.created_at) > 0 && now() - Number(a.created_at) > ttl) return expireApproval(a, ttl, userId, auth);
   // round 19: a yes to a card that flags an amount mismatch counts only with that amount confirmed; the card stays pending
-  let confirmedAmount = null;
+  let confirmedAmount = null, confirmedCurrency = null, cardCurrencies = null;
   if (approve) {
     let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
     const card = approvalCard(a, cargs, { approvedBy: 'human' });
@@ -1860,6 +1892,16 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
           error: `held for a person: ${card.mismatchWhy || 'the customer did not state this'}; approve again with confirmAmount: ${want ?? 'the amount'} to run it` };
       }
       confirmedAmount = want;
+    }
+    // round 20 (ruling 2): an amount in another currency than the order's is cleared only on a card that showed both currencies,
+    // with the amount confirmed in the ORDER's currency (the converted amount); a confirmed number alone does not clear it
+    if (card.currencyConfirmRequired) {
+      const want = String(card.confirmCurrency || '').toUpperCase();
+      if (!want || String(confirmCurrency ?? '').trim().toUpperCase() !== want) {
+        return { ok: false, status: 'pending', executed: false, needsConfirmCurrency: true, card,
+          error: `held for a person: the customer named ${(card.currency?.foreign || []).join(', ') || 'another currency'} on an order in ${want || 'another currency'}. Nothing is converted automatically: set the amount to the converted ${want} amount, then approve with confirmAmount and confirmCurrency: ${want}` };
+      }
+      confirmedCurrency = want; cardCurrencies = Array.isArray(card.cardCurrencies) ? card.cardCurrencies : null;
     }
   }
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
@@ -1936,6 +1978,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null, {
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
       runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: boundCustomer,
       approvedBy: 'human', approvedByUserId: frameOwner, approvalId, customerText: latestCustomerText(a.thread_id), customerTurns: latestCustomerTurns(a.thread_id), agentTexts: threadAgentTexts(a.thread_id), cardCreatedAt: Number(a.created_at) || null, ...(confirmedAmount != null ? { confirmedAmount } : {}),
+      ...(confirmedCurrency ? { confirmedCurrency, cardCurrencies } : {}),
     })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {
