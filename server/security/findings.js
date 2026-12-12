@@ -51,6 +51,15 @@ db.exec(`CREATE TABLE IF NOT EXISTS scan_inventory_fetches (root TEXT NOT NULL, 
 // round 25 (ruling 3): approvals of entries declared public by design (two different named admins make one count)
 db.exec(`CREATE TABLE IF NOT EXISTS scan_public_entry_approvals (root TEXT NOT NULL, entry_id TEXT NOT NULL, by TEXT NOT NULL, by_canon TEXT NOT NULL, via TEXT,
   note TEXT, at INTEGER NOT NULL, PRIMARY KEY (root, entry_id, by_canon))`);
+// round 26 (ruling 2): an approval holds the code hash of the entries it was given for (resolved handler + middleware
+// chain); a rescan with a different hash moves it to the reset history with the reason, so it never revives
+try { db.exec('ALTER TABLE scan_public_entry_approvals ADD COLUMN bind TEXT'); } catch { /* already there */ }
+db.exec(`CREATE TABLE IF NOT EXISTS scan_public_entry_approval_resets (root TEXT NOT NULL, entry_id TEXT NOT NULL, by TEXT NOT NULL, by_canon TEXT NOT NULL, via TEXT,
+  note TEXT, at INTEGER NOT NULL, bind TEXT, reset_at INTEGER NOT NULL, reset_scan TEXT, reset_why TEXT NOT NULL)`);
+// round 26 (ruling 2): a person's triage of a route finding is bound to that route's code too (bind_hash: the entry's
+// hash in the last scan; status_bind: the hash when the person decided)
+for (const col of ['bind_hash TEXT', 'status_bind TEXT']) { try { db.exec(`ALTER TABLE scan_findings ADD COLUMN ${col}`); } catch { /* already there */ } }
+export const ROUTE_CHANGED = 'the route changed since approval';
 // a critical/high buried by one person before this rule existed goes back to "pending second review" (still counted)
 db.exec(`UPDATE scan_findings SET review_state = 'pending' WHERE review_state IS NULL AND status IN ('false_positive', 'accepted_risk')
   AND (severity IN ('critical', 'high') OR original_severity IN ('critical', 'high'))`);
@@ -207,6 +216,8 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
     const skipped = Array.isArray(result.skipped) ? result.skipped : [];
     db.prepare('UPDATE scan_runs SET skipped_count = ?, skipped_list = ?, skipped_by_reason = ?, coverage = ? WHERE id = ?').run(result.stats?.filesSkipped?.total ?? skipped.length,
       JSON.stringify(skipped.slice(0, 2000).map(x => ({ file: x.file, reason: x.reason }))), JSON.stringify(result.stats?.filesSkipped?.byReason || {}), result.coverage ? JSON.stringify(result.coverage) : null, id);
+    // round 26 (ruling 2): the code hash of the route each finding sits on (its resolved handler and middleware chain)
+    const bindAt = new Map(); for (const e of result.coverage?.auth?.entries || []) if (e.bind) bindAt.set(`${e.file}:${e.line}`, e.bind);
     const items = [...all].sort((a, b) => String(a.file).localeCompare(String(b.file)) || (a.line || 0) - (b.line || 0));
     const occ = new Map();
     for (const f of items) {
@@ -218,15 +229,25 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
       const isLikely = f.tier === LIKELY_SAFE; if (isLikely) likely++;
       const tier = isLikely ? LIKELY_SAFE : null, reason = isLikely ? String(f.likelySafeBecause || '') : null, orig = f.originalSeverity || f.severity || 'medium';
       const snippet = safeSnippet(f.ruleId, f.snippet);
-      const old = db.prepare('SELECT status FROM scan_findings WHERE fingerprint = ?').get(fp);
+      const old = db.prepare('SELECT status, status_bind FROM scan_findings WHERE fingerprint = ?').get(fp);
+      const bind = bindAt.get(`${f.file}:${f.line}`) ?? null;
       if (!old) {
         db.prepare(`INSERT INTO scan_findings (fingerprint, root, rule_id, severity, file, line, message, snippet, first_seen, last_seen, last_run_id, present, status, tier, tier_reason, original_severity, sink_key, sink_site, sink_shape)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'open', ?, ?, ?, ?, ?, ?)`).run(fp, rootN, f.ruleId, f.severity || 'medium', f.file, f.line, String(f.message || '').slice(0, 500), snippet, at, at, id, tier, reason, orig, f.sinkKey ?? null, f.sinkSite ?? null, f.sinkShape ?? null);
+        db.prepare('UPDATE scan_findings SET bind_hash = ? WHERE fingerprint = ?').run(bind, fp);
         event(fp, null, 'open', isLikely ? `found by scan ${id}; likely safe: ${reason}` : `found by scan ${id}`, 'scanner', null, at);
         continue;
       }
       db.prepare('UPDATE scan_findings SET severity = ?, line = ?, message = ?, snippet = ?, last_seen = ?, last_run_id = ?, present = 1, tier = ?, tier_reason = ?, original_severity = ?, sink_key = ?, sink_site = ?, sink_shape = ? WHERE fingerprint = ?')
         .run(f.severity || 'medium', f.line, String(f.message || '').slice(0, 500), snippet, at, id, tier, reason, orig, f.sinkKey ?? null, f.sinkSite ?? null, f.sinkShape ?? null, fp);
+      db.prepare('UPDATE scan_findings SET bind_hash = ? WHERE fingerprint = ?').run(bind, fp);
+      // round 26 (ruling 2): a person's decision on a route finding is for that route's code: a different handler or
+      // middleware chain reopens it
+      if (BURY.has(old.status) && old.status_bind && bind && old.status_bind !== bind) {
+        db.prepare("UPDATE scan_findings SET status = 'open', status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ?, review_state = NULL, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL, status_bind = NULL WHERE fingerprint = ?").run(`${ROUTE_CHANGED} (scan ${id})`, at, fp);
+        event(fp, old.status, 'open', `${ROUTE_CHANGED}: scan ${id} saw a different resolved handler or middleware chain on this route, so the earlier decision no longer counts`, 'scanner', null, at);
+        continue;
+      }
       if (old.status === 'fixed') {
         db.prepare("UPDATE scan_findings SET status = 'open', status_note = ?, status_by = 'scanner', status_via = NULL, status_at = ?, review_state = NULL WHERE fingerprint = ?").run(`still present in scan ${id}`, at, fp);
         event(fp, 'fixed', 'open', `marked fixed, but scan ${id} still finds it`, 'scanner', null, at);
@@ -269,6 +290,7 @@ export function recordScan(root, result, { by = 'scanner', via = null, at = now(
     // round 21 (ruling 1): a scan of different code resets the inventory confirmation (a scan without a code hash, from
     // an older scanner, cannot show the code is the same, so it resets it too)
     // round 22 (ruling 2): so does a scan with another inventory or other scan options (an exclude list, budgets)
+    if (result.coverage) resetStaleApprovals(rootN, result.coverage, id, at);
     const hash = result.coverage?.codeHash || null;
     const invHash = result.coverage?.inventoryHash || null, optHash = result.coverage?.optionsHash || null;
     for (const c of db.prepare('SELECT id, code_hash, inventory_hash, options_hash FROM scan_inventory_confirmations WHERE root = ? AND reset_at IS NULL').all(rootN)) {
@@ -315,7 +337,7 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
   const s = String(status || '');
   if (!STATUS_IDS.includes(s)) throw err(`status must be one of ${STATUS_IDS.join(', ')}`);
   if (note != null && String(note).length > MAX_NOTE) throw err(`the reason is too long (at most ${MAX_NOTE} characters)`);
-  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by, present FROM scan_findings WHERE fingerprint = ?').get(String(fp));
+  const cur = db.prepare('SELECT status, severity, original_severity, review_state, status_by, present, bind_hash FROM scan_findings WHERE fingerprint = ?').get(String(fp));
   if (!cur) throw err('no such finding', 404);
   const n = note == null ? '' : String(note).trim();
   // round 19: "not present only because a sanitizer was added" needs the two-admin path at any severity
@@ -338,8 +360,8 @@ export function setFindingStatus(fp, { status, note = null } = {}, { by, via = n
     }
     if (needsSecond && cur.status === s && cur.review_state === 'confirmed') { event(String(fp), cur.status, s, `note added: ${n}`, who, via, at); return; }
     const review = needsSecond ? 'pending' : null;
-    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ?, review_state = ?, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL WHERE fingerprint = ?')
-      .run(s, n || null, who, via, at, review, String(fp));
+    db.prepare('UPDATE scan_findings SET status = ?, status_note = ?, status_by = ?, status_via = ?, status_at = ?, review_state = ?, confirmed_by = NULL, confirmed_via = NULL, confirmed_at = NULL, confirm_note = NULL, status_bind = ? WHERE fingerprint = ?')
+      .run(s, n || null, who, via, at, review, cur.bind_hash ?? null, String(fp));
     event(String(fp), cur.status, s, needsSecond ? `${n} (${PENDING_LABEL}: ${s === 'fixed' ? 'a rescan that covers the file, or ' : ''}a different named admin must confirm before it leaves the open count)` : (n || null), who, via, at);
   })();
   return { ...getScanFinding(fp), previous: cur.status };
@@ -391,26 +413,63 @@ export function scanInventory(root) {
 }
 
 // ── round 25 (ruling 3): entries declared public by design, approved by two different named admins ─────────────────
-/** id -> [names that approved it], one name per canonical principal. */
-export function publicEntryApprovals(root) {
+const lastCoverage = (root) => { const run = lastRunRow(root); return run?.coverage ? JSON.parse(run.coverage) : null; };
+/**
+ * id -> [names that approved it], one name per canonical principal. Round 26 (ruling 2): only approvals given for the
+ * code the last scan saw count (the declaration's `bind`, the hash of its entries' resolved handlers and middleware
+ * chains); a rescan of different code moves the others to the reset history (recordScan).
+ */
+export function publicEntryApprovals(root, cov = undefined) {
+  const c = cov === undefined ? lastCoverage(root) : cov;
+  const binds = new Map((c?.publicEntries || []).map(d => [d.id, d.bind ?? null]));
   const out = new Map();
-  for (const r of db.prepare('SELECT entry_id, by FROM scan_public_entry_approvals WHERE root = ? ORDER BY at, rowid').all(normRoot(root))) {
+  for (const r of db.prepare('SELECT entry_id, by, bind FROM scan_public_entry_approvals WHERE root = ? ORDER BY at, rowid').all(normRoot(root))) {
+    if (!binds.has(r.entry_id) || (r.bind ?? null) !== binds.get(r.entry_id)) continue;
     if (!out.has(r.entry_id)) out.set(r.entry_id, []);
     out.get(r.entry_id).push(r.by);
   }
   return out;
 }
+/** Round 26 (ruling 2): the newest reset of an entry's approvals: { by, at, why } or null. */
+function lastReset(root, id) {
+  const r = db.prepare('SELECT by, reset_at, reset_why FROM scan_public_entry_approval_resets WHERE root = ? AND entry_id = ? ORDER BY reset_at DESC, rowid DESC LIMIT 1').get(normRoot(root), id);
+  return r ? { by: r.by, at: r.reset_at, why: r.reset_why } : null;
+}
 /** The declarations of the last scan with who approved each and whether it counts (two different named admins). */
 export function publicEntriesOf(root, cov = null) {
-  const c = cov || (() => { const run = lastRunRow(root); return run?.coverage ? JSON.parse(run.coverage) : null; })();
-  const ap = publicEntryApprovals(root);
-  return (c?.publicEntries || []).map(d => ({ ...d, approvedBy: ap.get(d.id) || [], approved: (ap.get(d.id) || []).length >= 2 }));
+  const c = cov || lastCoverage(root);
+  const ap = publicEntryApprovals(root, c);
+  return (c?.publicEntries || []).map(d => {
+    const by = ap.get(d.id) || [];
+    const approved = by.length >= 2;
+    const reset = approved ? null : lastReset(root, d.id);
+    return { ...d, approvedBy: by, approved, ...(reset ? { reset, resetWhy: reset.why } : {}) };
+  });
+}
+/**
+ * Round 26 (ruling 2): after a scan, approvals given for other code than this scan saw (a different resolved handler or
+ * middleware chain, or the declaration no longer covers an entry) are reset: moved to the history with the reason.
+ */
+function resetStaleApprovals(rootN, cov, scanId, at) {
+  const binds = new Map((cov?.publicEntries || []).map(d => [d.id, d.bind ?? null]));
+  for (const r of db.prepare('SELECT rowid AS rid, * FROM scan_public_entry_approvals WHERE root = ?').all(rootN)) {
+    const now0 = binds.has(r.entry_id) ? binds.get(r.entry_id) : undefined;
+    if (now0 !== undefined && now0 !== null && (r.bind ?? null) === now0) continue;
+    if (now0 === undefined && !binds.size && !cov) continue;
+    const why = now0 === undefined ? `${ROUTE_CHANGED}: scan ${scanId} no longer has this declaration`
+      : now0 === null ? `${ROUTE_CHANGED}: in scan ${scanId} the declaration covers no entry point`
+      : `${ROUTE_CHANGED}: scan ${scanId} saw a different resolved handler or middleware chain (code ${String(now0).slice(0, 12)} instead of ${String(r.bind || 'not recorded').slice(0, 12)}), so ${r.by}'s approval no longer counts`;
+    db.prepare('INSERT INTO scan_public_entry_approval_resets (root, entry_id, by, by_canon, via, note, at, bind, reset_at, reset_scan, reset_why) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(rootN, r.entry_id, r.by, r.by_canon, r.via, r.note, r.at, r.bind ?? null, at, scanId, why);
+    db.prepare('DELETE FROM scan_public_entry_approvals WHERE rowid = ?').run(r.rid);
+  }
 }
 /**
  * An admin approves an entry the scan root declares public by design (.chandra-security.json publicEntries). It counts
  * only when two different NAMED admins approved the same declaration (the two-admin rule of a buried critical): the
- * shared local identity is refused (403), the same person again, by any spelling, is refused (409), and a reason of at
- * least 20 real characters is required (400). The declaration must be in the last scan (404 otherwise).
+ * shared local identity is refused (403), the same person again, by any spelling (the same confusable skeleton), is
+ * refused (409), and a reason of at least 20 real characters is required (400). The declaration must be in the last
+ * scan (404 otherwise). Round 26 (ruling 2): the approval is for the code the last scan saw (its `bind`).
  */
 export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at = now() } = {}) {
   const rp = reasonProblem(note);
@@ -420,11 +479,12 @@ export function approvePublicEntry(root, { id, note } = {}, { by, via = null, at
   if (!isNamedPrincipal(by)) throw err(`approving a public entry needs a NAMED admin: "${String(by).slice(0, 60)}" is the shared local identity (the page, the operator secret and default tokens are all one principal)`, 403);
   const decl = publicEntriesOf(root).find(d => d.id === String(id || ''));
   if (!decl) throw err('the last scan of this folder has no such public-entry declaration: rescan after editing .chandra-security.json', 404);
+  if (!decl.bind) throw err(`${decl.method} ${decl.path} is declared public, but the last scan found no entry point it covers: there is nothing to approve`, 409);
   const canon = canonicalPrincipal(by);
-  const prior = db.prepare('SELECT by FROM scan_public_entry_approvals WHERE root = ? AND entry_id = ? AND by_canon = ?').get(normRoot(root), decl.id, canon);
+  const prior = db.prepare('SELECT by FROM scan_public_entry_approvals WHERE root = ? AND entry_id = ?').all(normRoot(root), decl.id).find(r => canonicalPrincipal(r.by) === canon);
   if (prior) throw err(`${String(by).slice(0, 60)} (the same person as ${prior.by}) already approved ${decl.method} ${decl.path}: a second, different named admin must approve it`, 409);
   const who = String(by).normalize('NFKC').trim().slice(0, 120);
-  db.prepare('INSERT INTO scan_public_entry_approvals (root, entry_id, by, by_canon, via, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(normRoot(root), decl.id, who, canon, via == null ? null : String(via).slice(0, 60), String(note).trim(), at);
+  db.prepare('INSERT INTO scan_public_entry_approvals (root, entry_id, by, by_canon, via, note, at, bind) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(normRoot(root), decl.id, who, canon, via == null ? null : String(via).slice(0, 60), String(note).trim(), at, decl.bind);
   return publicEntriesOf(root).find(d => d.id === decl.id);
 }
 
