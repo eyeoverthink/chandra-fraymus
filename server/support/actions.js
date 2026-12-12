@@ -305,7 +305,23 @@ export function moneyCard(action, args, turns, remaining = null, agentTexts = []
   const cur = g.currency?.order || null, curShown = cur || 'USD (assumed: no currency on the order)';
   const named = g.currency?.stated?.length ? g.currency.stated.join(' / ') : `${cur || 'USD'} (no currency named; the order's)`;
   const proposed = action === 'refund' ? (args?.amount ?? null) : null;
-  return {
+  // round 22 (ruling 2): a desk card says what the customer's amount is. 'unclear' and 'foreign' are never read as the whole order:
+  // staff type the amount (for 'foreign', the amount converted to the order's currency, with the currency), and only that runs
+  const desk = args?.desk && typeof args.desk === 'object' ? args.desk : null;
+  const deskState = action === 'refund' && desk && ['unclear', 'foreign'].includes(desk.amountState) && proposed == null ? desk.amountState : null;
+  const wrote = Array.isArray(desk?.customerWrote) ? desk.customerWrote.slice(-3).map(x => String(x).slice(0, 200)) : [];
+  const deskFields = !deskState ? {} : deskState === 'unclear' ? {
+    proposedText: `unclear: the customer's amount could not be read${wrote.length ? ` (they wrote: ${wrote.map(w => `"${w}"`).join(' / ')})` : ''}. Type the amount to refund, in ${cur || 'USD'}`,
+    amountState: 'unclear', amountFromStaff: true, confirmAmountRequired: true, confirmAmount: null,
+  } : {
+    proposedText: `the customer asked for ${fix2(desk.customerAmount)} ${String(desk.customerCurrency || '?').toUpperCase()}; the order is in ${cur || 'USD'}. Type the amount converted to ${cur || 'USD'} and confirm the currency`,
+    amountState: 'foreign', amountFromStaff: true, confirmAmountRequired: true, confirmAmount: null,
+    currencyConfirmRequired: true, confirmCurrency: cur || 'USD',
+    cardCurrencies: [...new Set([...(g.currency?.mustShow || []), String(desk.customerCurrency || '').toUpperCase(), cur || 'USD'].filter(Boolean))],
+    customerAmount: desk.customerAmount ?? null, customerCurrency: desk.customerCurrency ?? null,
+  };
+  return { ...moneyCardBody(), ...deskFields, ...(desk ? { amountState: deskFields.amountState || desk.amountState || (proposed != null ? 'stated' : 'whole'), customerWrote: wrote } : {}) };
+  function moneyCardBody() { return {
     customerTurns: g.shown,
     customerTurnsTrimmed: g.shownTrimmed || 0,
     orderCurrency: curShown,
@@ -330,7 +346,7 @@ export function moneyCard(action, args, turns, remaining = null, agentTexts = []
     modelText: modelTextOf(args),
     // round 21 follow-up (gap C): window, totals, caps with the room left and the order's status, from the store and policy
     policyFacts: facts,
-  };
+  }; }
 }
 /** Back-compatible: the refund card from one customer text or a list of turns. */
 export function refundCard(args, customerText) { return moneyCard('refund', args, Array.isArray(customerText) ? customerText : customerText == null ? [] : [customerText]); }
