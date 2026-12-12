@@ -467,6 +467,8 @@ export function selectWsProtocol(protocols) {
  * The MCP tool table in server/mcp/server.js uses the same split (approvals, agents, MCP servers, automations = admin).
  */
 export const ADMIN_API_ROUTES = [
+  // r11 D6: triaging a scan finding (accepting a risk, calling it false) and starting a scan of a host folder
+  /^\/api\/security\/findings(\/|$)/i,
   // approvals: a human's yes runs a held tool call
   /^\/api\/fleet\/approvals(\/|$)/i,
   /^\/api\/fraymus-os\/approvals(\/|$)/i,
