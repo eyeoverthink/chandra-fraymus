@@ -62,7 +62,11 @@ test('detectLanguage on short support messages in six languages', () => {
 });
 
 test('an unsure detection asks the model once and accepts only a supported language', async () => {
-  const ok = await detectLanguageWithModel('ORD-1042 ???', { chat: async () => '{"lang":"de"}' });
+  // round 23 (ruling 4): with no lead at all the reply is English; the model may settle a near tie only in the language the rules
+  // already lean to (it never picks a third language)
+  const none = await detectLanguageWithModel('ORD-1042 ???', { chat: async () => '{"lang":"de"}' });
+  assert.equal(none.lang, 'en');
+  const ok = await detectLanguageWithModel('ORD-1042 bitte ???', { chat: async () => '{"lang":"de"}' });
   assert.equal(ok.lang, 'de'); assert.equal(ok.by, 'model');
   const bad = await detectLanguageWithModel('ORD-1042 ???', { chat: async () => '{"lang":"klingon"}' });
   assert.equal(bad.by, 'rules');

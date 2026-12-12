@@ -13,16 +13,28 @@
  *     withdraws its queued approval; a changed card is queued again with the new words.
  *   - Fail closed: if the desk throws (the model pool is down, a store read fails, queueing fails), the message goes to a person:
  *     the ticket is marked needs_person, the customer is told a person will answer, and nothing runs.
+ *
+ * Round 23 (ruling 1): every customer message goes through the ONE inbound pipeline the fleet uses (server/fleet/inbound.js
+ * guardInbound: origin, emergency triage, PHI sealing of text and attachments, language) before anything else; the desk never
+ * handles a message without it. Only sealed text is stored (messages, ticket state, approval cards, customer memory) and the agent
+ * reads the sealed text. An emergency turn (ruling 2) gets the emergency reply, the ticket is flagged 'emergency' and goes first in
+ * the hand-off list with a staff alert, and nothing else runs that turn. Attachments (ruling 3) are sealed and kept; one the seal
+ * cannot read is said plainly.
  */
 import { randomUUID } from 'node:crypto';
-import { say } from './language.js';
+import { say, LANGS } from './language.js';
+import { guardInbound, recordInboundGuard, createInboundSeal } from '../fleet/inbound.js';
 
 const now = () => Date.now();
 const str = (v, max) => String(v ?? '').slice(0, max);
 const TOOL_FOR = { refund: 'support.refund', cancel: 'support.cancel_order' };
+const HELD = new Set(['needs_person', 'emergency']);
 
-export function createDesk({ db, agent, fleet, userId = 'local' }) {
+export function createDesk({ db, agent, fleet, userId = 'local', clinicCountry = null }) {
   if (!db || !agent || !fleet) throw new Error('createDesk needs db, agent and fleet');
+  // one seal per ticket thread, in memory only, so a value keeps one placeholder for the whole conversation
+  const seals = new Map();
+  const sealOf = tid => { let s = seals.get(tid); if (!s) { s = createInboundSeal(); seals.set(tid, s); while (seals.size > 500) seals.delete(seals.keys().next().value); } return s; };
   db.exec(`CREATE TABLE IF NOT EXISTS support_desk_tickets (id TEXT PRIMARY KEY, customer_id TEXT NOT NULL, thread_id TEXT NOT NULL, run_id TEXT NOT NULL,
     state TEXT, queued TEXT, status TEXT NOT NULL DEFAULT 'open', note TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`);
   db.exec('CREATE INDEX IF NOT EXISTS idx_support_desk_thread ON support_desk_tickets(thread_id)');
@@ -33,7 +45,8 @@ export function createDesk({ db, agent, fleet, userId = 'local' }) {
   /** Hand a ticket to a person: nothing runs, the customer is told, staff see it in the hand-off list. */
   function handoff(t, why, lang = 'en') {
     const reply = say('human', lang);
-    t.status = 'needs_person'; t.note = str(why, 400);
+    if (t.status !== 'emergency') t.status = 'needs_person';
+    t.note = str(t.status === 'emergency' ? `emergency ticket; also: ${why}` : why, 400);
     try { save(t); fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply); } catch (e) { console.error('[desk] hand-off record:', e.message); }
     return { ticketId: t.id, threadId: t.thread_id, reply, outcome: 'handoff', lang, cards: [] };
   }
@@ -57,7 +70,8 @@ export function createDesk({ db, agent, fleet, userId = 'local' }) {
       const q = fleet.queueDeskApproval({ userId, threadId: t.thread_id, runId: t.run_id, tool: TOOL_FOR[action], args, subjectId: t.customer_id });
       if (q.refused) {
         t.queued[c.id] = { refused: true, at: now() };
-        t.status = 'needs_person'; t.note = str(`a card for ${c.orderId} was not queued: ${q.message}`, 400);
+        if (t.status !== 'emergency') t.status = 'needs_person';
+        t.note = str(`a card for ${c.orderId} was not queued: ${q.message}`, 400);
         out.push({ ...view(c), approvalId: null, refused: true });
       } else {
         t.queued[c.id] = { approvalId: q.approvalId, orderId: c.orderId, action, changedAt: c.changedAt ?? null, at: now() };
@@ -69,12 +83,17 @@ export function createDesk({ db, agent, fleet, userId = 'local' }) {
   const view = c => ({ cardId: c.id, orderId: c.orderId, action: c.action || 'refund', amount: c.amount ?? null, amountState: c.amountState || null, currency: c.currency || null,
     ...(c.amountState === 'foreign' ? { customerAmount: c.customerAmount, customerCurrency: c.customerCurrency } : {}), status: c.status });
 
-  /** One customer message. `customer`: { id } verified by the channel. Returns { ticketId, threadId, reply, outcome, lang, cards }. */
-  async function message({ customer, text, ticketId = null }) {
+  /**
+   * One customer message. `customer`: { id, country?, phone?, address? } verified by the channel (the country / phone / address only
+   * choose emergency numbers). `origin`: 'customer' (default) or 'relayed' (a phone relay: never authorises money). `attachments` /
+   * `images`: files the customer sent. Returns { ticketId, threadId, reply, outcome, lang, cards, emergency?, attachments? }.
+   */
+  async function message({ customer, text, ticketId = null, attachments = [], images = [], origin = 'customer' }) {
     const cid = customer && customer.id != null ? str(customer.id, 120).trim() : '';
     if (!cid) throw Object.assign(new Error('a verified customer is required: send { customer: { id }, text }'), { status: 400 });
     const body = str(text, 4000);
-    if (!body.trim()) throw Object.assign(new Error('send { customer: { id }, text }'), { status: 400 });
+    const files = (Array.isArray(attachments) ? attachments.length : 0) + (Array.isArray(images) ? images.length : 0);
+    if (!body.trim() && !files) throw Object.assign(new Error('send { customer: { id }, text }'), { status: 400 });
     let t = ticketId ? load(ticketId) : null;
     if (ticketId && (!t || t.customer_id !== cid)) throw Object.assign(new Error('no such ticket'), { status: 404 });
     if (!t) {
@@ -84,22 +103,55 @@ export function createDesk({ db, agent, fleet, userId = 'local' }) {
         .run(id, cid, threadId, runId, JSON.stringify({ ticketId: id }), '{}', 'open', now(), now());
       t = load(id);
     }
-    fleet.addDeskMessage(t.thread_id, t.run_id, 'user', body, 'customer');
     const lang0 = t.state?.lang || 'en';
+    // ruling 1: the shared inbound pipeline, before anything is stored, shown or handed to the agent
+    const contact = { customerCountry: customer.country ?? null, phone: customer.phone ?? null, address: customer.address ?? null };
+    let g;
+    try { g = await guardInbound({ text: body, attachments, images, origin, db, threadId: t.thread_id, seal: sealOf(t.thread_id), contact, clinicCountry: clinicCountry || process.env.CHANDRA_CLINIC_COUNTRY || null }); }
+    catch (e) {
+      console.error('[desk] the inbound guard failed, handed to a person:', e.message);
+      fleet.addDeskMessage(t.thread_id, t.run_id, 'user', '[a message the inbound guard could not process; it was not stored]', 'customer');
+      return handoff(t, `the inbound guard failed on this message (${str(e.message, 200)}); nothing ran and the text was not stored`, lang0);
+    }
+    recordInboundGuard(db, { route: 'desk', threadId: t.thread_id, runId: t.run_id }, g);
+    fleet.addDeskMessage(t.thread_id, t.run_id, 'user', g.sealedText || `[${g.attachmentCount} attachment(s)]`, g.origin);
+    if (LANGS.includes(g.lang) && !g.emergency) t.state = { ...(t.state || {}), lang: g.lang };
+
+    // ruling 2: an emergency turn gets the emergency reply, the ticket is flagged and handed to a person, nothing else runs
+    if (g.emergency) {
+      t.status = 'emergency';
+      t.note = str(`EMERGENCY (${g.rule || 'triage'}): the customer was given the emergency numbers; a person must contact them now. Nothing ran this turn.${g.attachmentCount ? ` The customer also sent ${g.attachmentCount} attachment(s).` : ''}`, 400);
+      save(t);
+      fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', g.reply);
+      try { fleet.raiseDeskEmergency?.({ threadId: t.thread_id, runId: t.run_id, rule: g.rule, lang: g.lang, ticketId: t.id }); } catch (e) { console.error('[desk] emergency alert:', e.message); }
+      return { ticketId: t.id, threadId: t.thread_id, reply: g.reply, outcome: 'emergency', emergency: true, lang: g.lang, cards: [] };
+    }
+
     let r;
-    try { r = await agent.handle({ customerId: cid, text: body, state: t.state || {}, ticketId: t.id }); }
-    catch (e) { console.error('[desk] the desk failed, handed to a person:', e.message); return handoff(t, `the desk failed on this message (${str(e.message, 200)}); nothing ran`, lang0); }
+    if (g.sealedText.trim()) {
+      try { r = await agent.handle({ customerId: cid, text: g.sealedText, state: t.state || {}, ticketId: t.id, origin: g.origin }); }
+      catch (e) { console.error('[desk] the desk failed, handed to a person:', e.message); return handoff(t, `the desk failed on this message (${str(e.message, 200)}); nothing ran`, t.state?.lang || lang0); }
+    } else r = { reply: '', outcome: 'attachment', lang: t.state?.lang || 'en', state: t.state, action: null };
     let cards;
     try { cards = syncCards(t, r); }
     catch (e) { console.error('[desk] queueing failed, handed to a person:', e.message); t.state = r.state || t.state; return handoff(t, `a held card could not be queued (${str(e.message, 200)}); nothing ran`, r.lang || lang0); }
     t.state = r.state || t.state;
     // an escalation with no card (a person was asked for, a cancel a person must check) is a hand-off too
-    if (r.outcome === 'escalated' && !cards.length) { t.status = 'needs_person'; t.note = str(r.action?.staffNote || 'the desk passed this to a person', 400); }
+    if (r.outcome === 'escalated' && !cards.length) { if (t.status !== 'emergency') t.status = 'needs_person'; t.note = str(r.action?.staffNote || 'the desk passed this to a person', 400); }
     else if (cards.some(c => c.refused)) { /* status set in syncCards */ }
-    else if (['refunded', 'cancelled', 'answered', 'status', 'withdrawn'].includes(r.outcome) && t.status !== 'needs_person') t.status = 'open';
+    else if (['refunded', 'cancelled', 'answered', 'status', 'withdrawn'].includes(r.outcome) && !HELD.has(t.status)) t.status = 'open';
+    // ruling 3: files are sealed and kept; staff see that a file came in, and the customer is told plainly when one could not be processed
+    let reply = r.reply;
+    if (g.attachmentCount) {
+      const l = LANGS.includes(r.lang) ? r.lang : 'en';
+      const extra = g.attachmentsFailed ? say('attachmentFailed', l) : say('attachmentsReceived', l);
+      reply = reply ? `${reply} ${extra}` : extra;
+      if (t.status !== 'emergency') t.status = 'needs_person';
+      t.note = str(`the customer sent ${g.attachmentCount} attachment(s)${g.attachmentsFailed ? `, ${g.attachmentsFailed} could not be processed (${g.attachmentNotes.filter(n => !n.sealed).map(n => `${n.type}: ${n.why}`).join('; ')})` : ' (sealed and kept)'}${t.note ? `; ${t.note}` : ''}`, 400);
+    }
     save(t);
-    fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', r.reply);
-    return { ticketId: t.id, threadId: t.thread_id, reply: r.reply, outcome: r.outcome, lang: r.lang, cards };
+    fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply);
+    return { ticketId: t.id, threadId: t.thread_id, reply, outcome: r.outcome, lang: r.lang, cards, ...(g.attachmentCount ? { attachments: { received: g.attachmentCount, failed: g.attachmentsFailed } } : {}) };
   }
 
   /** A person decided a desk card (the fleet runtime's hook): the ticket's state and the customer's next message follow. */
@@ -116,8 +168,8 @@ export function createDesk({ db, agent, fleet, userId = 'local' }) {
     if (cardId && t.queued[cardId]) t.queued[cardId] = { ...t.queued[cardId], decided: approved ? 'approved' : 'rejected', at: now() };
     let reply;
     if (approved && result?.executed) reply = result.action === 'cancel' ? say('cancelled', lang, { order: orderId }) : say('refunded', lang, { amount: Number(result.amount).toFixed(2), order: orderId });
-    else if (approved) { reply = say('stillWaiting', lang, { order: orderId }); t.status = 'needs_person'; t.note = str(`approved but not run: ${result?.error || (result?.reasons || []).join('; ') || 'unknown'}`, 400); }
-    else reply = say('refused', lang, { order: orderId, why: 'a team member reviewed it and did not approve it' });
+    else if (approved) { reply = say('stillWaiting', lang, { order: orderId }); if (t.status !== 'emergency') t.status = 'needs_person'; t.note = str(`approved but not run: ${result?.error || (result?.reasons || []).join('; ') || 'unknown'}`, 400); }
+    else reply = say('refused', lang, { order: orderId, why: { t: 'notApprovedWhy' } });   // round 23: the reason is translated with the reply
     if (Array.isArray(t.state.agentTexts)) t.state.agentTexts = [...t.state.agentTexts, reply].slice(-20);
     save(t);
     fleet.addDeskMessage(t.thread_id, t.run_id, 'assistant', reply);
@@ -131,9 +183,9 @@ export function createDesk({ db, agent, fleet, userId = 'local' }) {
     const messages = db.prepare("SELECT role, content, created_at AS at FROM messages WHERE thread_id = ? AND role IN ('user', 'assistant') ORDER BY id").all(t.thread_id);
     return { id: t.id, threadId: t.thread_id, status: t.status, note: t.note, pending: t.state?.pending?.kind || null, messages };
   }
-  /** Tickets waiting for a person (staff view). */
+  /** Tickets waiting for a person (staff view): emergencies first (round 23, ruling 2), then the newest. */
   function handoffs({ limit = 50 } = {}) {
-    return db.prepare("SELECT id, thread_id AS threadId, status, note, updated_at AS updatedAt FROM support_desk_tickets WHERE status = 'needs_person' ORDER BY updated_at DESC LIMIT ?").all(Math.min(500, Math.max(1, limit)));
+    return db.prepare("SELECT id, thread_id AS threadId, status, note, updated_at AS updatedAt FROM support_desk_tickets WHERE status IN ('needs_person', 'emergency') ORDER BY (status = 'emergency') DESC, updated_at DESC LIMIT ?").all(Math.min(500, Math.max(1, limit)));
   }
   return { message, ticket, handoffs, onDecision };
 }

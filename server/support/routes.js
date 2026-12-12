@@ -13,20 +13,13 @@ import { DEFAULT_POLICY } from './policy.js';
 import { parseContacts } from './scan-words.js';
 import { createSupportAgent } from './agent.js';
 import { createDesk } from './desk.js';
-import { pageVia } from '../mcp/auth.js';
-import { OPERATOR_HEADER, operatorSecretMatches } from '../local-operator.js';
+import { messageReadProblem } from '../security/read-gate.js';
 
 /** Round 22 review: desk tickets hold customer messages (possible PHI), so reading them takes the stricter gate the security findings
  *  use (server/security/routes.js findingsReadProblem): a Bearer token of any scope, the local operator secret, or Chandra's own page
  *  credentials. A tokenless loopback caller is refused. null when allowed, else the reason. */
-export function deskReadProblem(req) {
-  if (req.principal) return null;
-  const op = req.headers?.[OPERATOR_HEADER];
-  if (op != null && operatorSecretMatches(String(op))) return null;
-  const via = pageVia(req);
-  if (via === 'browser-page' || via === 'browser-page-unpaired') return null;
-  return via === 'cookie-only' ? "the page cookie alone is not enough: Chandra's page also sends X-Chandra-UI from the same origin" : 'no token, operator secret or page credentials';
-}
+// (round 23: the one gate, server/security/read-gate.js, which the fleet's thread reads use too)
+export const deskReadProblem = messageReadProblem;
 const deskRead = (req, res, next) => { const why = deskReadProblem(req); if (why) return res.status(403).json({ error: `Support desk tickets need a Bearer token, the local operator secret, or Chandra's own page (${why}).` }); next(); };
 const route = fn => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(e => (e.status ? res.status(e.status).json({ error: e.message }) : next(e)));
 const int = (v, lo, hi, d) => Math.min(hi, Math.max(lo, parseInt(v, 10) || d));
@@ -96,8 +89,12 @@ export function installSupportRoutes(app, deps = {}) {
   const desk = async () => { const s = await get(); if (!s.desk) throw Object.assign(new Error('the support desk is not available (no store backend is configured)'), { status: 503 }); return s.desk; };
   app.post('/api/support/desk/messages', route(async (req, res) => {
     const b = req.body || {};
-    const customer = b.customer && typeof b.customer === 'object' ? { id: b.customer.id } : null;
-    res.json(await (await desk()).message({ customer, text: b.text, ticketId: b.ticketId ? str(b.ticketId, 40) : null }));
+    // round 23: the channel may also give the verified customer's country / phone / address (they only choose emergency numbers),
+    // the files the customer sent (sealed and kept), and the origin ('relayed' for a phone relay: such a line never authorises money)
+    const c = b.customer && typeof b.customer === 'object' ? b.customer : null;
+    const customer = c ? { id: c.id, ...(typeof c.country === 'string' ? { country: str(c.country, 60) } : {}), ...(typeof c.phone === 'string' ? { phone: str(c.phone, 40) } : {}), ...(c.address != null ? { address: typeof c.address === 'string' ? str(c.address, 300) : c.address } : {}) } : null;
+    res.json(await (await desk()).message({ customer, text: b.text, ticketId: b.ticketId ? str(b.ticketId, 40) : null,
+      attachments: Array.isArray(b.attachments) ? b.attachments : [], images: Array.isArray(b.images) ? b.images : [], origin: b.origin === 'relayed' ? 'relayed' : 'customer' }));
   }));
   app.get('/api/support/desk/tickets/:id', deskRead, route(async (req, res) => {
     const t = (await desk()).ticket(str(req.params.id, 40), req.query.customerId != null ? str(req.query.customerId, 120) : null);

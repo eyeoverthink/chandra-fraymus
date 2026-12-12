@@ -121,7 +121,8 @@ const toolError = (message) => ({ isError: true, content: [{ type: 'text', text:
 const sleep = (ms) => new Promise(r => { const t = setTimeout(r, ms); t.unref?.(); });
 
 // ── default dependencies (runtime and the tool registries are loaded only when first used) ─────────────────────────
-async function defaultStartRun(...a) { return (await import('../fleet/runtime.js')).startRun(...a); }
+// round 23 (ruling 1): a relayed line (or a clinical agent's) goes through the one inbound pipeline, like the desk's and the fleet route's
+async function defaultStartRun(...a) { return (await import('../fleet/runtime.js')).startGuardedRun(...a); }
 // the card ledger's origin (server/intelligence/card-ledger.js, as server/runtime.js uses it for API requests)
 async function defaultWithOrigin(o, fn) { return (await import('../intelligence/card-ledger.js')).withOrigin(o, fn); }
 

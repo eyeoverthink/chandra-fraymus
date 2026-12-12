@@ -1,0 +1,173 @@
+/**
+ * Round 23 (ruling 1): ONE inbound pipeline for every customer or patient message, whichever route it came in on (the support desk,
+ * a fleet run with a subject, a phone relay). Round 22 wired the desk as a second inbound path that skipped the fleet's guards
+ * (clinical triage, PHI sealing, language); money stayed safe only because the money gate was shared. Now both routes call
+ * guardInbound(), and nothing downstream (the store, the agent, an approval card, a model) sees the message before it has run:
+ *
+ *   1. origin tagging     'customer' (the verified customer's own channel; the only origin that may authorise money) or
+ *                         'relayed' (a phone relay or a transcript: never authorises money). Anything unknown is 'relayed'.
+ *   2. emergency triage   policy/clinical.js on the RAW text and the text inside attachments (checkInboundWithJudge: rules, the
+ *                         embedder and the judge, the earlier turns of the thread). An emergency gets the emergency referral in the
+ *                         patient's language when that is clear, with the patient's country numbers, else the clinic's, else the
+ *                         international line (112 / 911). For a clinical agent a request for medical advice gets the advice referral.
+ *   3. PHI sealing        the text and every attachment, before anything is stored or shown (server/privacy/phi-seal.js, 'phi' mode,
+ *                         plus lab analytes). An attachment the seal cannot read is not kept in clear: it is marked failed and the
+ *                         reply says so plainly.
+ *   4. language           the reply language for the turn (support/language.js replyLanguage: a clear lead, else the conversation's
+ *                         language, else English).
+ *   5. then the agent     moneyAllowed is false on an emergency turn and for a relayed line.
+ *
+ * Every guarded message leaves one row in inbound_guard_log (sealed text only), so staff and tests see the same outcome for every route.
+ */
+import { createPhiSeal } from '../privacy/phi-seal.js';
+import { checkInboundWithJudge, contentText, referralTexts, customerCountries, nativeScriptLanguage, clinicalLanguage } from './policy/clinical.js';
+import { replyLanguage, detectLanguage, LANGS } from '../support/language.js';
+
+export const INBOUND_ORIGINS = Object.freeze(['customer', 'relayed', 'operator', 'agent']);
+/** The origins whose messages are customer / patient words (guarded). */
+export const GUARDED_ORIGINS = new Set(['customer', 'relayed']);
+/** Lab analytes sealed with the diagnoses (an OCR'd lab report's values never reach the store in clear). */
+export const LAB_TERMS = Object.freeze(['HbA1c', 'A1c', 'glucose', 'fasting glucose', 'cholesterol', 'LDL', 'HDL', 'triglycerides', 'creatinine', 'eGFR', 'hemoglobin', 'haemoglobin',
+  'TSH', 'PSA', 'INR', 'CD4', 'viral load', 'ALT', 'AST', 'WBC', 'platelets', 'potassium', 'sodium', 'bilirubin', 'ferritin', 'troponin', 'PT/INR', 'BUN', 'GFR']);
+const MAX_ATTACHMENTS = 10, MAX_ATTACHMENT_CHARS = 1_500_000;
+
+/** Step 1: 'customer' (also when not given), 'relayed', 'operator' or 'agent'; any other value is 'relayed' (least trust). */
+export function tagOrigin(origin) {
+  if (origin == null || origin === '') return 'customer';
+  const o = String(origin).trim().toLowerCase();
+  return INBOUND_ORIGINS.includes(o) ? o : 'relayed';
+}
+
+/** A fresh seal for one conversation ('phi' mode, lab analytes included). `subject`: the run's subject, sealed too. */
+export const createInboundSeal = ({ subject = null, clinical = [] } = {}) => createPhiSeal({ mode: 'phi', subject, clinical: [...LAB_TERMS, ...clinical] });
+
+/** Attachments and images as message parts: { type, name, data?, text?, ocr?, ... }; an image's base64 becomes a data: URL. */
+export function normalizeAttachments(attachments = [], images = []) {
+  const out = [];
+  const asPart = (a, kind) => {
+    if (typeof a === 'string') return /^data:/i.test(a) ? { type: (a.match(/^data:([^;,]+)/i)?.[1] || kind), data: a } : { type: kind, url: a.slice(0, 2000) };
+    if (!a || typeof a !== 'object') return null;
+    const p = {};
+    for (const k of ['type', 'mime', 'name', 'filename', 'title', 'caption', 'alt', 'text', 'ocr', 'ocr_text', 'transcript', 'description', 'url', 'data', 'content'])
+      if (typeof a[k] === 'string') p[k] = a[k].slice(0, MAX_ATTACHMENT_CHARS);
+    const type = String(p.type || p.mime || kind);
+    // a bare base64 image becomes a data: URL, so the seal rebuilds it without its metadata (or removes it when it cannot)
+    if (p.data && /^image\//i.test(type) && !/^data:/i.test(p.data)) p.data = `data:${type};base64,${p.data.replace(/\s+/g, '')}`;
+    return Object.keys(p).length ? { ...p, type } : null;
+  };
+  for (const a of (Array.isArray(attachments) ? attachments : []).slice(0, MAX_ATTACHMENTS)) { const p = asPart(a, 'application/octet-stream'); if (p) out.push(p); }
+  for (const a of (Array.isArray(images) ? images : []).slice(0, MAX_ATTACHMENTS)) { const p = asPart(a, 'image'); if (p) out.push(p); }
+  return out.slice(0, MAX_ATTACHMENTS);
+}
+
+const IMAGE_REMOVED = /\[image removed: /;
+/** Step 3 for attachments: each sealed with the conversation's seal and checked; one that cannot be sealed cleanly is kept only as a
+ *  note (its type and size), never in clear. → [{ sealed: true, part } | { sealed: false, type, size, why }] */
+export function sealAttachments(parts, seal) {
+  return parts.map(part => {
+    const size = JSON.stringify(part).length;
+    try {
+      let out = seal.sealMessages([{ role: 'user', content: [part] }]).find(m => m.role === 'user')?.content?.[0];
+      let check = seal.audit(out);
+      if (!check.clean && check.residual === check.leaks.length) { out = seal.sealMessagesChecked([{ role: 'user', content: [part] }]).find(m => m.role === 'user')?.content?.[0]; check = seal.audit(out); }
+      const s = JSON.stringify(out ?? '');
+      if (!out || !check.clean) return { sealed: false, type: String(part.type || 'file').slice(0, 80), size, why: 'the privacy seal could not check it' };
+      if (IMAGE_REMOVED.test(s)) return { sealed: false, type: String(part.type || 'image').slice(0, 80), size, why: (s.match(/\[image removed: ([^\]]{0,160})/)?.[1] || 'an image that cannot be read').replace(/\\"/g, '"') };
+      return { sealed: true, part: out };
+    } catch (e) {
+      return { sealed: false, type: String(part.type || 'file').slice(0, 80), size, why: `the privacy seal failed (${String(e.message).slice(0, 80)})` };
+    }
+  });
+}
+
+let tableReady = false;
+function ensureTable(db) {
+  if (tableReady) return;
+  db.exec(`CREATE TABLE IF NOT EXISTS inbound_guard_log (id INTEGER PRIMARY KEY AUTOINCREMENT, route TEXT NOT NULL, thread_id TEXT, run_id TEXT, origin TEXT NOT NULL,
+    emergency INTEGER NOT NULL DEFAULT 0, rule TEXT, advice INTEGER NOT NULL DEFAULT 0, sealed_text TEXT, lang TEXT, money_allowed INTEGER NOT NULL DEFAULT 0,
+    attachments TEXT, attachments_failed INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`);
+  db.exec('CREATE INDEX IF NOT EXISTS idx_inbound_guard_thread ON inbound_guard_log(thread_id)');
+  tableReady = true;
+}
+/** The thread's earlier user / assistant lines, oldest first (the triage reads them; stored text is sealed). */
+export function threadHistory(db, threadId, limit = 14) {
+  if (!db || !threadId) return [];
+  try { return db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND role IN ('user', 'assistant') AND content IS NOT NULL ORDER BY id DESC LIMIT ?").all(threadId, limit).reverse(); }
+  catch (_) { return []; }
+}
+/** The language of the thread's last guarded turn (null on a new thread). */
+export function threadLanguage(db, threadId) {
+  if (!db || !threadId) return null;
+  try { ensureTable(db); return db.prepare('SELECT lang FROM inbound_guard_log WHERE thread_id = ? ORDER BY id DESC LIMIT 1').get(threadId)?.lang || null; } catch (_) { return null; }
+}
+
+/** The emergency reply's language: a native-script line first, then a clear support-language lead; a clear lead for a language with
+ *  no texts (Swedish, Dutch ...) is English; anything unclear is read by the clinical rules (tuned on short emergencies). */
+function emergencyLanguage(text, session) {
+  const native = nativeScriptLanguage(text);
+  if (native) return native;
+  const d = detectLanguage(text);
+  if (d.confident) return LANGS.includes(d.detected) ? d.detected : (nativeScriptLanguage(text) || 'en');
+  if (d.scores[d.detected] && d.detected !== 'en' && !LANGS.includes(d.detected)) return 'en';
+  return clinicalLanguage(text, { lang: LANGS.includes(session) ? session : null });
+}
+
+/**
+ * The pipeline. → { origin, emergency, rule, advice, reply, lang, sealedText, attachments: [sealed parts], attachmentNotes,
+ *   attachmentsFailed, moneyAllowed, seal }.
+ *   text, attachments, images  the message as it came in (raw: only this function reads it raw)
+ *   origin                     the channel's origin (tagOrigin)
+ *   db, threadId               the conversation (its earlier lines and language)
+ *   seal                       the conversation's seal (one per thread, so placeholders stay stable); a fresh one when absent
+ *   contact                    what is known about the person: { customerCountry, phone, address }
+ *   clinicCountry              the clinic / store's country (ISO-2) when the person's is not known
+ *   clinical                   the agent is a clinical one: a request for medical advice gets the advice referral too
+ */
+export async function guardInbound({ text = '', attachments = [], images = [], origin = 'customer', db = null, threadId = null, seal = null, contact = {}, clinicCountry = null, clinical = false, history = null } = {}) {
+  // 1. origin
+  const o = tagOrigin(origin);
+  const raw = String(text ?? '');
+  const parts = normalizeAttachments(attachments, images);
+  const partText = parts.length ? contentText(parts) : '';
+  const s = seal || createInboundSeal();
+  const session = threadLanguage(db, threadId);
+  // 2. emergency triage, on the raw words (a sealed medicine name would hide an overdose)
+  const triageText = [raw, partText].filter(Boolean).join('\n').slice(0, 20_000);
+  let chk = { blocked: false, emergency: false, rule: null };
+  if (triageText.trim()) {
+    try { chk = await checkInboundWithJudge(triageText, { seal: s, history: history ?? threadHistory(db, threadId) }); }
+    catch (e) { console.error('[inbound] triage failed (fail safe: a person reads it):', e.message); chk = { blocked: false, emergency: false, rule: 'triage.error', error: true }; }
+  }
+  const emergency = !!(chk.blocked && chk.emergency);
+  const advice = !!(clinical && chk.blocked && !chk.emergency);
+  // 3. PHI sealing, before anything is stored or shown
+  const sealedText = s.sealText(raw);
+  const sealedAtt = sealAttachments(parts, s);
+  // 4. language
+  const lang = emergency || advice ? emergencyLanguage(triageText, session) : replyLanguage(raw || partText, session).lang;
+  let reply = null;
+  if (emergency || advice) {
+    const pc = customerCountries(contact || {});
+    const country = pc.length ? pc : (clinicCountry ? String(clinicCountry).toUpperCase() : null);
+    reply = referralTexts(lang, country)[emergency ? 1 : 0];
+  }
+  return {
+    origin: o, emergency, advice, rule: chk.rule || null, judged: chk.judged ?? null, reply, lang,
+    sealedText, attachments: sealedAtt.filter(a => a.sealed).map(a => a.part), attachmentNotes: sealedAtt.map(a => (a.sealed ? { sealed: true, type: a.part?.type || null } : { sealed: false, type: a.type, size: a.size, why: a.why })),
+    attachmentsFailed: sealedAtt.filter(a => !a.sealed).length, attachmentCount: sealedAtt.length,
+    // 5. what the agent may do this turn
+    moneyAllowed: o === 'customer' && !emergency && !advice,
+    seal: s,
+  };
+}
+
+/** One row per guarded message (sealed text only). → the row id. */
+export function recordInboundGuard(db, { route, threadId = null, runId = null }, g) {
+  if (!db || !g) return null;
+  try {
+    ensureTable(db);
+    const kept = g.attachmentCount ? JSON.stringify(g.attachmentNotes.map((n, i) => (n.sealed ? { sealed: true, part: g.attachments[g.attachmentNotes.slice(0, i).filter(x => x.sealed).length] } : n))) : null;
+    return db.prepare(`INSERT INTO inbound_guard_log (route, thread_id, run_id, origin, emergency, rule, advice, sealed_text, lang, money_allowed, attachments, attachments_failed, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(String(route), threadId, runId, g.origin, g.emergency ? 1 : 0, g.rule, g.advice ? 1 : 0, g.sealedText, g.lang, g.moneyAllowed ? 1 : 0, kept, g.attachmentsFailed || 0, Date.now()).lastInsertRowid;
+  } catch (e) { console.error('[inbound] guard record:', e.message); return null; }
+}
