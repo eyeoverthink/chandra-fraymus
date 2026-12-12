@@ -29,7 +29,8 @@ import { bidiControlIn, bidiFields, bidiMessage, codePointOf } from '../media/bi
 import { isPlaceholderHost, placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlNormal, siteUrlPlain } from '../media/public-url.js';
 import { foldDigits } from '../media/digits.js';
 import { aliasProblems, ALIASES_MAX, PLACE_NAME_MAX, placeNameProblems } from '../media/city-names.js';
-import { parseCsv, parseXliff, toCsv, toXliff, TranslationFileError } from './translations.js';
+import { parseCsv, parseCsvTable, parseXliff, toCsv, toCsvTable, toXliff, TranslationFileError } from './translations.js';
+import { hoursText, parseHoursText } from './hours.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
 import { KEYS_DIR, sealSecret, unsealSecret, writeSecretFile } from '../key-store.js';
@@ -286,7 +287,12 @@ export function problemAction(p) {
 export function reviewAction(r) {
   switch (r.kind) {
     case 'photos': return { type: 'images', label: 'Open Images' };
-    case 'placeholder': return { type: 'confirm', label: r.group ? `Confirm all ${r.items?.length ?? ''}`.trim() : 'Confirm' };
+    case 'placeholder': {
+      const n = r.items?.length || 0;
+      // round 24: a big group asks for the count to be typed; clinics' opening hours can come from the hours file instead
+      return { type: 'confirm', label: r.group ? `Confirm all ${n || ''}`.trim() : 'Confirm', ...(r.group && n > GROUP_CONFIRM_TYPED_MAX ? { typeCount: n } : {}),
+        ...(r.group && r.field === 'hours' && n && r.items.every(x => x.collection === 'clinics') ? { hoursFile: { type: 'hoursFile', label: 'Import opening hours' } } : {}) };
+    }
     case 'native': return { type: 'confirm', label: 'Confirm' };
     case 'translate': case 'review': return { type: 'text', label: 'Type it' };
     case 'bidi': return { type: 'text', label: 'Retype it' };
@@ -315,6 +321,7 @@ function reviewMessage(r) {
     case 'placeholder': {
       const fields = andEn((r.fields || []).map(fieldEn));
       // round 23 (R23: "The all details of 8 items …", "The description of 4 items … are"): the count is the subject
+      if (r.group && r.items.length > GROUP_CONFIRM_TYPED_MAX) return `${groupedSampleWords(r.field, r.items.length)} Change them${r.field === 'hours' && r.items.every(x => x.collection === 'clinics') ? ' or import each clinic\'s own hours from a file' : ''}; if they really are true for every one of them, type ${r.items.length} and press "Confirm all ${r.items.length}".`;
       if (r.group) return `${groupedSampleWords(r.field, r.items.length)} Change them, or press "Confirm all ${r.items.length}" if they are true for every one of them.`;
       const many = (r.fields || []).length > 1 || r.fields?.[0] === '*';
       return `${r.label ? `"${String(r.label).slice(0, 80)}": the ` : 'The '}${fields} ${many ? 'are samples' : 'is a sample'} we filled in.${REVIEW_NOTES[r.note] ? ` ${REVIEW_NOTES[r.note]}` : ''} Change ${many ? 'them' : 'it'}, or press Confirm if ${many ? 'they are' : 'it is'} true for your business.`;
@@ -414,6 +421,11 @@ function settlePlaceholders(oldData, data) {
   return data;
 }
 
+/** Round 24: a grouped confirm of more than this many items needs the owner to type the count. */
+export const GROUP_CONFIRM_TYPED_MAX = 20;
+// the typed count: the number itself, or its digits as typed (any script's digits; no other characters)
+const countMatches = (count, n) => (typeof count === 'number' ? count === n : typeof count === 'string' && /^\p{Nd}+$/u.test(count) && Number(foldDigits(count)) === n);
+
 /** Who confirmed which sample fact, newest first (red-team r5 R5-3: site-level confirms left no record before). */
 export function listConfirmations(slug, limit = 200) {
   return db.prepare('SELECT collection, item, path, field, confirmed_by AS "by", confirmed_at AS "at" FROM site_cms_confirmations WHERE site = ? ORDER BY confirmed_at DESC, rowid DESC LIMIT ?').all(slugOf(slug), limit);
@@ -424,11 +436,17 @@ export function listConfirmations(slug, limit = 200) {
  * Admin scope over HTTP; `by` is the authenticated principal or 'local' (the route never reads a name from the body).
  * Every confirm, site-level ones included, is recorded in site_cms_confirmations.
  */
-export function confirmPlaceholder(slug, { collection, id, path = '', field = null, items: many = null } = {}, { by = 'local' } = {}) {
+export function confirmPlaceholder(slug, { collection, id, path = '', field = null, items: many = null, count = null } = {}, { by = 'local' } = {}) {
   // round 19: "Confirm all" on a grouped review line confirms one field on every listed item (each recorded on its own)
   if (Array.isArray(many)) {
     if (!many.length || many.length > 500) throw err('Choose between 1 and 500 items to confirm at once.', 400, 'items must list 1 to 500 { collection, id, path } entries');
     if (!field) throw err('Say which detail to confirm for these items (for example the opening hours).', 400, 'a grouped confirm names the field (e.g. "hours")');
+    // round 24 (R24: one click made 168 clinics' invented opening hours the business's own): past
+    // GROUP_CONFIRM_TYPED_MAX items the owner types how many they are confirming, so the number is read, not clicked past
+    if (many.length > GROUP_CONFIRM_TYPED_MAX && !countMatches(count, many.length)) {
+      const what = fieldEn(field);
+      throw err(`You are confirming the ${what} of ${many.length} places at once. They are samples we filled in, so type ${many.length} to confirm they are true for every one of them${field === 'hours' ? ', or import a file with each clinic\'s own opening hours' : ', or change them one by one'}.`, 400, `a grouped confirm of ${many.length} items (more than ${GROUP_CONFIRM_TYPED_MAX}) needs count: ${many.length}${count == null ? '' : ` (got ${JSON.stringify(count).slice(0, 40)})`}`);
+    }
     // all or nothing (round 19 review): one item that cannot be confirmed rolls every other back
     const done = db.transaction(() => many.map(x => confirmPlaceholder(slug, { collection: x?.collection, id: x?.id, path: x?.path || '', field }, { by }).confirmed))();
     return { confirmed: done, field, by: String(by || 'local').slice(0, 120) };
@@ -875,6 +893,82 @@ export function importTranslations(slug, locale, { format = 'csv', content = '',
     recordOwner(r, `translations.${l}`, `${changes.length} imported${refused.length ? `, ${refused.length} line(s) refused` : ''}`, by);
   })();
   return { ...preview, applied: true, missingAfter: translationUnits(r.slug, l).filter(u => !u.current).length };
+}
+
+// ── round 24: opening hours per clinic from a file ─────────────────────────────────────────────────────────────────
+// R24: 168 clinics got sample opening hours, and one click confirmed them all. The owner exports one line per clinic
+// (its sample hours shown beside an empty "hours" column), fills the column in a spreadsheet, previews the import and
+// applies it: each clinic gets its own hours and its sample mark for them goes. The round trip follows the translation
+// file's: the key column is never edited, a bad line is listed with its line number and reason while the good lines
+// still import, and a file with nothing usable is refused as a whole. Editing the hours is 'run' scope, like setText.
+export const HOURS_COLUMNS = ['key', 'clinic', 'address', 'sample', 'hours'];
+const isSampleHours = d => d.placeholder === true || (Array.isArray(d.placeholder) && (d.placeholder.includes('hours') || d.placeholder.includes('*')));
+const clinicRows = slug => items(slug, 'clinics').map(it => ({ id: it.id, data: it.data }));
+const clinicName = d => first(d.name) || d.id || '';
+const clinicPlace = d => [first(d.address?.street), first(d.address?.city)].filter(Boolean).join(', ');
+
+/** One line per clinic: { filename, mime, content, count, missing } (missing: clinics whose hours are still a sample). */
+export function exportHours(slug) {
+  const r = siteRow(slug);
+  const rows = clinicRows(r.slug).map(({ id, data }) => {
+    const sample = isSampleHours(data);
+    return { key: `clinics/${id}`, clinic: clinicName(data), address: clinicPlace(data), sample: sample ? hoursText(data.hours) : '', hours: sample ? '' : hoursText(data.hours) };
+  });
+  if (!rows.length) throw err('This site has no clinics, so there are no opening hours to export.', 400, 'no clinics collection items');
+  return { filename: `${r.slug}-opening-hours.csv`, mime: 'text/csv; charset=utf-8', content: toCsvTable(HOURS_COLUMNS, rows), count: rows.length, missing: rows.filter(x => !x.hours).length };
+}
+
+/**
+ * Read a filled hours file back. apply: false (the default) previews: { rows, changes: [{ key, clinic, before, after }],
+ * changed, unchanged, skipped, refused: [{ line, key, message }], refusedMessage, missingAfter }; apply: true writes the
+ * changes and records them as the owner's word.
+ */
+export function importHours(slug, { content = '', apply = false } = {}, { by = 'staff' } = {}) {
+  const r = siteRow(slug);
+  if (typeof content !== 'string' || content.length > 2_000_000) throw err('Choose the filled opening hours file (at most 2 MB).', 400, 'content must be a string of at most 2 MB');
+  let table;
+  try { table = parseCsvTable(content); } catch (e) { if (e instanceof TranslationFileError) throw err(e.message, 400, 'hours file refused'); throw e; }
+  if (!table.columns.includes('key') || !table.columns.includes('hours')) throw err('This is not an opening hours file from this site: its first line must name the columns key, clinic, address, sample and hours. Export the file again and type each clinic\'s hours in the "hours" column.', 400, 'hours file: no key/hours columns');
+  const clinics = new Map(clinicRows(r.slug).map(c => [c.id, c]));
+  const refused = [], changes = [], skipped = [], same = [], seen = new Set();
+  const refuse = (x, key, message) => refused.push({ line: x.line, key: String(key).slice(0, 200), message: `Line ${x.line} ("${String(key || '(empty)').slice(0, 80)}"): ${message}` });
+  for (const x of table.rows) {
+    const key = String(x.cells.key || '').trim();
+    const id = /^clinics\/(.+)$/.exec(key)?.[1];
+    const c = id != null ? clinics.get(id) : null;
+    if (!c) { refuse(x, key, 'this site does not have this clinic. Do not change the key column; export a fresh file from this site and fill that one.'); continue; }
+    if (seen.has(id)) { refuse(x, key, 'this clinic appears twice in the file; only its first line is used. Keep one line for each clinic.'); continue; }
+    seen.add(id);
+    const typed = String(x.cells.hours || '').trim();
+    if (!typed) { skipped.push(key); continue; }
+    const got = parseHoursText(typed);
+    if (got.problem) { refuse(x, key, `${clinicName(c.data)}: ${got.problem}`); continue; }
+    const before = isSampleHours(c.data) ? '' : hoursText(c.data.hours);
+    if (before && JSON.stringify(got.hours) === JSON.stringify(c.data.hours)) { same.push(key); continue; }
+    changes.push({ key, clinic: clinicName(c.data), before, after: hoursText(got.hours), id, hours: got.hours });
+  }
+  const listed = xs => `${xs.slice(0, 10).map(x => x.message).join(' ')}${xs.length > 10 ? ` And ${xs.length - 10} more lines.` : ''}`;
+  if (refused.length && !changes.length) {
+    const e = err(`The file was not imported: ${refused.length === 1 ? 'its line' : `${refused.length} of its lines`} could not be used, and no other line changes anything. ${listed(refused)}`, 400, `${refused.length} line(s) refused`);
+    e.refused = refused; e.messages = refused.map(x => x.message);
+    throw e;
+  }
+  if (!changes.length && !same.length) throw err('The file has no opening hours filled in. Type each clinic\'s hours in the "hours" column (the "sample" column only shows what the site says now), then import it again.', 400, 'hours file: every hours cell is empty');
+  const stillSample = [...clinics.values()].filter(c => isSampleHours(c.data) && !changes.some(x => x.id === c.id)).length;
+  const preview = { rows: table.rows.length, changes: changes.slice(0, 500).map(({ id, hours, ...c }) => c), changed: changes.length, unchanged: same.length, skipped: skipped.length, refused, refusedMessage: refused.length ? `${refused.length} line${refused.length > 1 ? 's' : ''} will not be imported: ${listed(refused)}` : null, missingAfter: stillSample };
+  if (!apply || !changes.length) return preview;
+  db.transaction(() => {
+    for (const ch of changes) {
+      const data = clinics.get(ch.id).data;
+      data.hours = ch.hours;
+      delete data.hoursText;
+      // the owner typed these hours: they are no longer a sample (as when the hours are edited in the CMS)
+      if (Array.isArray(data.placeholder)) { data.placeholder = data.placeholder.filter(f => f !== 'hours'); if (!data.placeholder.length) delete data.placeholder; }
+      writeItem(r, 'clinics', ch.id, data, by);
+    }
+    recordOwner(r, 'hours', `${changes.length} clinics imported from the hours file${refused.length ? `, ${refused.length} line(s) refused` : ''}`, by);
+  })();
+  return { ...preview, applied: true, missingAfter: clinicRows(r.slug).filter(c => isSampleHours(c.data) || !Array.isArray(c.data.hours) || !c.data.hours.length).length };
 }
 
 export function getSite(slug) {
@@ -1418,9 +1512,17 @@ export function installSiteCmsRoutes(app) {
   }));
   app.post('/api/sites/cms/:slug/translations/:locale/import', route((req, res) => res.json(importTranslations(req.params.slug, req.params.locale, { format: req.body?.format, content: req.body?.content, apply: req.body?.apply === true }, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/review/confirm', route((req, res) => {
-    const { collection, id, path, field, items: many } = req.body || {};
-    res.json(confirmPlaceholder(req.params.slug, { collection, id, path, field, items: Array.isArray(many) ? many.map(x => ({ collection: x?.collection, id: x?.id, path: x?.path })) : null }, { by: who(req) }));
+    const { collection, id, path, field, items: many, count } = req.body || {};
+    res.json(confirmPlaceholder(req.params.slug, { collection, id, path, field, items: Array.isArray(many) ? many.map(x => ({ collection: x?.collection, id: x?.id, path: x?.path })) : null, count: typeof count === 'number' || typeof count === 'string' ? count : null }, { by: who(req) }));
   }));
+  // round 24: opening hours per clinic as a file ('run' scope, like the translation file: it edits the hours)
+  app.get('/api/sites/cms/:slug/hours/export', route((req, res) => {
+    const x = exportHours(req.params.slug);
+    res.setHeader('Content-Disposition', `attachment; filename="${x.filename.replace(/[^a-z0-9._-]/gi, '_')}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.type(x.mime).send(x.content);
+  }));
+  app.post('/api/sites/cms/:slug/hours/import', route((req, res) => res.json(importHours(req.params.slug, { content: req.body?.content, apply: req.body?.apply === true }, { by: who(req) }))));
   // pages and sections (registered before the generic /:collection/:id routes)
   app.patch('/api/sites/cms/:slug/pages/:page/sections/:sid', route((req, res) => res.json(updateSection(req.params.slug, req.params.page, req.params.sid, req.body?.set, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/pages/:page/sections', route((req, res) => res.status(201).json(addSection(req.params.slug, req.params.page, req.body || {}, { by: who(req) }))));
