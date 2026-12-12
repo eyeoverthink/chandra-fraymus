@@ -145,8 +145,10 @@ function baseAgent({ actions, context, chat, answer }) {
       return done('escalated', act === 'refund' ? say('needsApproval', lang, { order: orderId }) : say('human', lang), { orderId, action: { executed: false, staffNote: why, gate } });
     }
     const key = `${tid}:${act}:${orderId}:${amount ?? 'all'}`;
-    let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid });
-    if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid });   // one retry, same key: reconciles
+    // round 20, fifth round (REVIEW4 ruling 1): inside the order's lock the refunds on the order are read again and this same gate re-run
+    const lockCheck = act === 'refund' ? { seenPrior: priorRefunds, regate: prior => moneyGate({ action: act, orderId, amount, turns, agentTexts, remaining: order.remaining ?? null, orderReferenced: fromMemory, orderCurrency: order.currency || actions.policy?.baseCurrency || null, priorRefunds: prior }) } : {};
+    let r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });
+    if (r.unknown) r = await actions.perform(act, { orderId, ...(amount != null ? { amount } : {}) }, { idempotencyKey: key, customerId, threadRef: tid, ...lockCheck });   // one retry, same key: reconciles
     if (r.executed) return act === 'refund' ? done('refunded', say('refunded', lang, { amount: Number(r.amount).toFixed(2), order: orderId }), { orderId, action: r }) : done('cancelled', say('cancelled', lang, { order: orderId }), { orderId, action: r });
     if (r.needsApproval) return done('escalated', say('needsApproval', lang, { order: orderId }), { orderId, action: { ...r, staffNote: r.reasons.join('; ') } });
     return done('refused', say('refused', lang, { order: orderId, why: (r.reasons || [r.error || 'it could not be done']).join('; ') }), { orderId, action: r });
