@@ -73,9 +73,12 @@ export const INVENTORY_PAGE_SIZE = 500;
 /**
  * The inventory hash in the server's canonical form (server/security/scan.js inventoryHashOf): SHA-256 of the UTF-8
  * text `<prefix>\n` plus one row per entry (file, line, kind, state, method, path joined by U+0000), rows sorted by
- * UTF-16 code units, each ended by `\n`. null when the scan recorded no prefix (an older scan: rescan it).
+ * UTF-16 code units, each ended by `\n`. Round 24 (ruling 2): the server no longer serves its own inventory hash or
+ * its prefix; the panel hashes what it received in the received-entries form (server/security/findings.js
+ * RECEIVED_HASH_PREFIX) and the server checks it against the entries it served to this same person.
  */
-export async function inventoryHashOf(entries, prefix) {
+export const RECEIVED_HASH_PREFIX = 'chandra-inventory-received/1';
+export async function inventoryHashOf(entries, prefix = RECEIVED_HASH_PREFIX) {
   if (!prefix) return null;
   const rows = (entries || []).map(e => [e.file, e.line, e.kind, e.state, e.method || '', e.path || ''].map(x => String(x ?? '')).join('\u0000')).sort();
   const bytes = new TextEncoder().encode(`${prefix}\n` + rows.map(r => r + '\n').join(''));
@@ -125,17 +128,19 @@ export async function loadInventory(fetchPage, { pageSize = INVENTORY_PAGE_SIZE,
     entries.push(...(meta?.inventory || [])); onPage?.(entries.length, total);
     for (let p = 2; p <= (Number(meta?.pages) || 1); p++) {
       const pg = await fetchPage(p, meta.pageSize || pageSize);
-      if (pg?.scanId !== meta.scanId || pg?.inventoryHash !== meta.inventoryHash) { error = 'a newer scan landed while the inventory was loading: reload it'; break; }
+      if (pg?.scanId !== meta.scanId || pg?.codeHash !== meta.codeHash) { error = 'a newer scan landed while the inventory was loading: reload it'; break; }
       entries.push(...(pg.inventory || [])); onPage?.(entries.length, total);
     }
   } catch (e) { error = e?.message || String(e); }
-  const hash = meta ? await inventoryHashOf(entries, meta.inventoryHashPrefix) : null;
-  if (!error && meta && !meta.inventoryHashPrefix) error = 'this scan recorded no inventory hash form (an older scan): rescan before confirming';
+  const hash = meta ? await inventoryHashOf(entries) : null;
   const complete = !error && !!meta && Array.isArray(meta.inventory) && entries.length === total;
   return { meta, entries, total, complete, hash, error };
 }
-/** The confirm button is enabled only when every entry was received and their hash is the scan's inventory hash. */
-export const canConfirm = (view) => !!(view && view.complete && view.hash && view.entries?.length === view.total && view.hash === view.meta?.inventoryHash);
+/**
+ * The confirm button is enabled only when every entry was received. Round 24 (ruling 2): the server, not the panel,
+ * checks the hash, against the entries it recorded serving to this person.
+ */
+export const canConfirm = (view) => !!(view && view.complete && view.hash && view.meta?.scanId && view.entries?.length === view.total);
 /** What the panel has loaded: "Loaded N of M entry points" until every entry is in. */
 export function inventoryLoadLine(view) {
   if (!view) return 'Loading the inventory…';

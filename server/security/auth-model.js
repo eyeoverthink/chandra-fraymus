@@ -23,6 +23,51 @@ export const REJECTS_GATE = /(?:status\s*\(\s*40[13]\s*\)|sendStatus\s*\(\s*40[1
 const REJECTS_CATCH = new RegExp(`${REJECTS_GATE.source}|next\\s*\\(\\s*[A-Za-z_$][\\w$]*\\s*\\)|throw\\b`);
 const VERIFY_CALL = /(?:verify\w*|authenticate\w*|validate\w*(?:Token|Session|Key|User|Jwt)|introspect\w*|decodeAndVerify|checkToken|getSession|sessions?\.get|tokens?\.get|findSession\w*|lookupToken|jwtVerify)\s*\(/i;
 
+// ── Round 24 (ruling 1): only real verification counts ───────────────────────────────────────────────────────────
+// Verifiers that return a Promise: un-awaited, the value tested is the Promise itself (always truthy) and a failure is
+// an unhandled rejection, never a refusal. bcrypt/argon2 `compareSync`/`verifySync` and jsonwebtoken's jwt.verify are
+// synchronous.
+export const ASYNC_VERIFY = /(?:\b(?:bcrypt|bcryptjs|argon2)|\brequire\s*\(\s*['"](?:bcrypt|bcryptjs|argon2|@node-rs\/(?:bcrypt|argon2))['"]\s*\))\s*\.\s*(?:compare|verify)\s*\(|\bjwtVerify\s*\(|\.\s*verifyIdToken\s*\(|\.\s*verifyAccessToken\s*\(|\bverify(?:Authentication|Registration)Response\s*\(|\.\s*getToken\s*\(|\bvalidateAuthorizationCode\s*\(|\bauthorizationCodeGrant\s*\(|\bexchangeCode\w*\s*\(/;
+/**
+ * Is the call that starts at `pos` (its `(` at `open`, `)` at `close`) awaited: `await` / `yield` before it (through
+ * brackets), `.then(` after it, or a callback as its last argument?
+ */
+export function awaitedAt(flat, pos, open = -1, close = -1) {
+  let j = pos - 1;
+  while (j >= 0 && /[\w$.]/.test(flat[j])) j--;                         // the receiver of `.verifyIdToken(`
+  while (j >= 0 && (/\s/.test(flat[j]) || flat[j] === '(')) j--;
+  const w = flat.slice(Math.max(0, j - 5), j + 1);
+  if (/(?:^|[^\w$])(?:await|yield)$/.test(w)) return true;
+  if (close > 0 && /^\s*\)*\s*\.\s*then\s*\(/.test(flat.slice(close + 1, close + 40))) return true;
+  if (open >= 0 && close > open) {
+    const args = splitArgs(flat, open + 1, close);
+    const last = args.length > 1 ? flat.slice(args[args.length - 1].start, args[args.length - 1].end).trim() : '';
+    if (/^(?:async\s*)?(?:function\b|\([^()]*\)\s*=>|[A-Za-z_$][\w$]*\s*=>)/.test(last)) return true;
+  }
+  return false;
+}
+/** Is every async verifier written in `text` awaited? (false when one is called and its Promise is used as a value) */
+export function asyncVerifiersAwaited(text) {
+  const { flat } = prepare(String(text || ''));
+  const re = new RegExp(ASYNC_VERIFY.source, 'g');
+  for (const m of flat.matchAll(re)) {
+    const open = m.index + m[0].length - 1, close = matching(flat, open);
+    if (!awaitedAt(flat, m.index, open, close)) return false;
+  }
+  return true;
+}
+// Calls that read, decode or reshape a value but verify nothing: a decoded (unsigned) JWT, a base64-parsed token, a
+// header read, string slicing. A credential that went only through these was never checked.
+const NON_VERIFY_CALL = /^(?:(?:[\w$]+\.)*(?:decode\w*|jwtDecode|jwt_decode|parse\w*|from|atob|btoa|toString|split|slice|substring|substr|replace\w*|trim\w*|toLowerCase|toUpperCase|startsWith|endsWith|includes|match\w*|at|padStart|padEnd|concat|join|normalize|keys|values|entries|stringify)|String|Number|Boolean|Array|Object|JSON\.\w+|Buffer\.\w+|(?:req|request|ctx|c\.req|context)\.(?:get|header|headers\.get|cookies\.get|query\.get|param|params\.get)|(?:headers|searchParams)\.get)$/;
+/** The calls in an expression that could verify something (every call except reads, decodes and string reshaping). */
+export function verifyingCalls(expr) {
+  return [...String(expr || '').matchAll(/((?:[A-Za-z_$][\w$]*\s*\??\.\s*)*[A-Za-z_$][\w$]*)\s*\(/g)].map(m => m[1].replace(/\s+|\?/g, ''))
+    .filter(n => !NON_VERIFY_CALL.test(n) && !/^(?:if|for|while|switch|catch|function|return|typeof|await|new)$/.test(n));
+}
+// a value the caller chose in the request: headers, query, body, path parameters, plain cookies (signedCookies are
+// verified by cookie-parser), or a header getter
+const REQUEST_IDENTITY_SRC = /\b(?:req|request|ctx|ctx\.request|c\.req)\s*\.\s*(?:headers|query|body|params|cookies)\b|\b(?:req|request|ctx|c\.req)\s*\.\s*(?:get|header)\s*\(|\bctx\s*\.\s*(?:get|headers|query)\b/;
+
 /**
  * Brace structure of one body, computed once (review r18: the old per-`if` backwards walks were quadratic, 17 s on a
  * 3,000-line handler): `parent[i]` is the index of the `{` enclosing position i's block, via `encl(pos)`.
@@ -74,9 +119,35 @@ function credentialGateImpl(body) {
   // second review (heldout2 V7): `const token = req.headers.authorization; if (!token) 401` checks that SOME header was
   // sent, not who sent it. A holder counts only when the credential went through a call (verifyJwt(...),
   // sessions.get(...)); a direct test counts only for values an upstream auth step sets (req.user, req.principal).
+  // round 24 (ruling 1): ...and only through a call that verifies: jwt.decode, a base64 / JSON parse of the token, a
+  // header getter or string slicing check nothing, and an async verifier that is not awaited hands back a Promise
   const holders = new Set();
-  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]{0,400})/g)) if (CRED_READ.test(m[2]) && /[\w$\])]\s*\(/.test(m[2])) holders.add(m[1]);
-  const isCred = (expr) => { const t = expr.trim(); if (VERIFIED_DIRECT.test(t) && new RegExp(`^(?:${VERIFIED_DIRECT.source})[\\w$.?]*$`).test(t)) return true; const id = t.match(/^([A-Za-z_$][\w$]*)[\w$.?]*$/); return !!id && holders.has(id[1]); };
+  const locals = new Map();
+  for (const m of body.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*(?::[^=;\n]+)?=\s*([^;\n]{0,400})/g)) {
+    locals.set(m[1], m[2]);
+    if (CRED_READ.test(m[2]) && /[\w$\])]\s*\(/.test(m[2]) && verifyingCalls(m[2]).length && asyncVerifiersAwaited(m[2])) holders.add(m[1]);
+  }
+  // round 24 (ruling 1): an identity this body assigns from the request itself (`req.user = JSON.parse(req.headers[...])`,
+  // `req.user = { id: req.headers['x-user-id'] }`, through a local) with no verifying call is spoofable: req.user tested
+  // afterwards in this body is not a verified caller
+  // A lookup keyed by a non-secret value the caller sent (`User.findById(req.headers['x-user-id'])`) is no check either:
+  // a call counts only when the request value is a credential (authorization, cookie, key, token, session) or the call
+  // itself verifies.
+  const fromRequest = (expr, depth = 0) => {
+    const calls = verifyingCalls(expr);
+    const weak = !calls.length || !asyncVerifiersAwaited(expr);
+    if (REQUEST_IDENTITY_SRC.test(expr)) {
+      if (weak) return true;
+      const credish = /authorization|cookie|api[-_]?key|token|session|bearer|jwt|secret|signature|\bsid\b/i.test(expr);
+      if (!credish && !calls.some(c => /verif|validat|authenticat|introspect|compare|check/i.test(c))) return true;
+      return false;
+    }
+    if (weak && depth < 2) for (const id of new Set([...String(expr).matchAll(/(?<![\w$.])([A-Za-z_$][\w$]*)/g)].map(x => x[1]))) if (locals.has(id) && fromRequest(locals.get(id), depth + 1)) return true;
+    return false;
+  };
+  let spoofed = false;
+  for (const m of body.matchAll(/\b(?:req|request)\s*\.\s*(?:user|principal)\s*=(?![=>])\s*([^;\n]{1,400})|\bctx\s*\.\s*state\s*\.\s*user\s*=(?![=>])\s*([^;\n]{1,400})/g)) if (fromRequest(m[1] ?? m[2])) { spoofed = true; break; }
+  const isCred = (expr) => { const t = expr.trim(); if (!spoofed && VERIFIED_DIRECT.test(t) && new RegExp(`^(?:${VERIFIED_DIRECT.source})[\\w$.?]*$`).test(t)) return true; const id = t.match(/^([A-Za-z_$][\w$]*)[\w$.?]*$/); return !!id && holders.has(id[1]); };
   const negTest = (cond) => {
     for (const m of cond.matchAll(/!\s*\(?\s*([A-Za-z_$][\w$.?]*)/g)) if (isCred(m[1])) return true;
     for (const m of cond.matchAll(/([A-Za-z_$][\w$.?]*)\s*===?\s*(?:null|undefined)\b/g)) if (isCred(m[1])) return true;
@@ -149,7 +220,8 @@ export function gateBehaviour(body0) {
       if (cClose < 0) continue;
       const catchText = body.slice(cOpen, cClose + 1);
       const verifies = VERIFY_CALL.test(tryText) && (CRED_READ.test(tryText) || /\b(?:token|bearer|jwt|session|cookie|apiKey|authorization)\b/i.test(tryText) || CRED_READ.test(body));
-      if (verifies && REJECTS_CATCH.test(catchText)) return 'verifies the caller\'s credential inside try and rejects in catch';
+      // round 24 (ruling 1): an async verifier that is not awaited rejects later, outside this try: nothing is caught
+      if (verifies && REJECTS_CATCH.test(catchText) && asyncVerifiersAwaited(tryText)) return 'verifies the caller\'s credential inside try and rejects in catch';
     }
     // verify(token, key, (err, user) => { if (err) reject; ... })  — bounded lookahead, so no quadratic scan
     const cb = /(?:verify\w*|authenticate\w*)\s*\([^;]{0,300}?\(\s*(err\w*|e|error)\b[^)]{0,80}\)\s*(?:=>)?\s*\{/i.exec(flat);

@@ -42,7 +42,9 @@ const AC = ['164.312(a)(1)', '164.312(d)'];
 const CLEAN_STATES = new Set(['inventory-needs-confirmation', 'no-gaps-found', 'no-findings']);
 const main = (r) => r.findings.filter(f => f.tier !== 'likely-safe');
 const NOTE = 'compared every entry point with the router files and the deploy manifest';
-const bound = (root) => { const s = F.scanInventory(root); return { scanId: s.scanId, codeHash: s.codeHash, inventoryHash: s.inventoryHash, optionsHash: s.optionsHash }; };
+// round 24 (ruling 2): a confirmation needs the confirmer to have been served every page of the inventory; the hash is
+// the one computed over what was received (the scan's own inventory hash is no longer served)
+const bound = (root, by) => { const first = F.inventoryPage(root, { page: 1, pageSize: 500 }, { by }); const got = [...(first.inventory || [])]; for (let p = 2; p <= first.pages; p++) got.push(...F.inventoryPage(root, { page: p, pageSize: 500 }, { by }).inventory); return { scanId: first.scanId, codeHash: first.codeHash, inventoryHash: F.receivedHashOf(got), optionsHash: first.optionsHash }; };
 const entryAt = (r, method, path) => inv(r).find(e => e.method === method && e.path === path);
 
 // ── a realistic Express clinic (the audit's T1 shape, my own text) ─────────────────────────────────────────────────
@@ -282,11 +284,11 @@ test('the audit T6x shape: a dynamic loader plus an exclude list is partially as
     assert.equal(s.status, 'partially-assessed', s.summary);
     assert.match(s.summary, /records\.js/);
   }
-  assert.throws(() => F.confirmInventory(root, { note: NOTE, ...bound(root) }, { by: 'dr-bob' }), e => e.status === 409);
+  assert.throws(() => F.confirmInventory(root, { note: NOTE, ...bound(root, 'dr-bob') }, { by: 'dr-bob' }), e => e.status === 409);
 });
 
 // ── Ruling 2: a confirmation is bound to everything that produced it ───────────────────────────────────────────────
-test('coverage carries an inventory hash and an options hash; the inventory view and the HIPAA rows show them', async () => {
+test('coverage carries an inventory hash and an options hash; the HIPAA rows show the options hash (round 24: never the inventory hash)', async () => {
   const root = seed({ ...CLINIC, 'src/app.js': clinicApp() });
   const r = scanRepo(root, OPTS);
   assert.match(r.coverage.inventoryHash, /^[0-9a-f]{64}$/);
@@ -298,22 +300,22 @@ test('coverage carries an inventory hash and an options hash; the inventory view
   const v = F.scanInventory(root);
   assert.equal(v.inventoryHash, r.coverage.inventoryHash); assert.equal(v.optionsHash, r.coverage.optionsHash);
   const row = F.hipaaAppFor(root).safeguards.find(s => s.id === AC[0]);
-  assert.equal(row.inventoryHash, r.coverage.inventoryHash); assert.equal(row.optionsHash, r.coverage.optionsHash);
-  // round 23 (ruling 3): the inventory hash sent is the one the panel computed over the entries it received
-  const view = await M.loadInventory(async (page, size) => F.inventoryPage(root, { page, pageSize: size }));
-  assert.equal(view.hash, row.inventoryHash);
-  assert.deepEqual(M.confirmBody(root, NOTE, row, view), { root, note: NOTE, scanId: row.scanId, codeHash: row.codeHash, inventoryHash: row.inventoryHash, optionsHash: row.optionsHash });
+  assert.equal(row.inventoryHash, undefined, 'round 24 (ruling 2): the inventory hash is not served'); assert.equal(row.optionsHash, r.coverage.optionsHash);
+  // round 23 (ruling 3) / round 24 (ruling 2): the hash sent is the one the panel computed over the entries it received
+  const view = await M.loadInventory(async (page, size) => F.inventoryPage(root, { page, pageSize: size }, { by: 'dr-alice' }));
+  assert.equal(view.hash, F.receivedHashOf(v.inventory));
+  assert.deepEqual(M.confirmBody(root, NOTE, row, view), { root, note: NOTE, scanId: row.scanId, codeHash: row.codeHash, inventoryHash: view.hash, optionsHash: row.optionsHash });
 });
 
 test('confirming needs all four bindings; a missing or stale inventory or options hash is refused with 409', () => {
   const root = seed({ ...CLINIC, 'src/app.js': clinicApp() });
   F.recordScan(root, scanRepo(root, OPTS));
-  const b = bound(root);
+  const b = bound(root, 'dr-alice');
   assert.throws(() => F.confirmInventory(root, { note: NOTE, scanId: b.scanId, codeHash: b.codeHash }, { by: 'dr-alice' }), e => e.status === 409);
   assert.throws(() => F.confirmInventory(root, { note: NOTE, ...b, inventoryHash: 'ab'.repeat(32) }, { by: 'dr-alice' }), e => e.status === 409);
   assert.throws(() => F.confirmInventory(root, { note: NOTE, ...b, optionsHash: 'cd'.repeat(32) }, { by: 'dr-alice' }), e => e.status === 409);
   const c = F.confirmInventory(root, { note: NOTE, ...b }, { by: 'dr-alice' });
-  assert.equal(c.inventoryHash, b.inventoryHash); assert.equal(c.optionsHash, b.optionsHash);
+  assert.equal(c.optionsHash, b.optionsHash);
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'no-gaps-found');
 });
 
@@ -321,7 +323,7 @@ test('a later scan with the same code but another inventory or other options res
   const root = seed({ ...CLINIC, 'src/app.js': clinicApp() });
   const r = scanRepo(root, OPTS);
   F.recordScan(root, r);
-  F.confirmInventory(root, { note: NOTE, ...bound(root) }, { by: 'dr-alice' });
+  F.confirmInventory(root, { note: NOTE, ...bound(root, 'dr-alice') }, { by: 'dr-alice' });
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'no-gaps-found');
   // same code, another inventory (as a different scanner input would give)
   const r2 = structuredClone(r); r2.coverage.inventoryHash = 'ef'.repeat(32);
@@ -331,7 +333,7 @@ test('a later scan with the same code but another inventory or other options res
   assert.notEqual(F.hipaaAppFor(root).safeguards[0].status, 'no-gaps-found');
   // confirm again, then a scan with other options
   F.recordScan(root, scanRepo(root, OPTS));
-  F.confirmInventory(root, { note: NOTE, ...bound(root) }, { by: 'dr-alice' });
+  F.confirmInventory(root, { note: NOTE, ...bound(root, 'dr-alice') }, { by: 'dr-alice' });
   F.recordScan(root, scanRepo(root, { ...OPTS, timeBudgetMs: 60_000 }));
   assert.ok(F.inventoryConfirmation(root).reset, 'reset by other options');
   assert.match(F.inventoryConfirmation(root).reset.why, /option/);
@@ -340,7 +342,7 @@ test('a later scan with the same code but another inventory or other options res
 test('a scan with an exclude list cannot reach the confirmed state: partially assessed, naming the exclusion; a confirmation from a full scan resets', () => {
   const root = seed({ ...CLINIC, 'src/app.js': clinicApp(), 'tools/seed.js': 'module.exports = 1;\n' });
   F.recordScan(root, scanRepo(root, OPTS));
-  F.confirmInventory(root, { note: NOTE, ...bound(root) }, { by: 'dr-alice' });
+  F.confirmInventory(root, { note: NOTE, ...bound(root, 'dr-alice') }, { by: 'dr-alice' });
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'no-gaps-found');
   const r = scanRepo(root, { ...OPTS, exclude: ['tools'] });
   F.recordScan(root, r);
@@ -350,7 +352,7 @@ test('a scan with an exclude list cannot reach the confirmed state: partially as
     assert.equal(s.status, 'partially-assessed', s.summary);
     assert.match(s.summary, /exclu/i); assert.match(s.summary, /tools/);
   }
-  assert.throws(() => F.confirmInventory(root, { note: NOTE, ...bound(root) }, { by: 'dr-alice' }), e => e.status === 409 && /exclu/i.test(e.message));
+  assert.throws(() => F.confirmInventory(root, { note: NOTE, ...bound(root, 'dr-alice') }, { by: 'dr-alice' }), e => e.status === 409 && /exclu/i.test(e.message));
 });
 
 test('the audit T4 shape: a route added to a git-ignored file that shipped code requires resets the confirmation', () => {
@@ -364,7 +366,7 @@ test('the audit T4 shape: a route added to a git-ignored file that shipped code 
   const r1 = scanRepo(root, OPTS);
   F.recordScan(root, r1);
   for (const id of AC) assert.equal(F.hipaaAppFor(root).safeguards.find(x => x.id === id).status, 'inventory-needs-confirmation');
-  F.confirmInventory(root, { note: NOTE, ...bound(root) }, { by: 'dr-alice' });
+  F.confirmInventory(root, { note: NOTE, ...bound(root, 'dr-alice') }, { by: 'dr-alice' });
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'no-gaps-found');
   // a gated stats route becomes a gated stats route plus one more gated route: the code hash still changes
   const p = join(root, 'src/routes/local-admin.js');
@@ -417,7 +419,7 @@ test('clean app A (Express, refresh tokens verified, logout gated, liveness ping
   assert.equal(entryAt(r, 'POST', '/auth/logout')?.state, 'gated');
   for (const id of AC) assert.equal(hip(root, r)[id].status, 'inventory-needs-confirmation', `${id}: ${hip(root, r)[id].summary} ${JSON.stringify(inv(r))}`);
   F.recordScan(root, r);
-  F.confirmInventory(root, { note: NOTE, ...bound(root) }, { by: 'dr-alice' });
+  F.confirmInventory(root, { note: NOTE, ...bound(root, 'dr-alice') }, { by: 'dr-alice' });
   assert.equal(F.hipaaAppFor(root).safeguards[0].status, 'no-gaps-found');
 });
 

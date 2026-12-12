@@ -365,7 +365,7 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       const ep = (k) => `${k} entry point${k === 1 ? '' : 's'}`;
       // round 22 (ruling 2): valid only for the same code, the same inventory and the same scan options
       const hashOk = !!(confirmation && !confirmation.reset && cov?.codeHash && confirmation.codeHash === cov.codeHash && cov.inventoryHash && confirmation.inventoryHash === cov.inventoryHash && cov.optionsHash && confirmation.optionsHash === cov.optionsHash && !ps.length);
-      if (confirmation) confirmationOut = { by: confirmation.by, via: confirmation.via ?? null, at: confirmation.at, note: confirmation.note ?? null, codeHash: confirmation.codeHash, inventoryHash: confirmation.inventoryHash ?? null, optionsHash: confirmation.optionsHash ?? null, entryCount: confirmation.entryCount, scanId: confirmation.scanId ?? null, reset: confirmation.reset || null, valid: hashOk, singleOperator: !!confirmation.singleOperator };
+      if (confirmation) confirmationOut = { by: confirmation.by, via: confirmation.via ?? null, at: confirmation.at, note: confirmation.note ?? null, codeHash: confirmation.codeHash, optionsHash: confirmation.optionsHash ?? null, entryCount: confirmation.entryCount, scanId: confirmation.scanId ?? null, reset: confirmation.reset || null, valid: hashOk, singleOperator: !!confirmation.singleOperator };
       const when = (t) => { try { return new Date(t).toISOString(); } catch { return String(t); } };
       const staleNote = confirmation && !hashOk ? ` An earlier confirmation by ${confirmation.by} (${when(confirmation.at)}) was reset: ${confirmation.reset?.why || 'it was given for different code, another inventory or other scan options'}, so the inventory must be confirmed again.` : '';
       if (wasScanned && cov && inventory && entryCount === 0) {
@@ -398,12 +398,15 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       const part = (g) => `${g.key === 'exclude list' ? `exclude list ${g.examples.join(', ')}` : `${g.counted || g.count} ${g.key}${g.examples.length ? ` (${g.examples.slice(0, 2).join(', ')}${(g.counted || g.count) > 2 ? ', ...' : ''})` : ''}`}`;
       summary = `${summary} Not analysed by policy (each listed with its reason): ${notAnalysed.slice(0, 6).map(part).join('; ')}${notAnalysed.length > 6 ? '; ...' : ''}.`;
     }
-    const scanCtx = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') ? { scanId, codeHash: cov?.codeHash ?? null, inventoryHash: cov?.inventoryHash ?? null, optionsHash: cov?.optionsHash ?? null, publicData: cov?.publicData ?? null, partialScan: ps } : {};
+    const scanCtx = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') ? { scanId, codeHash: cov?.codeHash ?? null, optionsHash: cov?.optionsHash ?? null, publicData: cov?.publicData ?? null, partialScan: ps } : {};
     return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, ...scanCtx, ...(confirmationOut ? { confirmation: confirmationOut } : {}), notAnalysed, coverage: covered, likelySafeShown: structural.length, advisoriesShown: advisories.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };
   });
-  return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: cov, safeguards };
+  return { spec: HIPAA_SPEC, disclaimer: HIPAA_SCAN_DISCLAIMER, observedAt: new Date(now).toISOString(), target: { kind: 'scanned-app', root: String(root || ''), label: `the scanned application at ${root} (its code findings), not this Chandra install` }, coverage: servedCoverageOf(cov), safeguards };
 }
 const SEV = { critical: 0, high: 1, medium: 2, low: 3 };
+// round 24 (ruling 2): the scan's inventory hash (and its canonical form) is never served: a confirmation needs proof the
+// person fetched every page, not an echo of a value the server hands out
+function servedCoverageOf(cov) { if (!cov || typeof cov !== 'object') return cov ?? null; const { inventoryHash: _h, inventoryHashPrefix: _p, ...rest } = cov; return rest; }
 
 /** The HIPAA section of an evidence pack. */
 export function hipaaSection({ now = Date.now(), facts = observeControls() } = {}) {

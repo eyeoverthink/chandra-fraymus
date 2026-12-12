@@ -13,7 +13,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { prepare, lineIndex, matching, splitArgs, statementEnd, enclosingBlockEnds, shannonEntropy } from './lexer.js';
 import { likelySafe, maskSecrets, SECRET_RULE_IDS } from './tier.js';
-import { buildAuthModel, gateBehaviour } from './auth-model.js';
+import { buildAuthModel, gateBehaviour, ASYNC_VERIFY, awaitedAt } from './auth-model.js';
 import { ROUTE_OBJ_NAME } from './router-graph.js';
 export { SECRET_RULE_IDS };
 
@@ -1334,6 +1334,22 @@ export function analyzeSource(relPath, text, opts = {}) {
     if (!secret && /checksum|\.md5\b|etag|fingerprint|cache[-_ ]?key|dedup/i.test(`${lineCode} ${relPath.split('/').pop()} ${fnName}`)) suppress('js/weak-hash', m.index, `${label} is a weak hash.`, `${label} is used as a file checksum or cache key on this line, not to protect a secret`);
     else push('js/weak-hash', m.index, secret ? `${label} hashes a secret, credential or patient value here; it is fast to brute-force (use bcrypt/scrypt/argon2 for secrets, SHA-256 or HMAC for integrity).` : `${label} is a weak hash.`, secret ? { severity: 'medium' } : {});
   });
+  // round 24 (ruling 4): the literal behind a secret expression: `'lit'`, `process.env.K || 'lit'` (or ??), or a name
+  // this file declares as one of those. { value, fallback, name, at } or null. An empty fallback is not a secret.
+  const secretLiteral = (t) => { const x = String(t).trim().match(/^(['"`])((?:(?!\1).)*)\1$/s); return x && !/\$\{/.test(x[2]) ? x[2] : null; };
+  const secretFallback = (t) => { const x = String(t).trim().match(/^(?:process\s*\.\s*env(?:\s*\.\s*[\w$]+|\s*\[[^\]]+\])|[A-Za-z_$][\w$.]*)\s*(?:\|\||\?\?)\s*(['"`])((?:(?!\1).)*)\1$/s); return x && !/\$\{/.test(x[2]) && x[2].length ? x[2] : null; };
+  const secretValue = (t0) => {
+    const t = String(t0).trim();
+    const fb = secretFallback(t); if (fb != null) return { value: fb, fallback: true, name: null, at: null };
+    if (!/^[A-Za-z_$][\w$]*$/.test(t)) return null;
+    for (const d of code.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+${t.replace(/\$/g, '\\$')}\s*(?::[^=;\n]+)?=\s*([^;\n]+)`, 'g'))) {
+      if (mask[d.index]) continue;
+      const lit = secretLiteral(d[1]); if (lit) return { value: lit, fallback: false, name: t, at: d.index };
+      const f = secretFallback(d[1]); if (f != null) return { value: f, fallback: true, name: t, at: d.index };
+      return null;
+    }
+    return null;
+  };
   // JWT
   { const re = /algorithms?\s*:\s*\[?[^\]\n;]*['"]none['"]/gi; let m;
     while ((m = re.exec(code))) push('jwt/none-algorithm', m.index, 'The "none" algorithm is accepted.'); }
@@ -1347,6 +1363,13 @@ export function analyzeSource(relPath, text, opts = {}) {
       if (lit && !/\$\{/.test(lit[2])) {
         if (lit[2].length < 32) push('jwt/weak-secret', m.index, `JWT secret is a ${lit[2].length}-character literal.`);
         else push('js/hardcoded-secret', m.index, 'JWT secret is a string literal.');
+      } else {
+        // round 24 (ruling 4): `process.env.K || 'secret'`, or a constant that holds a literal or a literal fallback
+        const s = secretValue(code.slice(secretArg.start, secretArg.end));
+        if (s) {
+          const what = `JWT ${isVerify ? 'verification' : 'signing'} secret${s.name ? ` ${s.name}` : ''} ${s.fallback ? `falls back to a ${s.value.length}-character string literal when the environment variable is unset` : `is a ${s.value.length}-character string literal`}`;
+          push(s.value.length < 32 ? 'jwt/weak-secret' : 'js/hardcoded-secret', s.at ?? m.index, `${what}.`);
+        }
       }
     }
     if (/^jws\./.test(m[0]) && isVerify) push('jwt/no-algorithm-pin', m.index, 'jws.verify reads the algorithm from the token header.');
@@ -1379,7 +1402,11 @@ export function analyzeSource(relPath, text, opts = {}) {
     const a = c.args[0]; if (!a) return;
     const t = code.slice(a.start, a.end).trim();
     const lit = t.match(/^(['"`])((?:(?!\1).)*)\1$/s) || t.match(/secret\s*:\s*(['"`])((?:(?!\1).)*)\1/s);
-    if (lit && lit[2].length >= 3 && !/\$\{/.test(lit[2])) push('js/hardcoded-secret', m.index, 'Cookie/session signing secret is a string literal.');
+    if (lit && lit[2].length >= 3 && !/\$\{/.test(lit[2])) { push('js/hardcoded-secret', m.index, 'Cookie/session signing secret is a string literal.'); return; }
+    // round 24 (ruling 4): a secret that falls back to a literal, or a constant holding a literal or a literal fallback
+    const sec = t.match(/^\{[\s\S]*?\bsecret\s*:\s*([^,}\n]+)/) || (/^\{/.test(t) ? null : [null, t]);
+    const s = sec ? secretValue(sec[1]) : null;
+    if (s && s.value.length >= 3) push('js/hardcoded-secret', s.at ?? m.index, `Cookie/session signing secret ${s.fallback ? 'falls back to a string literal when the environment variable is unset' : 'is a string literal'}${s.name ? ` (${s.name})` : ''}.`);
   });
 
   // round 19 (mono M6): request input passed to a function in ANOTHER scanned file (a workspace package, a helper module)
@@ -1814,18 +1841,34 @@ const wholeBodyRe = (src) => new RegExp([
   String.raw`\.\s*(?:insert\w*|create\w*|save|update\w*|upsert|build|bulkCreate|set|values|merge)\s*\(\s*(?:await\s+)?${src}\s*[,)]`,
   String.raw`\bnew\s+[A-Z][\w$]*\s*\(\s*${src}\s*[,)]`,
   String.raw`\[\s*${src}\s*[\],]`,
+  // round 24 (ruling 3): prisma `data: req.body`, mongo `$set: req.body`, and the update document passed as the second
+  // argument (mongoose findByIdAndUpdate(id, req.body), updateOne(filter, req.body), sequelize-style update(filter, body))
+  String.raw`(?:\bdata|\$set|\$setOnInsert)\s*:\s*(?:await\s+)?${src}\s*[,}]`,
+  String.raw`\.\s*(?:findByIdAndUpdate|findOneAndUpdate|findOneAndReplace|updateOne|updateMany|replaceOne|update|upsert)\s*\(\s*(?:[^;()]|\([^;()]*\))*?,\s*(?:await\s+)?${src}\s*[,)]`,
 ].join('|'));
 const WHOLE_BODY_RE = wholeBodyRe(BODY_SRC);
 /** Round 23 (ruling 2): how a handler writes the whole request body into the store, or null. */
 export function massAssignment(text) {
-  const t = String(text || '');
+  let t = String(text || '');
   if (!WRITE_RE.test(t)) return null;
+  // round 24: hashing the body (a webhook HMAC check: createHmac(...).update(req.body)) writes nothing to a store
+  if (/\bcreate(?:Hash|Hmac|Sign|Verify|Cipheriv|Decipheriv)\s*\(/.test(t)) {
+    t = t.replace(/\bcreate(?:Hash|Hmac|Sign|Verify|Cipheriv|Decipheriv)\s*\((?:[^()]|\([^()]*\))*\)\s*\.\s*update\s*\(/g, s => s.replace(/update\s*\($/, 'digestOf('));
+    for (const v of [...t.matchAll(/\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(?:[\w$]+\s*\.\s*)?create(?:Hash|Hmac|Sign|Verify|Cipheriv|Decipheriv)\s*\(/g)].map(x => x[1])) {
+      t = t.replace(new RegExp(String.raw`(?<![\w$.])${v.replace(/\$/g, '\\$')}\s*\.\s*update\s*\(`, 'g'), `${v}.digestOf(`);
+    }
+  }
   const m = t.match(WHOLE_BODY_RE);
   if (m) return m[0].replace(/\s+/g, ' ').slice(0, 60);
-  // an alias of the whole body: const data = req.body; insert(data)
-  for (const a of t.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*${BODY_SRC}\s*(?:;|\n|$)`, 'g'))) {
-    const hit = t.match(wholeBodyRe(String.raw`\b${a[1].replace(/\$/g, '\\$')}\b`));
-    if (hit) return `${a[0].trim().replace(/;$/, '')}; ${hit[0].replace(/\s+/g, ' ').slice(0, 50)}`;
+  // an alias of the whole body: const data = req.body; insert(data). Round 24 (ruling 3): the rest of the body after
+  // a few fields are taken out (`const { id, ...rest } = req.body`) still carries every other field the caller sent
+  const aliases = [
+    ...[...t.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*${BODY_SRC}\s*(?:;|\n|$)`, 'g'))].map(a => [a[1], a[0], a.index + a[0].length]),
+    ...[...t.matchAll(new RegExp(String.raw`\b(?:const|let|var)\s*\{[^{}]*?\.\.\.\s*([A-Za-z_$][\w$]*)\s*\}\s*=\s*(?:await\s+)?${BODY_SRC}${NOT_MEMBER}`, 'g'))].map(a => [a[1], a[0], a.index + a[0].length]),
+  ];
+  for (const [name, decl, after] of aliases) {
+    const hit = t.slice(after).match(wholeBodyRe(String.raw`\b${name.replace(/\$/g, '\\$')}\b`));
+    if (hit) return `${decl.trim().replace(/;$/, '')}; ${hit[0].replace(/\s+/g, ' ').slice(0, 50)}`;
   }
   return null;
 }
@@ -2113,9 +2156,21 @@ function credentialGates(body, target) {
     const open = vm[0].endsWith('(') ? vm.index + vm[0].length - 1 : -1;
     const close = open >= 0 ? matching(flat, open) : -1;
     const end = close >= 0 ? close + 1 : vm.index + vm[0].length;
+    if (unawaitedVerify(flat, vm, open, close)) continue;                                        // round 24: a Promise decides nothing
     if (THROWING_VERIFY.test(vm[0]) ? throwGates(body, flat, vm.index, target) : boolGates(body, flat, vm.index, end, target)) return true;
   }
   return false;
+}
+/** Round 24 (ruling 1): an async verifier (bcrypt.compare, argon2.verify, jose jwtVerify ...) whose Promise is not awaited. */
+function unawaitedVerify(flat, vm, open, close) {
+  return ASYNC_VERIFY.test(vm[0]) && !awaitedAt(flat, vm.index, open, close);
+}
+/** Round 24 (ruling 1): a helper that returns a Promise (it awaits, or calls an async verifier): its call must be awaited. */
+const ASYNC_VERIFY_G = new RegExp(ASYNC_VERIFY.source, 'g');
+function promiseHelper(d) {
+  const b = String(d?.body || '');
+  ASYNC_VERIFY_G.lastIndex = 0;
+  return /\bawait\b|\.\s*then\s*\(|\bnew\s+Promise\b/.test(prepare(b).flat) || ASYNC_VERIFY_G.test(b);
 }
 
 function pathToRegex(p) {
@@ -2211,9 +2266,12 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // round 23 (ruling 1): every check in the body, each with how its failure shows: a value to test, or a throw
     const checks = [];
     const bflat = prepare(body).flat;
+    // round 24 (ruling 1): an async verifier whose Promise is not awaited is no check (the Promise is always truthy)
+    let unawaited = null;
     for (const vm of body.matchAll(VERIFY_CRED_RE)) {
       const open = vm[0].endsWith('(') ? vm.index + vm[0].length - 1 : -1;
       const close = open >= 0 ? matching(bflat, open) : -1;
+      if (unawaitedVerify(bflat, vm, open, close)) { unawaited ||= vm[0].replace(/\s+/g, '').replace(/\($/, '()'); continue; }
       checks.push({ pos: vm.index, end: close >= 0 ? close + 1 : vm.index + vm[0].length, throws: THROWING_VERIFY.test(vm[0]), what: vm[0].replace(/\s+/g, '').replace(/\($/, '()') });
     }
     for (const cm of body.matchAll(/(?<![\w$.])((?:[A-Za-z_$][\w$]*\.)?[A-Za-z_$][\w$]*)\s*\(/g)) {
@@ -2228,6 +2286,8 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
         // a helper that throws when its own check fails refuses the caller itself; any other helper hands back a value
         const helperThrows = /\bthrow\b/.test(prepare(d.body).flat) && credentialGates(d.body, d.body.length);
         const open = cm.index + cm[0].length - 1, close = matching(bflat, open);
+        // round 24 (ruling 1): a helper that returns a Promise decides nothing unless its call is awaited
+        if (promiseHelper(d) && !awaitedAt(bflat, cm.index, open, close)) { unawaited ||= `${cm[1]}() (${x.what})`; continue; }
         checks.push({ pos: cm.index, end: close >= 0 ? close + 1 : open + 1, throws: helperThrows, what: `${cm[1]}() (${x.what})` });
       }
     }
@@ -2237,7 +2297,7 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // a session must refuse the caller when the check fails, BEFORE it issues, on every path (round 23, ruling 1)
     const writes = WRITE_RE.test(text);
     const gating = issue ? checks.find(c => (c.throws ? throwGates(body, bflat, c.pos, issue.pos) : boolGates(body, bflat, c.pos, c.end, issue.pos))) : null;
-    const v = { issue, verify: gating || verify, ungated: !!(issue && verify && !gating), verifiedFirst: issue ? !!gating : !!(verify && (rejects || !writes)) };
+    const v = { issue, verify: gating || verify, unawaited, ungated: !!(issue && verify && !gating), verifiedFirst: issue ? !!gating : !!(verify && checks.length && (rejects || !writes)) };
     flowCache.set(body, v);
     return v;
   };
@@ -2556,6 +2616,17 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     const judged = mws.map(t => ({ t, ...gate(t) }));
     const chainGate = judged.find(j => j.gate);
     const touchesPhi = PHI_ROUTE.test(full) || PHI_DATA.test(handlerText) || touchesPhiBody(hr.body);
+    // round 24 (ruling 3): a write of the whole request body is a gap on every route, gated or not: behind a gate, any
+    // signed-in caller can still set its own role, admin or permission flag (the 164.312(a)(1) failure)
+    const mass = !isRead && hr.resolved ? massAssignment(expanded(hr.body)) : null;
+    if (mass) {
+      const gatedBy = chainGate ? chainGate.why : st.state === 'gated' ? st.why : null;
+      if (opts.authStats) opts.authStats.endpoints++;
+      entry('gap', `it writes the whole request body into the store (${mass})${gatedBy ? `; it is behind a gate (${String(gatedBy).slice(0, 120)}), but any caller who passes it` : ': the caller'} can set any field, a role, admin or permission flag included; pick the fields explicitly`);
+      findings.push({ ruleId: 'express/missing-auth', line, col: li.colOf(r.pos), snippet: code.slice(li.starts[line - 1], li.starts[line] ?? code.length).trim().slice(0, 200),
+        message: `${method.toUpperCase()} ${full || '(dynamic path)'} writes the whole request body into the store (${mass})${gatedBy ? ' behind its gate: any signed-in caller' : ' with no gate: the caller'} can set any field, including a role or admin flag (mass assignment).`, massAssignment: true });
+      continue;
+    }
     // a read is a gap when it serves protected records: a patient-data path or query, or one record (`/:id`) next to
     // routes or routers that need a login. Round 22 (rulings 1 and 3): any other ungated read is public only when it
     // touches no data store, or reads only tables on the scan root's public-data list; another table is "unknown"; a
@@ -2610,20 +2681,15 @@ function findAuthGaps(file, li, findings, opts, suppressed = [], relPath = 'file
     // a handler that checks a credential it was sent and then issues a session or token is a sign-in (public by design);
     // one that checks the caller and issues nothing is gated by that check
     if (selfGate && !(af?.issue && af.verifiedFirst)) { entry('gated', `${selfWho} checks the caller itself: ${selfGate}`); ls(`${selfWho} checks the caller itself: ${selfGate}`); continue; }
-    // round 23 (ruling 2): a write of the whole request body sets privileges from the body, whatever else it checks
-    const mass = !isRead && hr.resolved ? massAssignment(expanded(hr.body)) : null;
-    if (mass) {
-      entry('gap', `it writes the whole request body into the store (${mass}): the caller can set any field, a role, admin or permission flag included; pick the fields explicitly`);
-      findings.push({ ...base, message: `${method.toUpperCase()} ${full} writes the whole request body into the store (${mass}) with no gate: the caller can set any field, including a role or admin flag (mass assignment).${decoyNote}${mountNote}` });
-      continue;
-    }
+    // round 23 (ruling 2) / round 24 (ruling 3): a write of the whole request body was judged above, gated or not
     if (af?.verifiedFirst) { entry('public', `a real sign-in, sign-up or OAuth callback: its handler checks a credential (${af.verify.what})${af.issue ? ` and a failed check refuses the caller on every path before it issues a session or token (${af.issue.what})` : ', and refuses the caller otherwise'}`); continue; }
     const acct = !isRead && hr.resolved ? accountFlow(hr.body) : null;
     if (acct?.gap) { entry('gap', acct.gap); findings.push({ ...base, message: `${method.toUpperCase()} ${full}: ${acct.gap}.${decoyNote}${mountNote}` }); continue; }
     if (acct) { entry('public', acct); continue; }
     if (af?.issue && af.ungated) {
       // round 23 (ruling 1): a check whose result does not decide the flow is no check
-      const why = `it calls ${af.verify.what}, but the result does not decide whether the caller is refused before it issues a session or token (${af.issue.what}): the result is ignored, used only after the token is issued, or checked on only one path, so anyone can sign in as any account`;
+      const why = af.unawaited ? `it calls ${af.unawaited} without await: the check returns a Promise, which is always truthy, so a wrong password or a bad token still passes and the handler issues a session or token (${af.issue.what}): anyone can sign in as any account`
+        : `it calls ${af.verify.what}, but the result does not decide whether the caller is refused before it issues a session or token (${af.issue.what}): the result is ignored, used only after the token is issued, or checked on only one path, so anyone can sign in as any account`;
       entry('gap', why);
       findings.push({ ...base, message: `${method.toUpperCase()} ${full} issues a session or token (${af.issue.what}) whatever ${af.verify.what} returns: a failed check does not refuse the caller first, so anyone can sign in as any account.${decoyNote}${mountNote}` });
       continue;

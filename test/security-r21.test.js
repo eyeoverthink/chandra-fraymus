@@ -39,6 +39,9 @@ const main = (r, re) => r.findings.filter(f => f.tier !== 'likely-safe' && re.te
 const hip = (root, r, confirmation = null) => Object.fromEntries(hipaaForScan({ root, findings: r.findings, scanned: true, coverage: r.coverage, confirmation }).safeguards.map(s => [s.id, s]));
 const inv = (r) => r.coverage.auth.entries || [];
 const AC = ['164.312(a)(1)', '164.312(d)'];
+// round 24 (ruling 2): a confirmation needs the confirmer to have been served every page of the inventory; the hash is
+// the one computed over what was received (the scan's own inventory hash is no longer served)
+const bound = (root, by) => { const first = F.inventoryPage(root, { page: 1, pageSize: 500 }, { by }); const got = [...(first.inventory || [])]; for (let p = 2; p <= first.pages; p++) got.push(...F.inventoryPage(root, { page: p, pageSize: 500 }, { by }).inventory); return { scanId: first.scanId, codeHash: first.codeHash, inventoryHash: F.receivedHashOf(got), optionsHash: first.optionsHash }; };
 const PKG = '{"name":"clinic","private":true,"dependencies":{"express":"4.19.2","jsonwebtoken":"9.0.2","mysql2":"3.9.0"}}';
 const DB = "module.exports = { query: async () => [] };\n";
 const AUTH = "const jwt = require('jsonwebtoken');\nmodule.exports = function requireAuth(req, res, next) {\n  try { req.user = jwt.verify(String(req.headers.authorization).slice(7), process.env.PUB, { algorithms: ['RS256'] }); return next(); }\n  catch { return res.status(401).end(); }\n};\n";
@@ -259,8 +262,7 @@ test('confirmation: confirm, then the control reads "no gaps found in the confir
   const r1 = scanRepo(root, OPTS); F.recordScan(root, r1);
   assert.throws(() => F.confirmInventory(root, { note: 'ok' }, { by: 'dr-ops' }), /reason/);
   // r21b (ruling 2): a confirmation names the scan and code hash the person viewed
-  const seen = F.scanInventory(root);
-  const c = F.confirmInventory(root, { note: 'I compared every route with the deployed gateway config', scanId: seen.scanId, codeHash: seen.codeHash, inventoryHash: seen.inventoryHash, optionsHash: seen.optionsHash }, { by: 'dr-ops', via: 'test' });
+  const c = F.confirmInventory(root, { note: 'I compared every route with the deployed gateway config', ...bound(root, 'dr-ops') }, { by: 'dr-ops', via: 'test' });
   assert.equal(c.codeHash, r1.coverage.codeHash);
   assert.equal(c.entryCount, r1.coverage.auth.entryCount);
   let h = Object.fromEntries(F.hipaaAppFor(root).safeguards.map(s => [s.id, s]));
@@ -298,7 +300,7 @@ test('a gap, an unknown or an unmodelled entry overrides a confirmation', () => 
   for (const [name, line, want] of variants) {
     const root = seed({ ...CLEAN, 'db2.js': DB, 'extra.js': L("const express = require('express');", "const db = require('./db2');", 'const app = express();', line, 'app.listen(3001);') });
     const r = scanRepo(root, OPTS); F.recordScan(root, r);
-    { const seen = F.scanInventory(root); F.confirmInventory(root, { note: 'every route was reviewed by the platform team', scanId: seen.scanId, codeHash: seen.codeHash, inventoryHash: seen.inventoryHash, optionsHash: seen.optionsHash }, { by: 'dr-ops' }); }
+    F.confirmInventory(root, { note: 'every route was reviewed by the platform team', ...bound(root, 'dr-ops') }, { by: 'dr-ops' });
     const h = Object.fromEntries(F.hipaaAppFor(root).safeguards.map(s => [s.id, s]));
     assert.equal(h['164.312(a)(1)'].status, want, `${name}: ${h['164.312(a)(1)'].summary}`);
   }
@@ -318,12 +320,12 @@ test('HTTP: confirming an inventory is an admin write with a signed admin_audit 
   const root = seed(CLEAN); const r = scanRepo(root, OPTS); F.recordScan(root, r);
   const note = 'checked the route list against the reverse proxy config';
   assert.equal((await call('POST', '/api/security/findings/inventory/confirm', { token: runner, body: { root, note } })).status, 403);
-  const inv0 = await (await call('GET', `/api/security/findings/inventory?root=${encodeURIComponent(root)}`, { token: runner })).json();
+  const inv0 = await (await call('GET', `/api/security/findings/inventory?root=${encodeURIComponent(root)}`, { token: admin })).json();
   assert.equal(inv0.entryCount, r.coverage.auth.entryCount, JSON.stringify(inv0).slice(0, 400));
   assert.equal(inv0.codeHash, r.coverage.codeHash);
   assert.equal(inv0.confirmation, null);
   const prev = listReceipts({ kind: 'admin_audit', limit: 1 })[0]?.id ?? null;
-  const res = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { root, note, scanId: inv0.scanId, codeHash: inv0.codeHash, inventoryHash: inv0.inventoryHash, optionsHash: inv0.optionsHash } });
+  const res = await call('POST', '/api/security/findings/inventory/confirm', { token: admin, body: { root, note, scanId: inv0.scanId, codeHash: inv0.codeHash, inventoryHash: F.receivedHashOf(inv0.inventory), optionsHash: inv0.optionsHash } });
   assert.equal(res.status, 201, await res.clone().text());
   const rc = await newestAudit(prev);
   assert.ok(rc, 'an admin_audit receipt was written');
