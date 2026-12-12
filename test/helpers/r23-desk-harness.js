@@ -45,6 +45,9 @@ export async function startHarness(name, { orders = [], chat: chatIn = null } = 
   installSupportRoutes(app, deps); installFleetRoutes(app);
   app.use((err, _req, res, _next) => res.status(err.status || 500).json({ error: err.message }));
   const server = await new Promise(r => { const s = app.listen(0, '127.0.0.1', () => r(s)); });
+  // round 25: a test that talks to another server for more than 5 s (phone relay, MCP) left fetch reusing a socket this server had
+  // just closed (Node's 5 s keep-alive), so the next request failed with ECONNRESET under load; keep idle sockets for a minute
+  server.keepAliveTimeout = 60_000; server.headersTimeout = 61_000;
   const url = p => `http://127.0.0.1:${server.address().port}${p}`;
   const req = async (method, p, body, headers = {}) => {
     const r = await fetch(url(p), { method, headers: { 'content-type': 'application/json', ...headers }, body: body ? JSON.stringify(body) : undefined });
