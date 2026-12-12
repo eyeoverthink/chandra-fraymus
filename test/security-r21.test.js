@@ -233,7 +233,7 @@ const CLEAN = {
   'app.js': L("const express = require('express');", "const requireAuth = require('./auth');", 'const app = express();', 'app.use(express.json());',
     "app.get('/healthz', (req, res) => res.json({ ok: true }));", "app.get('/', (req, res) => res.send('Clinic portal'));",
     "app.use('/api', requireAuth, require('./routes'));", 'app.listen(3000);'),
-  'routes.js': L("const { Router } = require('express');", "const db = require('./db');", 'const r = Router();', "r.get('/patients/:id', async (req, res) => res.json(await db.patient(Number(req.params.id))));", 'module.exports = r;'),
+  'routes.js': L("const { Router } = require('express');", "const db = require('./db');", 'const r = Router();', "r.get('/patients/:id', async (req, res) => res.json(await db.patient(Number(req.params.id), req.user.clinicId)));", 'module.exports = r;'),
   'db.js': L("const mysql = require('mysql2/promise');", 'const pool = mysql.createPool({});', "exports.patient = (id) => pool.query('SELECT * FROM patients WHERE id = ?', [id]);"),
 };
 test('a clean app reads "inventory needs confirmation" (never a bare "no gaps found"), with the inventory attached', () => {

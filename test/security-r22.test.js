@@ -67,7 +67,7 @@ const LOGIN = L("const express = require('express');", "const bcrypt = require('
   '});',
   'module.exports = router;');
 const PATIENTS = L("const express = require('express');", "const db = require('../db');", 'const router = express.Router();',
-  "router.get('/:id', async (req, res) => { const { rows } = await db.query('SELECT id, name, dob FROM patients WHERE id = $1', [req.params.id]); res.json(rows[0] || null); });",
+  "router.get('/:id', async (req, res) => { const { rows } = await db.query('SELECT id, name, dob FROM patients WHERE id = $1 AND clinic_id = $2', [req.params.id, req.user.clinicId]); res.json(rows[0] || null); });",
   "router.post('/', async (req, res) => { await db.query('INSERT INTO patients (name) VALUES ($1)', [String(req.body.name || '')]); res.sendStatus(201); });",
   'module.exports = router;');
 const clinicApp = (...extra) => L("const express = require('express');", "const helmet = require('helmet');", "const { requireAuth } = require('./auth');",
