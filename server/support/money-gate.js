@@ -74,7 +74,7 @@ const POLITE_WORDS = new Set(('please pls plz thanks thank thx ty tysm cool grea
   + 'gracias perfecto merci parfait svp danke bitte prima grazie perfetto obrigado obrigada perfeito shukriya dhanyavad dhanyawad спасибо пожалуйста salamat po').split(/\s+/));
 const ORDER_FILLER = new Set("it's its it s is that's thats that here here's the my order number id this one es mi pedido numero c'est c est ma commande ist meine bestellung e il mio ordine o meu pedido encomenda hai mera".split(' '));
 const CORE_EMOJI = /[\u{1F44D}\u{2705}](?:[\u{1F3FB}-\u{1F3FF}]|\u{FE0F})?/gu;
-const CURRENCY = t => /[$]|(?:usd|dollars?|bucks|d[óo]lares)/i.test(t) ? 'USD' : /€|(?:eur|euros?)/i.test(t) ? 'EUR' : /£|(?:gbp|pounds?|quid)/i.test(t) ? 'GBP' : /¥|(?:jpy|yen)/i.test(t) ? 'JPY' : null;
+const CURRENCY = t => /[$]|\b(?:usd|dollars?|bucks|d[óo]lares)\b/i.test(t) ? 'USD' : /€|\b(?:eur|euros?)\b/i.test(t) ? 'EUR' : /£|\b(?:gbp|pounds?|quid)\b/i.test(t) ? 'GBP' : /¥|\b(?:jpy|yen)\b/i.test(t) ? 'JPY' : null;
 export function plainConfirmation(text, { orderId = null, amounts = [], reqText = '' } = {}) {
   let t = String(text ?? '');
   if (!t.trim() || t.length > 400 || /[?？¿؟]/.test(t)) return false;
