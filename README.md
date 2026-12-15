@@ -35,6 +35,15 @@
 
 ---
 
+<!-- status-2026-12-14:start -->
+## Current status (Dec 14, 2026)
+
+- **What it is:** Chandra: a local, self-measuring AI workspace with agents, a film and world studio, and an intelligence loop that has to prove what it claims.
+- **Live / maintained:** Actively maintained; runs on your own machines, no hosted site.
+- **Just merged:** Nothing in this pass.
+- **Open PRs pending:** #14 (export recorded city worlds to Mender) has 4 open CodeQL alerts (2 high) and a merge conflict; #12 is an empty Copilot WIP draft.
+<!-- status-2026-12-14:end -->
+
 ## What Chandra is
 
 Chandra is one Node.js server and one React interface that run on your own machines. You type (or say) what you
