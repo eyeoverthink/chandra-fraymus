@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -14,8 +14,36 @@ const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 const bad = message => Object.assign(new Error(message), { status: 400 });
 const finite = n => typeof n === 'number' && Number.isFinite(n);
 
+// Rebuilds a value from plain JSON parts only (objects, arrays, finite numbers, booleans, null and strings without
+// control characters). Anything else, or anything nested absurdly deep, is refused, so what is written to disk is
+// data we constructed rather than whatever object came in.
+export function plainJson(value, depth = 0) {
+  if (depth > 32) throw bad('city data is nested too deeply');
+  if (value === null || typeof value === 'boolean') return value;
+  if (typeof value === 'number') { if (!Number.isFinite(value)) throw bad('city data contains a non-finite number'); return value; }
+  if (typeof value === 'string') return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '');
+  if (Array.isArray(value)) return value.map(v => plainJson(v, depth + 1));
+  if (typeof value === 'object') {
+    const out = {};
+    for (const key of Object.keys(value)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') throw bad('city data contains a reserved key');
+      if (value[key] !== undefined) out[key] = plainJson(value[key], depth + 1);
+    }
+    return out;
+  }
+  throw bad('city data contains a value that is not JSON');
+}
+
+function plainTake(take) {
+  return {
+    kind: take.kind, version: take.version, page: take.page, geometry_sha256: take.geometry_sha256,
+    fov: take.fov, aspect: take.aspect, mode: take.mode, durationS: take.durationS,
+    frames: take.frames.map(f => f.map(Number)),
+  };
+}
+
 export function writeCitySnapshot(dir, city, kitPath = KIT) {
-  const bytes = JSON.stringify(city);
+  const bytes = JSON.stringify(plainJson(city));
   const geometryHash = sha256(bytes);
   const rendererHash = sha256(readFileSync(kitPath));
   writeFileSync(join(dir, 'city.json'), bytes, 'utf8');
@@ -30,13 +58,21 @@ export function sealCitySnapshot(dir, html) {
   writeFileSync(path, JSON.stringify(meta), 'utf8');
 }
 
+// Opens the file once and checks its size on that same descriptor, so the file cannot be swapped or grown between
+// the size check and the read (a stat-then-read on the path leaves that window open).
 function readBounded(path, max) {
+  let fd;
   try {
-    if (statSync(path).size > max) throw bad('city snapshot exceeds the size limit');
-    return readFileSync(path);
+    fd = openSync(path, 'r');
+    if (fstatSync(fd).size > max) throw bad('city snapshot exceeds the size limit');
+    const bytes = readFileSync(fd);
+    if (bytes.length > max) throw bad('city snapshot exceeds the size limit');
+    return bytes;
   } catch (e) {
     if (e.code === 'ENOENT') throw bad('this city has no structured snapshot; build a new city and record a new take');
     throw e;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
 }
 
@@ -110,7 +146,7 @@ function validateCity(city) {
   return { intersectingPolygons, repeatedVertexPolygons };
 }
 
-export function exportMenderWorld({ take, sitesDir, kitPath = KIT }) {
+export function buildMenderWorld({ take, sitesDir, kitPath = KIT }) {
   validateTake(take);
   const slug = take.page.split('/')[2];
   if (!SLUG.test(slug)) throw bad('invalid city site');
@@ -137,7 +173,7 @@ export function exportMenderWorld({ take, sitesDir, kitPath = KIT }) {
     kind: 'chandra-mender-world', version: 1, coordinate_system: 'x-east-y-up-z-south-metres',
     name: page.title, site: { slug, page: take.page, geometry_sha256: digest },
     provenance: { source: 'NOMAD offline map', archive: city.archive, attribution: 'Buildings, streets and places: Protomaps © OpenStreetMap contributors (NOMAD offline map)', elevation_source: city.ground ? 'AWS Open Data Terrain Tiles (Terrarium)' : null, created_at: page.madeAt, centre: city.centre, ground_note: city.groundNote, renderer_sha256: meta.renderer_sha256 },
-    geometry: staticExport.geometry, camera: take, source_city: JSON.parse(bytes.toString('utf8')),
+    geometry: staticExport.geometry, camera: plainTake(take), source_city: JSON.parse(bytes.toString('utf8')),
     limitations: [
       'Static NOMAD city geometry only; traffic, pedestrians, figures, weather, signals and live changes are excluded.',
       'Signs and their text, shader windows, textures, lighting, ambient occlusion, shadows and fog are excluded.',
@@ -148,7 +184,11 @@ export function exportMenderWorld({ take, sitesDir, kitPath = KIT }) {
       'The geometry hash identifies the source city snapshot, not the exported mesh; renderer revision is recorded separately.'
     ],
   };
-  const json = JSON.stringify(result);
+  return result;
+}
+
+export function exportMenderWorld(args) {
+  const json = JSON.stringify(buildMenderWorld(args));
   if (Buffer.byteLength(json) > MAX_BYTES) throw bad('export exceeds the 64 MiB limit');
   return json;
 }
@@ -156,9 +196,11 @@ export function exportMenderWorld({ take, sitesDir, kitPath = KIT }) {
 export function installMenderExportRoutes(app, { sitesDir }) {
   app.post('/api/worlds/mender-export', (req, res, next) => {
     try {
-      const json = exportMenderWorld({ take: req.body?.take, sitesDir });
+      const world = buildMenderWorld({ take: req.body?.take, sitesDir });
+      if (Buffer.byteLength(JSON.stringify(world)) > MAX_BYTES) throw bad('export exceeds the 64 MiB limit');
       res.setHeader('Content-Disposition', 'attachment; filename="chandra-mender-world.json"');
-      res.type('application/json').send(json);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.json(world);
     } catch (e) { if (e.status) res.status(e.status).json({ error: e.message }); else next(e); }
   });
 }

@@ -38,7 +38,7 @@ import { placeGeographically, realElevation, heightsFromElevation, ontoLand, rea
 import { mapGround, matchMapName, closeBlocks, BUILDING_DEFAULT_M } from './map-ground.js';
 import { findAddress, findPlace, parseStreetAddress } from './map-tools.js';
 import { cityData } from './city-data.js';
-import { sealCitySnapshot, writeCitySnapshot } from './mender-export.js';
+import { plainJson, sealCitySnapshot, writeCitySnapshot } from './mender-export.js';
 import { tuneForCity } from './traffic-tuner-service.js';
 import { machineFacts, machineLayout, machineWeather, machineScript, machineActive, townStructures, itemScript, machineEvents, townDelta, buildingDetail, worksStructures, worksDetail } from './machine-city.js';
 import { readArtifact } from '../hermes/free-tools.js';
@@ -613,7 +613,7 @@ export function installMachineCityRoutes(app) {
 async function cityPageJob(id, t0, request, spec, fixes, facts, city, label) {
   let dir = null;
     const st = city.stats;
-    spec.city = city;
+    spec.city = plainJson(city); // rebuilt from plain JSON parts only before it goes into the page and onto disk
     spec.summary = `Street level around ${label}: every building from NOMAD's offline map extruded from its real outline (${st.mappedHeights} at their mapped height, ${st.estimatedHeights} estimated from their footprint), the streets by type, parks and water, and ${st.signs} named shops and places on signs.`;
     fixes.push(`city view: ${st.buildings} buildings (${st.mappedHeights} mapped heights, ${st.estimatedHeights} estimated), ${st.roads} street pieces, ${st.signs} signs, ${st.green} parks, ${st.water} water areas from ${st.tiles} z15 tiles of ${city.archive}`);
     setW(id, { stage: 'building the page', spec: { name: spec.name, summary: spec.summary, landmarks: spec.landmarks, city: { stats: st, start: city.start } } });
