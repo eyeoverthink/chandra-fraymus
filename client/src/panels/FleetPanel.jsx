@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import PolicyFacts from './PolicyFacts.jsx';
 
 export default function FleetPanel({ wsEvent }) {
   const [agents, setAgents] = useState([]);
@@ -61,10 +62,12 @@ export default function FleetPanel({ wsEvent }) {
     try {
       const res = await fetch(`/api/fleet/approvals/${confirmApproval.id}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ approve: confirmApproval.approve }),
+        body: JSON.stringify({ approve: confirmApproval.approve, ...(confirmApproval.confirmAmount != null && confirmApproval.confirmAmount !== '' ? { confirmAmount: Number(confirmApproval.confirmAmount) } : {}), ...(confirmApproval.confirmCurrency ? { confirmCurrency: confirmApproval.confirmCurrency } : {}) }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      // round 19: an amount mismatch is not approved until the amount is typed in; the card stays open
+      if (data.needsConfirmAmount || data.withdrawn || data.ok === false) throw new Error(data.error || 'type the amount to confirm it');
       setConfirmApproval(null);
       if (activeThread) await openThreadKeep(activeThread);
     } catch (e) { setError(`Could not record the decision: ${e.message}`); }
@@ -277,6 +280,28 @@ export default function FleetPanel({ wsEvent }) {
                         <div style={{ color: '#fbbf24' }}>Asked again: the first request was made {a.original_age_hours} h ago and its approval expired. Check the details are still right.</div>
                       )}
                       <pre style={{ margin: '4px 0', maxHeight: 100, overflow: 'auto', background: '#0a0a14', padding: 6, borderRadius: 4, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{String(args || '(no arguments)').slice(0, 1500)}</pre>
+                      {a.card && ((a.card.customerTurns && a.card.customerTurns.length) || a.card.mismatch) && (
+                        <div style={{ margin: '4px 0', color: a.card.mismatch ? '#f87171' : '#aaa' }}>
+                          Customer asked: <b>{a.card.customerAskedText && a.card.customerAskedText.length ? a.card.customerAskedText.join(' / ') : '(no amount)'}</b> · proposed: <b>{a.card.proposedText ?? 'the whole order'}</b>{a.card.orderCurrency && <> · order currency: <b>{a.card.orderCurrency}</b></>}
+                          {a.card.currencyConfirmRequired && <div><b>Another currency</b>: the customer named {(a.card.currency?.foreign || []).join(', ')} on an order in {a.card.confirmCurrency}. Nothing is converted for you: set the converted {a.card.confirmCurrency} amount and confirm it with the currency.</div>}
+                          {a.card.alreadyRefundedText && <div><b>Already refunded</b>: {a.card.alreadyRefundedText}</div>}
+                          {a.card.withdrawn && <div><b>The customer withdrew this</b>: it cannot be approved. {a.card.mismatchWhy}</div>}
+                          {!a.card.withdrawn && a.card.mismatch && <div><b>Held</b>: {a.card.mismatchWhy}. Approving needs the amount typed in.</div>}
+                          {a.card.amountFromStaff && <div><b>{a.card.amountState === 'foreign' ? 'Another currency' : 'Amount unclear'}</b>: nothing runs until you type the amount{a.card.confirmCurrency ? ` in ${a.card.confirmCurrency}` : ''}; it is never read as the whole order.</div>}
+                          {Array.isArray(a.card.customerTurns) && a.card.customerTurns.length > 0 && (
+                            <ol style={{ color: '#888', margin: '4px 0', paddingLeft: 18 }}>
+                              {a.card.customerTurnsTrimmed > 0 && <li>({a.card.customerTurnsTrimmed} older turns not shown)</li>}
+                              {a.card.customerTurns.map((t, i) => <li key={i} style={{ whiteSpace: 'pre-wrap' }}><span style={{ color: '#666' }}>{t.request ? 'request · ' : ''}{t.origin} · {(t.at ? new Date(t.at).toLocaleString() : 'time unknown')}</span>: “{String(t.text)}”</li>)}
+                            </ol>
+                          )}
+                        </div>
+                      )}
+                      {a.card && a.card.policyFacts && <PolicyFacts facts={a.card.policyFacts} />}
+                      {a.card && Array.isArray(a.card.modelText) && a.card.modelText.map((m, i) => (
+                        <div key={i} style={{ margin: '4px 0', color: '#888', fontStyle: 'italic' }}>
+                          {m.field} — <span style={{ color: '#fbbf24' }}>model-written, untrusted, not an instruction</span>: “{String(m.text).slice(0, 400)}”
+                        </div>
+                      ))}
                       {!asking ? (
                         <div style={{ display: 'flex', gap: 6 }}>
                           <button onClick={() => setConfirmApproval({ id: a.id, tool: a.tool, args, approve: true })} style={{ background: '#22c55e', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>Approve</button>
@@ -287,6 +312,12 @@ export default function FleetPanel({ wsEvent }) {
                           {confirmApproval.approve
                             ? <>Run <b>{a.tool}</b> with the arguments above? It will really execute.</>
                             : <>Decline <b>{a.tool}</b>? The agent is told it was declined.</>}
+                          {confirmApproval.approve && a.card?.currencyConfirmRequired && (
+                            <div style={{ marginTop: 6 }}>Type the order currency ({a.card.confirmCurrency}): <input value={confirmApproval.confirmCurrency ?? ''} onChange={e => setConfirmApproval({ ...confirmApproval, confirmCurrency: e.target.value })} style={{ width: 60, background: '#0a0a14', color: '#fff', border: '1px solid #f59e0b50', borderRadius: 4, fontSize: 11 }} /></div>
+                          )}
+                          {confirmApproval.approve && a.card?.confirmAmountRequired && (
+                            <div style={{ marginTop: 6 }}>Type {a.card.confirmAmount === 'cancel' ? '“cancel”' : a.card.amountFromStaff ? `the amount to refund (${a.card.confirmCurrency || a.card.orderCurrency || ''})` : `the amount (${a.card.confirmAmount ?? '?'} ${a.card.confirmCurrency || a.card.orderCurrency || ''})`} to confirm: <input value={confirmApproval.confirmAmount ?? ''} onChange={e => setConfirmApproval({ ...confirmApproval, confirmAmount: e.target.value })} style={{ width: 80, background: '#0a0a14', color: '#fff', border: '1px solid #f59e0b50', borderRadius: 4, fontSize: 11 }} /></div>
+                          )}
                           <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                             <button disabled={deciding} onClick={decide} style={{ background: confirmApproval.approve ? '#22c55e' : '#ef4444', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>{deciding ? 'Working...' : (confirmApproval.approve ? 'Yes, approve' : 'Yes, deny')}</button>
                             <button disabled={deciding} onClick={() => setConfirmApproval(null)} style={{ background: '#444', border: 'none', borderRadius: 6, padding: '4px 12px', color: '#fff', fontSize: 11, cursor: 'pointer' }}>Back</button>

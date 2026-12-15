@@ -118,6 +118,9 @@ export function mcpToolLabels(def, t) {
     group: `mcp:${def.name}`,
     description: `[${def.name}] ${t.description || t.name}`.slice(0, 1000),
     risk: adminSafe && declaredReadOnly ? 'safe' : 'approval',
+    // the allowlist (fleet/tool-select.js): an imported tool is free only when the admin lists it in `safeTools` AND its
+    // own server declares it read-only; `risk: 'safe'` alone no longer frees anything
+    ...(adminSafe && declaredReadOnly ? { readOnly: true } : {}),
     ...(destructive ? { destructive: true } : {}),
     mcpAnnotations: ann,
     ...(labels.length ? { labels } : {}),
@@ -418,6 +421,32 @@ export async function initMcp(configPath) {
   await Promise.all(all.map(startServer));
   return state;
 }
+
+/**
+ * Call one tool on a mounted MCP server and return the raw result (content items with image/audio data intact).
+ * The fleet wrappers format results to text and cut binary items; media providers need the bytes.
+ */
+export async function callServerTool(server, tool, args = {}, { timeoutMs = 600_000 } = {}) {
+  const t = registeredTools.find(x => x._mcpServer === server && x._mcpTool === tool);
+  if (!t) throw Object.assign(new Error(`MCP tool ${String(tool).slice(0, 60)} is not mounted on ${String(server).slice(0, 40)}`), { code: 'mcp_unknown_tool' });
+  if (t._mcpUrl) {
+    const res = await fetch(t._mcpUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(t._mcpHeaders || {}) },
+      body: JSON.stringify({ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name: tool, arguments: args || {} } }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const data = await res.json();
+    if (data.error) throw new Error(String(data.error.message || 'MCP error').slice(0, 1000));
+    return data.result;
+  }
+  const conn = stdioClients.get(server);
+  if (!conn) throw Object.assign(new Error(`MCP server ${String(server).slice(0, 40)} is not connected`), { code: 'mcp_unknown_tool' });
+  return conn.request('tools/call', { name: tool, arguments: args || {} }, timeoutMs);
+}
+
+/** The tool names a mounted server lists. */
+export function mcpToolNames(server) { return registeredTools.filter(x => x._mcpServer === server).map(x => x._mcpTool); }
 
 export function getImportedTools() {
   return [...registeredTools];

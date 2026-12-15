@@ -1,0 +1,7 @@
+confusables.txt is from Unicode, Inc. (Unicode Security Mechanisms for UTS #39, version 18.0.0, dated 2026-08-06),
+downloaded from https://www.unicode.org/Public/security/latest/confusables.txt on 2026-12-12.
+sha256 6ed3ee967c9dfdf6677d563c9985182fbc50a2efb7d6059cd57b2e2ce18f5b92
+
+It is used under the Unicode License v3; see https://www.unicode.org/terms_of_use.html and
+https://www.unicode.org/license.txt. © 2026 Unicode®, Inc. Unicode and the Unicode Logo are registered trademarks of
+Unicode, Inc. in the U.S. and other countries.

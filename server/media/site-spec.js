@@ -7,6 +7,8 @@
 //
 // Deterministic first: each vertical (hospitality, clinic, restaurant, professional, retail) has a starter whose copy
 // ships in English, French and Spanish, so a brief in those languages builds and passes the gate with no model at all.
+// Round 17: the hotel and clinic starters also ship in ar, ja, zh-Hans, zh-Hant, sw, pt, pt-BR, de, it, nl, vi, th, pl,
+// uk and hi (site-starter-i18n.js, looked up by the English text), so only the brief's own free text waits for a model.
 // A model (the model pool, when one answers: pass chat, or useModel: true) only does two things, both checked:
 //   1. fillCopy: rewrite the default-locale copy strings for this brand (same keys, length-bounded, no new facts);
 //      a rewritten string drops its other-language cells, so they are re-translated rather than left stale;
@@ -16,12 +18,20 @@
 // Without a model, a locale the starters do not cover stays missing and the build fails with the list of strings —
 // never an English fallback.
 import { join } from 'node:path';
-import { buildSite, claimsIn, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { buildSite, uiTable, claimsIn, copyPrompt, eachLocalised, cellText, isUntranslated, missingUiStrings, placeholderList, runQualityGate, SiteBuildError, UI_STRINGS } from './site-builder.js';
 import { applyGeneratedPhotos, SITE_IMAGE_MODES, workerPainter } from './site-photos.js';
+import { offlineMapArt, validGeo } from './site-map.js';
 import { artPhoto, artSettingFor, clinicSetting, detectSetting, initialsOf, OUTDOOR_SETTINGS, propertySetting } from './site-art.js';
 import { embeddingEvidence, localEmbedder, pickKind, scoreKinds } from './site-classify.js';
-import { emergencyText } from './emergency-numbers.js';
+import { checkEmergencyNumber, countryCode, emergencyNumbersFor, emergencyText } from './emergency-numbers.js';
+import { koParticles, LABELS_EXTRA, pickLocale } from './site-ui-strings.js';
+import { CLINIC_COUNT, STARTER_I18N } from './site-starter-i18n.js';
 import { pickZipTable } from './zip-centroids.js';
+import { bidiFields, bidiMessage } from './bidi.js';
+import { siteUrlNormal, siteUrlPlain, siteUrlProblem } from './public-url.js';
+import { foldDigits } from './digits.js';
+import { aliasProblems, placeNameProblems, placeNames } from './city-names.js';
 
 const hashSeed = s => { let h = 2166136261; for (const ch of String(s || '')) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0; return h; };
 
@@ -33,13 +43,39 @@ export const normaliseVertical = v => { const k = String(v || '').toLowerCase().
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const slug = s => String(s || '').normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const T = (en, fr, es) => ({ en, fr, es });
-const fill = (s, vars) => String(s).replace(/\{(\w+)\}/g, (m, k) => (vars[k] != null ? String(vars[k]) : m));
+// round 18 review: a value may be an English starter line marked untranslated (see starterCell); filling one, or filling
+// one into a template, gives a marked line too, so English never reaches a non-English page unmarked
+const isMarked = x => isObj(x) && x.needsTranslation === true && typeof x.text === 'string';
+const fill = (s, vars) => {
+  let marked = isMarked(s);
+  let out = String(marked ? s.text : s).replace(/\{(\w+)\}/g, (m, k) => { const v = vars[k]; if (v == null) return m; if (isMarked(v)) { marked = true; return v.text; } return String(v); });
+  // round 19: a Korean particle written as a pair after a placeholder ("{brand}이(가)") follows the filled-in word
+  if (/[가-힣]\)|\(으\)/u.test(out)) out = koParticles(out);
+  return marked ? { text: out, needsTranslation: true, from: 'en' } : out;
+};
 const clip = (s, n) => String(s ?? '').slice(0, n);
 
+/**
+ * A starter phrase's text in one locale: its own cell (full tag first, see localeChain), else the round-17 starter table
+ * (site-starter-i18n.js) or the round-11 label table, both keyed by the English text. undefined when none has it: a
+ * Traditional Chinese locale never takes the Simplified (zh) line, and nothing falls back to English.
+ */
+const starterCell = (p, c) => pickLocale(p, c) ?? (p?.en != null ? pickLocale(STARTER_I18N[p.en], c) ?? pickLocale(LABELS_EXTRA[p.en], c) ?? englishFallback(p) : undefined);
+/**
+ * Round 18 review: on a site that serves no English (el / cs), a starter line with no text in a site locale used to be
+ * dropped, so no English source was left to translate from, nothing was flagged and the build failed on empty cells.
+ * While briefToSpec builds such a site (NO_ENGLISH), the line is the English text marked untranslated: the preview shows
+ * it as [EN], publishProblems names its starter key, and translateSpec translates it when a model answers. Sites that
+ * serve English keep the old path (translateSpec marks the missing cells from the English cell).
+ */
+const NO_ENGLISH = new AsyncLocalStorage();
+/** On a site with no English: every site locale still missing in obj gets en() as a marked English line. */
+const withEnglish = (obj, codes, en) => { if (NO_ENGLISH.getStore() !== true) return obj; for (const c of codes) if (obj[c] == null) obj[c] = { text: String(en()), needsTranslation: true, from: 'en' }; return obj; };
+const englishFallback = p => (NO_ENGLISH.getStore() === true && typeof p.en === 'string' ? { text: p.en, needsTranslation: true, from: 'en' } : undefined);
 /** A starter phrase { en, fr, es } with {vars} filled, keeping only the site's locales (others are left missing). */
 function phrase(p, vars, codes) {
   const out = {};
-  for (const c of codes) { const base = c.split('-')[0]; const v = p[c] ?? p[base]; if (v != null) out[c] = fill(v, vars); }
+  for (const c of codes) { const v = starterCell(p, c); if (v != null) out[c] = fill(v, vars); }
   return out;
 }
 /**
@@ -49,8 +85,8 @@ function phrase(p, vars, codes) {
 export function plural(forms, n, codes, vars = {}) {
   const out = {};
   for (const c of codes) {
-    const base = c.split('-')[0], f = forms[c] ?? forms[base];
-    if (!f) continue;
+    const f = pickLocale(forms, c);
+    if (!f) { if (NO_ENGLISH.getStore() === true && forms.en) { const e = forms.en; out[c] = { text: fill((n === 1 ? e.one : null) ?? e.other, { ...vars, n }), needsTranslation: true, from: 'en' }; } continue; }
     let cat = 'other';
     try { cat = new Intl.PluralRules(c).select(n); } catch { /* unknown tag: other */ }
     const s = f[cat] ?? (n === 1 ? f.one : null) ?? f.other;
@@ -66,7 +102,29 @@ export function plural(forms, n, codes, vars = {}) {
 function briefText(v, def, codes = [def]) {
   if (v == null || v === '') return null;
   if (isObj(v)) return { ...v };
+  // round 21: text written in a language the site does not list (R21: an English tagline on an ar/fr/hy hotel site was
+  // taken as the French text and shown on /fr/ unflagged) is that language's text in every locale, marked untranslated:
+  // the owner's review list says "not translated", the page marks it lang="en", and publishing waits for a translation
+  const foreign = foreignLang(String(v), codes);
+  if (foreign) return Object.fromEntries(codes.map(c => [c, { text: String(v), needsTranslation: true, from: foreign }]));
   return { [detectLang(String(v), codes, def)]: String(v) };
+}
+/**
+ * Round 21: the language a Latin-script string is clearly written in when that language is not one of the site's
+ * locales (codes), else null. Clear: at least two function words or trade words of that language, and more than twice
+ * as many as the best of the site's own languages scores (plus one).
+ */
+export function foreignLang(text, codes = []) {
+  const s = String(text || '');
+  const latin = (s.match(/[A-Za-zÀ-ɏ]/g) || []).length;
+  if (latin < 6 || latin < s.replace(/[\s\p{P}\p{N}]/gu, '').length * 0.8) return null;
+  const bases = new Set(codes.map(c => String(c).toLowerCase().split('-')[0]));
+  const words = s.toLowerCase().match(/\p{L}+/gu) || [];
+  const score = l => words.filter(w => FW[l]?.has(w)).length;
+  const own = Math.max(0, ...[...bases].map(score));
+  let best = null, top = 0;
+  for (const l of Object.keys(FUNCTION_WORDS)) { if (bases.has(l)) continue; const n = score(l); if (n > top) { top = n; best = l; } }
+  return best && top >= 2 && top >= own * 2 + 1 ? best : null;
 }
 
 // ── which of the site's languages a piece of brief text is written in (round 7) ─────────────────────────────────────
@@ -140,7 +198,8 @@ const regionName = (code, lang) => { try { return new Intl.DisplayNames([lang], 
 // ── starter copy (en / fr / es) ──────────────────────────────────────────────────────────────────────────────────────
 const PH = T('Placeholder image: {what}', 'Image provisoire : {what}', 'Imagen provisional: {what}');
 // a var may itself be per-locale ({ en, fr, es }, e.g. the scene a picture shows): each locale takes its own
-const alt = (what, vars, codes) => { const out0 = {}; for (const c of codes) { const v = Object.fromEntries(Object.entries(vars || {}).map(([k, x]) => [k, isObj(x) ? x[c] ?? x[c.split('-')[0]] : x])); Object.assign(out0, phrase(what, v, [c])); } const w = out0; const out = {}; for (const c of codes) if (w[c] != null) out[c] = fill(phrase(PH, {}, [c])[c] ?? '', { what: w[c] }); return out; };
+// (round 17: a per-locale var is looked up like a phrase; a locale where it is missing gets no alt, so it stays marked)
+const alt = (what, vars, codes) => { const out0 = {}; for (const c of codes) { const v = Object.fromEntries(Object.entries(vars || {}).map(([k, x]) => [k, isObj(x) ? starterCell(x, c) : x])); if (Object.values(v).some(x => x === undefined)) continue; Object.assign(out0, phrase(what, v, [c])); } const w = out0; const out = {}; for (const c of codes) if (w[c] != null) out[c] = fill(phrase(PH, {}, [c])[c] ?? '', { what: w[c] }); return out; };
 
 // what each setting's placeholder landscape shows (alt text matches the picture, not a stock sentence)
 const SCENE = {
@@ -159,6 +218,8 @@ const SCENE = {
   // round 8
   vineyard: T('a white gabled farmhouse among rows of vines, mountains behind', 'une ferme blanche à pignon parmi les rangs de vigne, des montagnes à l’arrière-plan', 'una casa blanca con frontón entre hileras de viñas, con montañas al fondo'),
   fjord: T('a timber hotel above a fjord between steep cliffs, with a waterfall', 'un hôtel en bois au-dessus d’un fjord entre des falaises abruptes, avec une cascade', 'un hotel de madera sobre un fiordo entre acantilados, con una cascada'),
+  // round 11
+  heritage: T('ochre-walled houses with tiled roofs on a river, silk lanterns hanging over the water and wooden boats', 'des maisons aux murs ocre et aux toits de tuiles au bord d’une rivière, des lanternes de soie au-dessus de l’eau et des barques en bois', 'casas de muros ocres y tejados de tejas junto a un río, farolillos de seda sobre el agua y barcas de madera'),
   // round 9
   shore: T('a timber beach house above the sea, with dune grass and pines', 'une maison de plage en bois au-dessus de la mer, avec des oyats et des pins', 'una casa de playa de madera sobre el mar, con hierba de duna y pinos'),
   tropical: T('a thatched villa among palm trees and green rice terraces or a palm beach', 'une villa au toit de chaume parmi les cocotiers et les rizières en terrasses ou une plage de palmiers', 'una villa con techo de paja entre palmeras y arrozales en terrazas o una playa de palmeras'),
@@ -244,6 +305,7 @@ const HOSP = {
     pool: T('Pool room', 'Chambre côté piscine', 'Habitación junto a la piscina'), alpine: T('Alpine room', 'Chambre alpine', 'Habitación alpina'),
     loft: T('Loft', 'Loft', 'Loft'), studio: T('Studio', 'Studio', 'Estudio'), villa: T('Villa', 'Villa', 'Villa'), cave: T('Cave suite', 'Suite troglodyte', 'Suite cueva'),
     tent: T('Tent', 'Tente', 'Tienda'), 'family-tent': T('Family tent', 'Tente familiale', 'Tienda familiar'), tatami: T('Tatami room', 'Chambre tatami', 'Habitación de tatami'),
+    'ocean-suite': T('Ocean suite', 'Suite océan', 'Suite océano'),
   },
   roomText: T('A room as described in the brief; add its beds, view and what makes it different.', 'Une chambre telle que décrite dans le brief ; précisez les lits, la vue et ce qui la distingue.', 'Una habitación tal como figura en el brief; añada las camas, las vistas y lo que la distingue.'),
   // round 6: one hotel is not "a few houses" (R6: Kyma, a single hotel, read "A few houses, one way of keeping them")
@@ -365,12 +427,16 @@ export function hotelKind(brief = {}, _setting = null) { return pickKind(brief, 
 
 // round 9: the emergency line in the page's own language, always: the bundled phrase, else "<Emergency>: <number>"
 // with the language's own word, else the number alone. Never an English sentence marked [EN] (R9: zh-SG and ms pages).
-export const EMERGENCY_LABEL = { en: 'Emergency', fr: 'Urgence', es: 'Emergencia', de: 'Notruf', it: 'Emergenza', pt: 'Emergência', nl: 'Noodgeval', da: 'Nødopkald', sv: 'Nödnummer', nb: 'Nødnummer', no: 'Nødnummer', fi: 'Hätänumero', is: 'Neyðarnúmer', pl: 'Numer alarmowy', cs: 'Tísňová linka', hu: 'Segélyhívó', ro: 'Urgențe', el: 'Έκτακτη ανάγκη', tr: 'Acil', ar: 'الطوارئ', he: 'חירום', fa: 'اورژانس', ru: 'Экстренный вызов', uk: 'Екстрений виклик', zh: '紧急电话', ja: '緊急通報', ko: '응급 전화', vi: 'Cấp cứu', th: 'เหตุฉุกเฉิน', ms: 'Kecemasan', id: 'Darurat', tl: 'Tawag pang-emergency', hi: 'आपातकाल', sw: 'Dharura', af: 'Noodgeval', ht: 'Ijans' };
+export const EMERGENCY_LABEL = { en: 'Emergency', fr: 'Urgence', es: 'Emergencia', de: 'Notruf', it: 'Emergenza', pt: 'Emergência', nl: 'Noodgeval', da: 'Nødopkald', sv: 'Nödnummer', nb: 'Nødnummer', no: 'Nødnummer', fi: 'Hätänumero', is: 'Neyðarnúmer', pl: 'Numer alarmowy', cs: 'Tísňová linka', hu: 'Segélyhívó', ro: 'Urgențe', el: 'Έκτακτη ανάγκη', tr: 'Acil', ar: 'الطوارئ', he: 'חירום', fa: 'اورژانس', ru: 'Экстренный вызов', uk: 'Екстрений виклик', zh: '紧急电话', 'zh-Hant': '緊急電話', ja: '緊急通報', ko: '응급 전화', vi: 'Cấp cứu', th: 'เหตุฉุกเฉิน', ms: 'Kecemasan', id: 'Darurat', tl: 'Tawag pang-emergency', fil: 'Tawag pang-emergency', ka: 'გადაუდებელი დახმარება', hi: 'आपातकाल', sw: 'Dharura', af: 'Noodgeval', ht: 'Ijans' };
 export function emergencyLine(p, lang, number) {
-  const base = String(lang).split('-')[0], tpl = p[lang] ?? p[base];
+  const tpl = pickLocale(p, lang);
   if (tpl != null) return fill(tpl, { emergency: number });
-  const label = EMERGENCY_LABEL[base];
-  return label ? `${label}: ${number}` : `☎ ${number}`;
+  const label = pickLocale(EMERGENCY_LABEL, lang);
+  if (label) return `${label}: ${number}`;
+  // round 18: never a bare number ("☎ 117" on the R18 fil pages said nothing about what the number is for). A language
+  // with neither a phrase nor a label gets the English line marked untranslated: the preview shows it as [EN] and
+  // publishing waits until a person (or the model pool) writes that language's line.
+  return { text: p?.en != null ? fill(p.en, { emergency: number }) : `${EMERGENCY_LABEL.en}: ${number}`, needsTranslation: true, from: 'en' };
 }
 // round 9: sample prices in the brief's currency. The R9 audit found "Rp 240 / Rp 480 per night" for Bali villas: the
 // starter's EUR-scale sample numbers were printed in IDR (about US$0.015). A sample price is now an EUR reference amount
@@ -398,7 +464,7 @@ const CLINIC = {
   heroAlt: T('a clinic building on a sunny street', 'un centre de santé dans une rue ensoleillée', 'un edificio de clínica en una calle soleada'),
   request: T('Request an appointment', 'Demander un rendez-vous', 'Pedir una cita'),
   // plural forms per locale (Intl.PluralRules categories): R6 found "Un equipo, 1 clínicas"
-  introTitle: { en: { one: 'One team, one clinic', other: 'One team, {n} clinics' }, fr: { one: 'Une équipe, un centre', other: 'Une équipe, {n} centres' }, es: { one: 'Un equipo, una clínica', other: 'Un equipo, {n} clínicas' } },
+  introTitle: { en: { one: 'One team, one clinic', other: 'One team, {n} clinics' }, fr: { one: 'Une équipe, un centre', other: 'Une équipe, {n} centres' }, es: { one: 'Un equipo, una clínica', other: 'Un equipo, {n} clínicas' }, ...CLINIC_COUNT },
   introText: T('Your record follows you between our clinics, so you can visit whichever is closest.', 'Votre dossier vous suit d’un centre à l’autre : allez dans celui qui est le plus proche.', 'Su expediente le acompaña entre nuestras clínicas, así que puede ir a la que le quede más cerca.'),
   introTextOne: T('Your record stays with the team that knows you, so each visit picks up where the last one left off.', 'Votre dossier reste auprès de l’équipe qui vous connaît : chaque visite reprend là où la précédente s’est arrêtée.', 'Su expediente se queda con el equipo que le conoce, así cada visita continúa donde terminó la anterior.'),
   findClinic: T('Find a clinic', 'Trouver un centre', 'Buscar una clínica'),
@@ -423,13 +489,15 @@ const CLINIC = {
   requestDesc: T('Ask {brand} for an appointment. We reply within one working day.', 'Demandez un rendez-vous à {brand}. Nous répondons sous un jour ouvré.', 'Pida una cita a {brand}. Respondemos en un día hábil.'),
   requestSec: T('Tell us how to reach you', 'Dites-nous comment vous joindre', 'Díganos cómo contactarle'),
   requestText: T('We will call or email you to agree a time.', 'Nous vous appellerons ou vous écrirons pour convenir d’un horaire.', 'Le llamaremos o escribiremos para acordar una hora.'),
-  notice: { de: 'Bitte nennen Sie keine Symptome, Diagnosen oder andere medizinische Angaben. Wir verwenden Ihre Angaben nur, um Ihren Besuch zu planen; unser Terminteam antwortet innerhalb eines Werktags. Im Notfall rufen Sie {emergency} an.', pt: 'Não inclua sintomas, diagnósticos ou outros dados médicos. Usamos o que envia apenas para marcar a sua consulta; a nossa equipa de marcações responde no prazo de um dia útil. Em caso de emergência, ligue {emergency}.', it: 'Non indichi sintomi, diagnosi o altri dati medici. Usiamo ciò che invia solo per organizzare la visita; il nostro team appuntamenti risponde entro un giorno lavorativo. In caso di emergenza, chiami il {emergency}.', nl: 'Vermeld geen klachten, diagnoses of andere medische gegevens. We gebruiken wat u stuurt alleen om uw bezoek te plannen; ons afsprakenteam reageert binnen één werkdag. Bel bij een noodgeval {emergency}.', ...T('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call {emergency}.', 'N’indiquez ni symptômes, ni diagnostic, ni autre information médicale. Nous utilisons ces informations uniquement pour organiser votre visite ; notre équipe répond sous un jour ouvré. En cas d’urgence, appelez le {emergency}.', 'No incluya síntomas, diagnósticos ni otros datos médicos. Usamos lo que envía solo para organizar su visita; nuestro equipo de citas responde en un día hábil. En caso de emergencia, llame al {emergency}.'), zh: '请勿填写症状、诊断或其他医疗信息。您提交的内容仅用于安排就诊；我们的预约团队会在一个工作日内回复。如遇紧急情况，请拨打 {emergency}。', ms: 'Jangan sertakan simptom, diagnosis atau butiran perubatan lain. Kami menggunakan maklumat yang anda hantar hanya untuk mengatur lawatan anda; pasukan temu janji kami akan membalas dalam satu hari bekerja. Jika ini kecemasan, hubungi {emergency}.', id: 'Jangan cantumkan gejala, diagnosis, atau informasi medis lainnya. Kami hanya menggunakan data yang Anda kirim untuk mengatur kunjungan Anda; tim janji temu kami akan membalas dalam satu hari kerja. Dalam keadaan darurat, hubungi {emergency}.', is: 'Vinsamlegast tilgreindu ekki einkenni, greiningar eða aðrar læknisfræðilegar upplýsingar. Við notum það sem þú sendir eingöngu til að skipuleggja heimsóknina; tímabókunarteymið okkar svarar innan eins virks dags. Í neyðartilvikum skaltu hringja í {emergency}.', ja: '症状、診断、その他の医療情報は記入しないでください。送信された内容は予約の調整にのみ使用し、予約担当が1営業日以内にご連絡します。緊急の場合は {emergency} に電話してください。', ko: '증상, 진단 또는 기타 의료 정보는 적지 마세요. 보내 주신 내용은 진료 일정을 잡는 데에만 사용하며, 예약 담당자가 영업일 기준 1일 이내에 답변드립니다. 응급 상황이면 {emergency}번으로 전화하세요.', ar: 'يُرجى عدم ذكر الأعراض أو التشخيصات أو أي معلومات طبية أخرى. نستخدم ما ترسله فقط لترتيب زيارتك، ويرد فريق المواعيد خلال يوم عمل واحد. في حالة الطوارئ، اتصل بالرقم {emergency}.', tr: 'Lütfen belirti, teşhis veya başka tıbbi bilgi yazmayın. Gönderdiklerinizi yalnızca ziyaretinizi planlamak için kullanırız; randevu ekibimiz bir iş günü içinde yanıt verir. Acil bir durumda {emergency} numarasını arayın.', sw: 'Tafadhali usiandike dalili, utambuzi au taarifa nyingine za kitabibu. Tunatumia unachotuma kupanga ziara yako tu; timu yetu ya miadi itajibu ndani ya siku moja ya kazi. Ikiwa ni dharura, piga simu {emergency}.', vi: 'Vui lòng không ghi triệu chứng, chẩn đoán hay thông tin y tế khác. Chúng tôi chỉ dùng thông tin bạn gửi để sắp xếp lịch khám; nhóm đặt lịch sẽ phản hồi trong vòng một ngày làm việc. Trong trường hợp khẩn cấp, hãy gọi {emergency}.', el: 'Μην αναφέρετε συμπτώματα, διαγνώσεις ή άλλα ιατρικά στοιχεία. Χρησιμοποιούμε όσα στέλνετε μόνο για να κανονίσουμε την επίσκεψή σας· η ομάδα ραντεβού απαντά μέσα σε μία εργάσιμη ημέρα. Σε περίπτωση έκτακτης ανάγκης, καλέστε το {emergency}.', da: 'Skriv ikke symptomer, diagnoser eller andre helbredsoplysninger. Vi bruger det, du sender, udelukkende til at planlægge dit besøg; vores booking svarer inden for én hverdag. Ring {emergency} ved en nødsituation.', af: 'Moet asseblief nie simptome, diagnoses of ander mediese besonderhede insluit nie. Ons gebruik wat jy stuur net om jou besoek te reël; ons afsprakespan antwoord binne een werksdag. Bel {emergency} in ’n noodgeval.', ht: 'Tanpri pa mete sentòm, dyagnostik oswa lòt enfòmasyon medikal. Nou itilize sa ou voye a sèlman pou n òganize vizit ou; ekip randevou nou an ap reponn nan yon jou travay. Si se yon ijans, rele {emergency}.' },
+  notice: { de: 'Bitte nennen Sie keine Symptome, Diagnosen oder andere medizinische Angaben. Wir verwenden Ihre Angaben nur, um Ihren Besuch zu planen; unser Terminteam antwortet innerhalb eines Werktags. Im Notfall rufen Sie {emergency} an.', pt: 'Não inclua sintomas, diagnósticos ou outros dados médicos. Usamos o que envia apenas para marcar a sua consulta; a nossa equipa de marcações responde no prazo de um dia útil. Em caso de emergência, ligue {emergency}.', it: 'Non indichi sintomi, diagnosi o altri dati medici. Usiamo ciò che invia solo per organizzare la visita; il nostro team appuntamenti risponde entro un giorno lavorativo. In caso di emergenza, chiami il {emergency}.', nl: 'Vermeld geen klachten, diagnoses of andere medische gegevens. We gebruiken wat u stuurt alleen om uw bezoek te plannen; ons afsprakenteam reageert binnen één werkdag. Bel bij een noodgeval {emergency}.', ...T('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call {emergency}.', 'N’indiquez ni symptômes, ni diagnostic, ni autre information médicale. Nous utilisons ces informations uniquement pour organiser votre visite ; notre équipe répond sous un jour ouvré. En cas d’urgence, appelez le {emergency}.', 'No incluya síntomas, diagnósticos ni otros datos médicos. Usamos lo que envía solo para organizar su visita; nuestro equipo de citas responde en un día hábil. En caso de emergencia, llame al {emergency}.'), zh: '请勿填写症状、诊断或其他医疗信息。您提交的内容仅用于安排就诊；我们的预约团队会在一个工作日内回复。如遇紧急情况，请拨打 {emergency}。', 'zh-Hant': '請勿填寫症狀、診斷或其他醫療資訊。您送出的內容僅用於安排看診；我們的預約團隊會在一個工作天內回覆。如遇緊急情況，請撥打 {emergency}。', ms: 'Jangan sertakan simptom, diagnosis atau butiran perubatan lain. Kami menggunakan maklumat yang anda hantar hanya untuk mengatur lawatan anda; pasukan temu janji kami akan membalas dalam satu hari bekerja. Jika ini kecemasan, hubungi {emergency}.', id: 'Jangan cantumkan gejala, diagnosis, atau informasi medis lainnya. Kami hanya menggunakan data yang Anda kirim untuk mengatur kunjungan Anda; tim janji temu kami akan membalas dalam satu hari kerja. Dalam keadaan darurat, hubungi {emergency}.', is: 'Vinsamlegast tilgreindu ekki einkenni, greiningar eða aðrar læknisfræðilegar upplýsingar. Við notum það sem þú sendir eingöngu til að skipuleggja heimsóknina; tímabókunarteymið okkar svarar innan eins virks dags. Í neyðartilvikum skaltu hringja í {emergency}.', ja: '症状、診断、その他の医療情報は記入しないでください。送信された内容は予約の調整にのみ使用し、予約担当が1営業日以内にご連絡します。緊急の場合は {emergency} に電話してください。', ko: '증상, 진단 또는 기타 의료 정보는 적지 마세요. 보내 주신 내용은 진료 일정을 잡는 데에만 사용하며, 예약 담당자가 영업일 기준 1일 이내에 답변드립니다. 응급 상황이면 {emergency}번으로 전화하세요.', ar: 'يُرجى عدم ذكر الأعراض أو التشخيصات أو أي معلومات طبية أخرى. نستخدم ما ترسله فقط لترتيب زيارتك، ويرد فريق المواعيد خلال يوم عمل واحد. في حالة الطوارئ، اتصل بالرقم {emergency}.', tr: 'Lütfen belirti, teşhis veya başka tıbbi bilgi yazmayın. Gönderdiklerinizi yalnızca ziyaretinizi planlamak için kullanırız; randevu ekibimiz bir iş günü içinde yanıt verir. Acil bir durumda {emergency} numarasını arayın.', sw: 'Tafadhali usiandike dalili, utambuzi au taarifa nyingine za kitabibu. Tunatumia unachotuma kupanga ziara yako tu; timu yetu ya miadi itajibu ndani ya siku moja ya kazi. Ikiwa ni dharura, piga simu {emergency}.', vi: 'Vui lòng không ghi triệu chứng, chẩn đoán hay thông tin y tế khác. Chúng tôi chỉ dùng thông tin bạn gửi để sắp xếp lịch khám; nhóm đặt lịch sẽ phản hồi trong vòng một ngày làm việc. Trong trường hợp khẩn cấp, hãy gọi {emergency}.', el: 'Μην αναφέρετε συμπτώματα, διαγνώσεις ή άλλα ιατρικά στοιχεία. Χρησιμοποιούμε όσα στέλνετε μόνο για να κανονίσουμε την επίσκεψή σας· η ομάδα ραντεβού απαντά μέσα σε μία εργάσιμη ημέρα. Σε περίπτωση έκτακτης ανάγκης, καλέστε το {emergency}.', da: 'Skriv ikke symptomer, diagnoser eller andre helbredsoplysninger. Vi bruger det, du sender, udelukkende til at planlægge dit besøg; vores booking svarer inden for én hverdag. Ring {emergency} ved en nødsituation.', af: 'Moet asseblief nie simptome, diagnoses of ander mediese besonderhede insluit nie. Ons gebruik wat jy stuur net om jou besoek te reël; ons afsprakespan antwoord binne een werksdag. Bel {emergency} in ’n noodgeval.', ht: 'Tanpri pa mete sentòm, dyagnostik oswa lòt enfòmasyon medikal. Nou itilize sa ou voye a sèlman pou n òganize vizit ou; ekip randevou nou an ap reponn nan yon jou travay. Si se yon ijans, rele {emergency}.',
+    // round 11: th, pl, uk, hi (to be read by a native speaker)
+    th: 'โปรดอย่าระบุอาการ การวินิจฉัย หรือข้อมูลทางการแพทย์อื่น ๆ เราใช้ข้อมูลที่คุณส่งเพื่อจัดนัดหมายเท่านั้น และทีมนัดหมายของเราจะตอบกลับภายในหนึ่งวันทำการ หากเป็นเหตุฉุกเฉิน โทร {emergency}', pl: 'Nie podawaj objawów, diagnoz ani innych informacji medycznych. Dane, które wyślesz, wykorzystamy wyłącznie do zaplanowania wizyty; nasz zespół rejestracji odpowie w ciągu jednego dnia roboczego. W nagłym wypadku zadzwoń pod numer {emergency}.', uk: 'Не вказуйте симптоми, діагнози чи інші медичні дані. Ми використовуємо надіслане вами лише для планування візиту; наша команда запису відповість протягом одного робочого дня. У разі невідкладної ситуації телефонуйте за номером {emergency}.', hi: 'कृपया लक्षण, निदान या अन्य चिकित्सा जानकारी न लिखें। आप जो भेजते हैं उसका उपयोग हम केवल आपकी विज़िट तय करने के लिए करते हैं; हमारी अपॉइंटमेंट टीम एक कार्यदिवस के भीतर उत्तर देती है। आपात स्थिति में {emergency} पर कॉल करें।' },
   consent: T('I agree that {brand} may contact me about this request.', 'J’accepte que {brand} me contacte au sujet de cette demande.', 'Acepto que {brand} me contacte sobre esta solicitud.'),
   privacyTitle: T('Privacy notice', 'Politique de confidentialité', 'Aviso de privacidad'),
   privacySlug: T('privacy', 'confidentialite', 'privacidad'),
   privacyDesc: T('How {brand} uses what you send through this website.', 'Comment {brand} utilise ce que vous envoyez via ce site.', 'Cómo usa {brand} lo que envía a través de esta web.'),
   privacySec: T('What we collect and why', 'Ce que nous recueillons et pourquoi', 'Qué recogemos y por qué'),
-  privacyBody: T('The appointment form collects your name, how to reach you and when you would like to come. We use it only to arrange your visit and delete requests that did not lead to a visit after 90 days.\n\nThis page is a starting point. Have it reviewed against your own obligations before the site goes live.', 'Le formulaire de rendez-vous recueille votre nom, vos coordonnées et vos disponibilités. Nous les utilisons uniquement pour organiser votre visite et supprimons après 90 jours les demandes qui n’ont pas abouti.\n\nCette page est un point de départ. Faites-la relire au regard de vos propres obligations avant la mise en ligne.', 'El formulario de citas recoge su nombre, cómo contactarle y cuándo desea venir. Lo usamos solo para organizar su visita y borramos a los 90 días las solicitudes que no terminaron en cita.\n\nEsta página es un punto de partida. Haga que la revisen según sus propias obligaciones antes de publicar la web.'),
+  privacyBody: T('The appointment form collects your name, how to reach you and when you would like to come. We use it only to arrange your visit and delete requests that did not lead to a visit after 90 days.','Le formulaire de rendez-vous recueille votre nom, vos coordonnées et vos disponibilités. Nous les utilisons uniquement pour organiser votre visite et supprimons après 90 jours les demandes qui n’ont pas abouti.','El formulario de citas recoge su nombre, cómo contactarle y cuándo desea venir. Lo usamos solo para organizar su visita y borramos a los 90 días las solicitudes que no terminaron en cita.'),
   // round 7: the emergency line in more languages, so a visitor reads the right number in their own language without
   // a model (de, pt, it, nl written with confidence; ja, tr, sw, vi should be read by a native speaker)
   footerNote: { ...T('If this is an emergency, call {emergency}.', 'En cas d’urgence, appelez le {emergency}.', 'Si es una emergencia, llame al {emergency}.'), de: 'Im Notfall rufen Sie {emergency} an.', pt: 'Em caso de emergência, ligue {emergency}.', it: 'In caso di emergenza, chiami il {emergency}.', nl: 'Bel bij een noodgeval {emergency}.', ja: '緊急の場合は {emergency} に電話してください。', tr: 'Acil bir durumda {emergency} numarasını arayın.', sw: 'Ikiwa ni dharura, piga simu {emergency}.', vi: 'Trong trường hợp khẩn cấp, hãy gọi {emergency}.',
@@ -437,8 +505,10 @@ const CLINIC = {
     // interface strings now has the line (zh, ms, id, is, ar, ko, el, da, af, ht; ms, id, is, ht, af to be read by a
     // native speaker); any other language gets the number with a localized "Emergency" label (EMERGENCY_LABEL) or the
     // number alone, never English (emergencyLine below).
-    zh: '如遇紧急情况，请拨打 {emergency}。', ms: 'Jika ini kecemasan, hubungi {emergency}.', id: 'Dalam keadaan darurat, hubungi {emergency}.', is: 'Í neyðartilvikum skaltu hringja í {emergency}.',
-    ar: 'في حالة الطوارئ، اتصل بالرقم {emergency}.', ko: '응급 상황이면 {emergency}번으로 전화하세요.', el: 'Σε περίπτωση έκτακτης ανάγκης, καλέστε το {emergency}.', da: 'Ring {emergency} ved en nødsituation.', af: 'Bel {emergency} in ’n noodgeval.', ht: 'Si se yon ijans, rele {emergency}.' },
+    zh: '如遇紧急情况，请拨打 {emergency}。', 'zh-Hant': '如遇緊急情況，請撥打 {emergency}。', ms: 'Jika ini kecemasan, hubungi {emergency}.', id: 'Dalam keadaan darurat, hubungi {emergency}.', is: 'Í neyðartilvikum skaltu hringja í {emergency}.',
+    ar: 'في حالة الطوارئ، اتصل بالرقم {emergency}.', ko: '응급 상황이면 {emergency}번으로 전화하세요.', el: 'Σε περίπτωση έκτακτης ανάγκης, καλέστε το {emergency}.', da: 'Ring {emergency} ved en nødsituation.', af: 'Bel {emergency} in ’n noodgeval.', ht: 'Si se yon ijans, rele {emergency}.',
+    // round 11: th, pl, uk, hi (to be read by a native speaker; see the note in site-ui-strings.js)
+    th: 'หากเป็นเหตุฉุกเฉิน โทร {emergency}', pl: 'W nagłym wypadku zadzwoń pod numer {emergency}.', uk: 'У разі невідкладної ситуації телефонуйте за номером {emergency}.', hi: 'आपात स्थिति में {emergency} पर कॉल करें।' },
   services: {
     family: [T('Family medicine', 'Médecine générale', 'Medicina familiar'), 'PrimaryCare'],
     pediatrics: [T('Pediatrics', 'Pédiatrie', 'Pediatría'), 'Pediatric'],
@@ -460,10 +530,35 @@ const CLINIC = {
     vaccines: T('Runs the vaccination clinic.', 'Responsable des vaccinations.', 'Responsable de vacunación.'),
   },
   faq: [
-    [T('Do I need to be a patient already?', 'Faut-il déjà être patient ?', '¿Necesito ser paciente ya?'), T('No. Choose “New patient” on the form and we will help you register.', 'Non. Choisissez « Nouveau patient » dans le formulaire et nous vous aiderons à vous inscrire.', 'No. Elija «Paciente nuevo» en el formulario y le ayudaremos a registrarse.')],
+    [T('Do I need to be a patient already?', 'Faut-il déjà être patient ?', '¿Necesito ser paciente ya?'), T('No. Choose “{visitNew}” on the form and we will help you register.', 'Non. Choisissez « {visitNew} » dans le formulaire et nous vous aiderons à vous inscrire.', 'No. Elija «{visitNew}» en el formulario y le ayudaremos a registrarse.')],
     [T('Which languages do you speak?', 'Quelles langues parlez-vous ?', '¿Qué idiomas hablan?'), T('Every clinic can see you in {langList}. Each clinician’s languages are on their profile.', 'Chaque centre vous reçoit en {langList}. Les langues de chaque praticien figurent sur sa fiche.', 'Todas las clínicas le atienden en {langList}. Los idiomas de cada profesional aparecen en su ficha.')],
   ],
 };
+/** The clinic starter phrases (tests read the bundled footer line and request notice from it). */
+export const CLINIC_STARTER = CLINIC;
+// round 18: the emergency lines in Georgian, Russian and Filipino (R18: Tbilisi ka/ru, Manila fil)
+Object.assign(CLINIC.footerNote, { ka: 'გადაუდებელი შემთხვევისას დარეკეთ {emergency}-ზე.', ru: 'В экстренном случае звоните {emergency}.', fil: 'Kung ito ay emergency, tumawag sa {emergency}.' });
+Object.assign(CLINIC.notice, {
+  ka: 'გთხოვთ, ნუ მიუთითებთ სიმპტომებს, დიაგნოზებს ან სხვა სამედიცინო ინფორმაციას. გამოგზავნილს მხოლოდ ვიზიტის მოსაწყობად ვიყენებთ; ჩვენი ჩაწერის გუნდი ერთი სამუშაო დღის განმავლობაში გიპასუხებთ. გადაუდებელი შემთხვევისას დარეკეთ {emergency}-ზე.',
+  ru: 'Пожалуйста, не указывайте симптомы, диагнозы и другие медицинские сведения. Мы используем отправленное только для организации визита; наша команда записи ответит в течение одного рабочего дня. В экстренном случае звоните {emergency}.',
+  fil: 'Huwag isama ang mga sintomas, diagnosis o iba pang detalyeng medikal. Ginagamit lang namin ang ipinadala mo para ayusin ang iyong pagbisita, at sumasagot ang aming scheduling team sa loob ng isang araw ng trabaho. Kung ito ay emergency, tumawag sa {emergency}.',
+});
+// round 20: the emergency lines in Hebrew, Tamil and isiZulu (af had them; written by the builder, native review
+// recommended for all four)
+Object.assign(CLINIC.footerNote, { he: 'במקרה חירום, יש להתקשר ל־{emergency}.', ta: 'அவசர நிலையில் {emergency} என்ற எண்ணை அழைக்கவும்.', zu: 'Uma kuyisimo esiphuthumayo, shayela {emergency}.' });
+Object.assign(CLINIC.notice, {
+  he: 'נא לא לכתוב תסמינים, אבחנות או פרטים רפואיים אחרים. אנחנו משתמשים במה שנשלח רק כדי לתאם את הביקור, וצוות התורים שלנו עונה בתוך יום עבודה אחד. במקרה חירום, יש להתקשר ל־{emergency}.',
+  ta: 'அறிகுறிகள், நோயறிதல்கள் அல்லது பிற மருத்துவ விவரங்களைச் சேர்க்க வேண்டாம். நீங்கள் அனுப்புவதை உங்கள் வருகையை ஏற்பாடு செய்ய மட்டுமே பயன்படுத்துகிறோம்; எங்கள் சந்திப்புக் குழு ஒரு வேலை நாளுக்குள் பதிலளிக்கும். அவசர நிலையில் {emergency} என்ற எண்ணை அழைக்கவும்.',
+  zu: 'Sicela ungafaki izimpawu, ukuxilongwa noma eminye imininingwane yezempilo. Lokho okuthumelayo sikusebenzisela kuphela ukuhlela ukuvakasha kwakho, futhi ithimba lethu lokubhuka liphendula phakathi kosuku olulodwa lokusebenza. Uma kuyisimo esiphuthumayo, shayela {emergency}.',
+});
+Object.assign(EMERGENCY_LABEL, { ta: 'அவசர உதவி', zu: 'Isimo esiphuthumayo' });
+// Round 18: the emergency number check lives in emergency-numbers.js (shared with publishProblems, which re-runs it on
+// the current clinics at publish time); re-exported here for callers of the starter.
+export { checkEmergencyNumber };
+// round 17: common spellings of the starter's service keys (R17: a brief's "vaccinations" was kept as literal text and
+// shown as "[PT-PT] vaccinations" on the English page); anything else is still named as the brief wrote it
+const SERVICE_ALIASES = { vaccination: 'vaccines', vaccinations: 'vaccines', immunizations: 'vaccines', immunisations: 'vaccines', pediatric: 'pediatrics', paediatrics: 'pediatrics', paediatric: 'pediatrics', women: 'womens', 'womens-health': 'womens', 'women’s-health': 'womens', "women's-health": 'womens', 'mental-health': 'behavioral', behavioural: 'behavioral', labs: 'lab', laboratory: 'lab', 'lab-tests': 'lab', dentistry: 'dental', 'family-medicine': 'family', 'primary-care': 'family', 'general-practice': 'family' };
+export const serviceKeyOf = k => { if (typeof k !== 'string') return k; const n = k.toLowerCase().trim().replace(/[\s_]+/g, '-'); return CLINIC.services[n] ? n : SERVICE_ALIASES[n] || k; };
 const HOURS = {
   weekdays: [{ days: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'], opens: '08:00', closes: '17:00' }],
   extended: [{ days: ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'], opens: '07:00', closes: '19:00' }, { days: ['Saturday'], opens: '09:00', closes: '13:00' }],
@@ -565,7 +660,10 @@ const titleCase = s => String(s).replace(/[-_]+/g, ' ').trim().replace(/\s+/g, '
  * preview shows it with [EN] and publishing waits for a person (never "Classic room").
  */
 export function roomKind(type, setting) {
-  const k = String(type ?? 'classic').toLowerCase().trim().replace(/[\s_]+/g, '-') || 'classic';
+  let k = String(type ?? 'classic').toLowerCase().trim().replace(/[\s_]+/g, '-') || 'classic';
+  // round 17: "garden room" is the starter's garden room and "courtyard room" its courtyard room (R17: both were kept as
+  // untranslated English); only a stem whose own title ends in "room", so a "city room" never becomes "City suite"
+  { const stem = k.replace(/-room$/, ''), hit = stem !== k && ((stem !== 'seaSuite' && HOSP.rooms[stem]?.[0]) || HOSP.roomWords[stem]); if (hit && / room$/i.test(hit.en)) k = stem; }
   const coast = setting === 'coastal' || setting === 'aegean' || setting === 'shore';
   const builtIn = k === 'suite' && coast ? HOSP.rooms.seaSuite : HOSP.rooms[k] && k !== 'seaSuite' ? HOSP.rooms[k] : null;
   if (builtIn) return { known: true, title: P => P(builtIn[0]), text: P => P(builtIn[1]), subject: builtIn[2] };
@@ -581,6 +679,7 @@ export function roomKind(type, setting) {
 }
 
 // ── the starter for one vertical ────────────────────────────────────────────────────────────────────────────────────
+const CLINIC_ART_SOLO = 12, CLINIC_ART_POOL = 6;
 async function starter(vertical, brief, { imageDir, codes, def, look: givenLook = null, photos = null }) {
   const name = clip(brief.brand?.name || brief.name, 80);
   const contact = brief.contact || {};
@@ -601,16 +700,20 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
   // round 9: with siteImages 'generated', hotel and clinic pictures (not portraits) are also queued for painting
   // (site-photos.js); the drawn art stays in place until a painted picture replaces it, and stays when none arrives
   const photoKind = vertical === 'hospitality' ? hotelKind(brief) : null;
+  // round 10: every slot has a priority (0 first); the painter keeps the best that fit the per-build cap (site-photos.js)
+  const enqueue = (image, n, subject, setting, { priority = 3, size = 'gallery', mobile = false, country = homeCountry, cityName = city } = {}) => {
+    if (photos?.mode !== 'generated' || !(vertical === 'hospitality' || vertical === 'clinic') || subject === 'avatar') return;
+    const clinicVert = vertical === 'clinic';
+    photos.queue.push({ image, name: n, vertical: clinicVert ? 'clinic' : 'hospitality', subject: clinicVert ? (n === 'hero' ? 'hero' : subject === 'about' ? 'about' : 'clinic') : subject, setting, kind: photoKind, season: look.season, city: cityName, country, size, mobile, priority });
+  };
   const img = async (n, subject, setting, what, vars, size, extra) => {
+    const { priority, photoSubject, ...artExtra } = extra || {};
+    extra = artExtra;
     const drawn = artSettingFor(setting, extra?.country || homeCountry);
     if (drawn !== setting) { if (what === SCENE[setting]) what = SCENE[drawn]; if (vars?.scene === SCENE[setting]) vars = { ...vars, scene: SCENE[drawn] }; }
     const { src, art } = await shot(n, subject, setting, size, extra);
     const image = { src, alt: alt(what, { brand: name, city, ...vars }, codes), art };
-    if (photos?.mode === 'generated' && (vertical === 'hospitality' || vertical === 'clinic') && subject !== 'avatar') {
-      const clinicVert = vertical === 'clinic';
-      photos.queue.push({ image, name: n, vertical: clinicVert ? 'clinic' : 'hospitality', subject: clinicVert ? (n === 'hero' ? 'hero' : 'clinic') : subject, setting: drawn, kind: photoKind, season: look.season,
-        city: vars?.city || city, country: extra?.country || homeCountry, size: n === 'hero' ? 'landscape' : 'gallery', mobile: n === 'hero' });
-    }
+    enqueue(image, n, photoSubject || subject, drawn, { priority: priority ?? (n === 'hero' ? 0 : 3), size: n === 'hero' ? 'landscape' : 'gallery', mobile: n === 'hero', country: extra?.country || homeCountry, cityName: vars?.city || city });
     return image;
   };
   // placeholder facts: the fields of an object this starter had to invent (see placeholderList in site-builder.js)
@@ -624,14 +727,15 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
   const base = { brand: { name }, locales: brief.locales, defaultLocale: def, baseUrl: brief.baseUrl || 'https://www.example.com', palette: { ...PALETTES[vertical], ...(brief.palette || {}) }, contact, footer: { exploreLabel: P(COMMON.explore), ...(brief.legalName ? { legalName: brief.legalName } : {}) }, copy: { industry: { hospitality: 'luxury hospitality', clinic: 'healthcare', restaurant: 'restaurant', professional: 'professional services', retail: 'independent retail' }[vertical] } };
   // home "find us" strip: the address beside a picture of the place (its own drawing, in the brief's setting)
   const outdoor = OUTDOOR_SETTINGS.includes(look.setting) ? look.setting : detectSetting({ ...brief, setting: null }, 'hospitality').setting;
-  const locationStrip = async () => (contact.address?.city ? [{ type: 'location', title: P(COMMON.findUs), tone: 'surface', image: await img('location', 'exterior', outdoor, SCENE[outdoor], {}, { width: 1600, height: 1200 }) }] : []);
+  const locationStrip = async () => (contact.address?.city ? [{ type: 'location', title: P(COMMON.findUs), tone: 'surface', image: await img('location', 'exterior', outdoor, SCENE[outdoor], {}, { width: 1600, height: 1200 }, { priority: 5 }) }] : []);
   const contactPage = (id, extra = []) => page(id, { title: P(COMMON.contactTitle), description: P(COMMON.contactDesc), slug: P(T('contact', 'contact', 'contacto')), sections: [{ type: 'hero', title: P(COMMON.contactTitle) }, { type: 'location', title: P(COMMON.findUs) }, ...extra] });
 
   if (vertical === 'hospitality') {
     const props = (brief.properties || []).map((h, i) => ({ id: slug(h.id || h.name) || `hotel-${i + 1}`, ...h }));
     const group = props.length > 1;
     const cities = props.length ? [...new Set(props.map(h => h.city).filter(Boolean))] : [city].filter(Boolean);
-    const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(cities);
+    // round 23: each language lists the towns by the names given for it (cityNames), else by the one name
+    const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(props.length ? [...new Set(props.map(h => h.cityNames?.[l] || h.city).filter(Boolean))] : cities);
     const perLocale = (p, f) => Object.fromEntries(Object.entries(P(p)).map(([l, s]) => [l, f(s, l)]));
     // one hotel or a group: the copy says which (H = the group's phrase, or the single hotel's when there is one)
     const kind = hotelKind(brief, look.setting), KC = kind ? KINDS[kind] : {};
@@ -647,12 +751,12 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const propItems = [];
     for (const h of props) {
       const ps = propSetting(h);
-      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), address: { street: h.street, city: h.city, postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def, codes) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }, h.country ? { country: String(h.country).toUpperCase() } : {}), cta: { label: P(HOSP.bookHere) } });
+      propItems.push({ id: h.id, name: h.name, bookingCode: h.bookingCode || h.id.toUpperCase().slice(0, 12), ...(h.aliases?.length ? { aliases: h.aliases } : {}), address: { street: h.street, city: h.cityNames || h.city, ...(h.district ? { district: h.districtNames || h.district } : {}), postalCode: h.postalCode, country: h.country, countryName: Object.fromEntries(codes.map(l => [l, regionName(h.country || 'IT', l)])) }, ...(h.phone ? { phone: h.phone } : {}), ...(h.stars ? { stars: h.stars } : {}), text: briefText(h.text, def, codes) || P(HOSP.propertyText, { city: h.city, rooms: h.rooms || 20 }), ...(h.text ? {} : { placeholder: ['text'] }), image: await img(`hotel-${h.id}`, 'exterior', ps, HOSP.propertyAlt, { city: h.city, scene: SCENE[ps] }, { width: 1600, height: 1200 }, { priority: 2, ...(h.country ? { country: String(h.country).toUpperCase() } : {}) }), cta: { label: P(HOSP.bookHere) } });
     }
     const propSec = props.length ? { type: 'properties', title: P(HOSP.hotelsTitle), text: P(HOSP.hotelsText), placeholder: ['text'], tone: 'surface', items: propItems } : null;
     page('home', { title: name, description: perLocale(!group && noCity ? H('homeDescNoCity') : H('homeDesc'), (s, l) => fill(s, { cities: cityList(l) })), sections: [
       { type: 'hero', title: tagline || P(H('tagline')), text: P(H('heroText')), image: hero, cta: { label: P(HOSP.heroCta) } },
-      { type: 'intro', title: P(H('introTitle')), body: P(H('introText')), placeholder: ['body'] },
+      { type: 'intro', title: P(H('introTitle')), body: P(H('introText')), placeholder: ['body'], ...(photos?.mode === 'generated' ? { image: await img('about', 'exterior', scene, SCENE[scene], {}, { width: 1600, height: 1200 }, { priority: 2, photoSubject: 'about' }), flip: true } : {}) },
       ...(propSec ? [propSec] : []),
       // home summarises the site: a few rooms with their sample rates (marked as such), where to find us, then book
       ...(want.has('rooms') ? [{ type: 'teaser', of: 'rooms', title: P(HOSP.roomsTeaser), limit: 3, cta: { page: 'rooms', label: P(HOSP.roomsTeaserCta) } }] : []),
@@ -666,7 +770,9 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
       const kind = roomKind(r.type, h ? propSetting(h) : scene);
       const title = r.title ? briefText(r.title, def, codes) : kind.title(P, def, codes);
       const invented = !brief.rooms?.length;
-      rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def, codes) : kind.text(P), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || samplePrice(220, r.price?.currency || brief.currency), currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { ...(await shot(`room-${i + 1}`, kind.subject, h ? propSetting(h) : scene, { width: 1600, height: 1200 })), alt: Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def]) && !isUntranslated(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])) } });
+      rooms.push({ ...(invented ? { placeholder: true } : { placeholder: [r.text ? null : 'text', r.sleeps ? null : 'sleeps', r.sizeM2 ? null : 'sizeM2', r.price?.from ? null : 'price'].filter(Boolean) }), title, text: r.text ? briefText(r.text, def, codes) : kind.text(P), ...(h ? { property: h.id, meta: [h.name] } : {}), sleeps: r.sleeps || (r.type === 'suite' || r.type === 'city' ? 3 : 2), sizeM2: r.sizeM2 || (r.type === 'suite' || r.type === 'city' ? 45 : 24), price: { from: r.price?.from || samplePrice(220, r.price?.currency || brief.currency), currency: r.price?.currency || brief.currency || 'EUR' }, bookingCode: r.bookingCode || `${(h?.bookingCode || h?.id || 'R').toString().toUpperCase().slice(0, 6)}-${(r.type || 'room').toUpperCase()}-${i + 1}`, image: { ...(await shot(`room-${i + 1}`, kind.subject, h ? propSetting(h) : scene, { width: 1600, height: 1200 })), alt: withEnglish(Object.fromEntries(codes.filter(l => cellText(title[l] ?? title[def]) && !isUntranslated(title[l])).map(l => [l, fill(P(PH)[l] ?? '', { what: fill(P(HOSP.roomAlt)[l] ?? '', { room: cellText(title[l] ?? '').toLowerCase(), property: h?.name || name }) })])), codes, () => fill(PH.en, { what: fill(HOSP.roomAlt.en, { room: cellText(Object.values(title)[0]).toLowerCase(), property: h?.name || name }) })) } });
+      // round 10: room cards are painted too (the first two matter most; each room's own kind: bedroom, suite or garden)
+      { const rs = h ? propSetting(h) : scene, cc = h?.country ? String(h.country).toUpperCase() : homeCountry; enqueue(rooms.at(-1).image, `room-${i + 1}`, kind.subject, artSettingFor(rs, cc), { priority: i < 2 ? 1 : 4, country: cc, cityName: h?.city || city }); }
     }
     // amenities: the brief's own list (taken as given), else this kind's samples (each a placeholder to confirm). A spa
     // or Wi-Fi sample appears only when the brief mentions one (R7: "A small spa", "Fast Wi-Fi" at a safari camp).
@@ -683,9 +789,9 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     page('experiences', { title: P(HOSP.expTitle), slug: P(T('experiences', 'experiences', 'experiencias')), description: P(H('expDesc')), sections: [
       { type: 'hero', title: P(H('expHero')) },
       { type: 'amenities', title: P(H('amenTitle')), items: amenities },
-      { type: 'gallery', title: P(HOSP.galleryTitle), items: [{ image: await img('dining', gallery[0][0], scene, gallery[0][1]) }, { image: await img(gallery[1][0] === 'exterior' ? 'view' : gallery[1][0], gallery[1][0], scene, gallery[1][1]) },
+      { type: 'gallery', title: P(HOSP.galleryTitle), items: [{ image: await img('dining', gallery[0][0], scene, gallery[0][1], undefined, undefined, { priority: 3 }) }, { image: await img(gallery[1][0] === 'exterior' ? 'view' : gallery[1][0], gallery[1][0], scene, gallery[1][1], undefined, undefined, { priority: 3 }) },
         // round 9: generated pictures make a gallery of four (a room or the garden, and the landscape around the house)
-        ...(photos?.mode === 'generated' ? [{ image: await img(gallery[1][0] === 'suite' ? 'garden' : 'room', gallery[1][0] === 'suite' ? 'garden' : 'room', scene, gallery[1][0] === 'suite' ? SCENE[scene] : HOSP.galRoom) }, { image: await img('landscape', 'view', scene, SCENE[scene]) }] : [])] }] });
+        ...(photos?.mode === 'generated' ? [{ image: await img(gallery[1][0] === 'suite' ? 'garden' : 'room', gallery[1][0] === 'suite' ? 'garden' : 'room', scene, gallery[1][0] === 'suite' ? SCENE[scene] : HOSP.galRoom, undefined, undefined, { priority: 3 }) }, { image: await img('landscape', 'view', scene, SCENE[scene], undefined, undefined, { priority: 4 }) }] : [])] }] });
     contactPage('contact', [{ type: 'faq', title: P(COMMON.faq), items: faqItems(HOSP.faq) }]);
     page('book', { title: P(HOSP.bookTitle), slug: P(T('book', 'reserver', 'reservar')), nav: false, description: P(HOSP.bookDesc), sections: [{ type: 'hero', title: P(HOSP.bookHero) }, { type: 'booking', title: P(group ? HOSP.bookSec : HOSP.bookSecOne) }] });
   }
@@ -694,35 +800,69 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const langList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(codes.map(c => { try { return new Intl.DisplayNames([l], { type: 'language' }).of(c); } catch { return c; } }));
     // no clinics in the brief: the one clinic is the brand at the contact address (never an invented name such as
     // "Main", R6); its hours and services are samples (placeholder) until a person confirms them
-    const clinicsIn = (brief.clinics || []).length ? brief.clinics : [{ invented: true, id: slug(city) || 'clinic', name: '', street: contact.address?.street || '100 Main Street', city: city || 'Springfield', region: contact.address?.region, postalCode: contact.address?.postalCode, country: contact.address?.country, services: ['family', 'vaccines'] }];
-    const cities = [...new Set(clinicsIn.map(c => c.city).filter(Boolean))];
-    const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(cities);
-    const per = (p, vars) => Object.fromEntries(codes.map(l => [l, fill(P(p, vars)[l] ?? '', { cityList: cityList(l), langList: langList(l) })]).filter(([, v]) => v));
+    const clinicsIn = ((brief.clinics || []).length ? brief.clinics : [{ invented: true, id: slug(city) || 'clinic', name: '', street: contact.address?.street || '100 Main Street', city: city || 'Springfield', region: contact.address?.region, postalCode: contact.address?.postalCode, country: contact.address?.country, services: ['family', 'vaccines'] }]).map(c => (Array.isArray(c.services) ? { ...c, services: c.services.map(serviceKeyOf) } : c));
+    const cityList = l => new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format([...new Set(clinicsIn.map(c => c.cityNames?.[l] || c.city).filter(Boolean))]);
+    const per = (p, vars) => Object.fromEntries(codes.map(l => [l, fill(P(p, vars)[l] ?? '', { cityList: cityList(l), langList: langList(l), visitNew: uiTable(l, brief.ui).visitNew || UI_STRINGS.en.visitNew })]).filter(([, v]) => v));
+    // (round 17: the FAQ names the request form's own "new patient" option, {visitNew}, exactly as the form shows it)
     Object.assign(base.brand, { schemaType: 'MedicalOrganization', subline: briefText(brief.brand?.subline, def, codes) || P(CLINIC.subline), tagline: tagline || per(CLINIC.tagline), description: per(CLINIC.description) });
     base.copy = { industry: 'healthcare', voice: 'plain, warm and reassuring' };
     // round 7: the emergency number comes from each clinic's own country (emergency-numbers.js; R7 found "call 911" on
     // a Lisbon and a Berlin site). A group across countries names each country's number; an unknown country reads
     // "your local emergency number". Unless the brief gave the number, the line is a sample fact: publishing waits
     // until a person confirms it (footer placeholder 'note'; the request form's notice is a placeholder already).
-    const clinicCountry = c => String(c.country || contact.address?.country || '').toUpperCase() || null;
+    // round 18 review: a country written as a name or ISO alpha-3 ("Philippines", "PHL") is read as its ISO-2 code; one
+    // that cannot be resolved stays as written (upper-cased) so the emergency check can name it and block publishing
+    const rawCountry = c => (c.country || contact.address?.country || null);
+    const clinicCountry = c => { const r = rawCountry(c); return countryCode(r) || (String(r || '').trim().toUpperCase() || null); };
     const countries = clinicsIn.map(clinicCountry);
-    const emergencyIn = l => emergencyText(countries.some(c => !c) ? [] : countries, l, { given: brief.emergencyNumber }).text;
+    // round 19: a network across countries names each country's number from the table, even when the brief gave one
+    // that the table accepts for all of them (R19: 50 German and 10 Austrian clinics showed only 112; Austria's 144,
+    // listed first for AT, never appeared). A single country keeps the brief's own number; a number the table refuses
+    // (the publish check blocks it) is shown as given in the preview.
+    const distinct = [...new Set(countries.filter(Boolean))];
+    const tableWins = !!brief.emergencyNumber && brief.emergencyNumberOverride !== true && distinct.length > 1 && !countries.some(c => !c) && distinct.every(c => emergencyNumbersFor(c))
+      && !checkEmergencyNumber(brief.emergencyNumber, clinicsIn.map(rawCountry)).blocked;
+    const emergencyIn = l => emergencyText(countries.some(c => !c) ? [] : countries, l, { given: tableWins ? null : brief.emergencyNumber }).text;
     const withEmergency = p => Object.fromEntries(codes.map(l => [l, emergencyLine(p, l, emergencyIn(l))]));
     base.footer.note = withEmergency(CLINIC.footerNote);
     if (!brief.emergencyNumber) base.footer.placeholder = ['note'];
+    const emergencyCheck = checkEmergencyNumber(brief.emergencyNumber, clinicsIn.map(rawCountry), { override: brief.emergencyNumberOverride === true });
+    if (emergencyCheck) base.emergency = emergencyCheck;
     // US clinics: en-US / es-US so dates read mm/dd/yyyy and dd/mm/aaaa the way the visitor's picker does
     base.locales = (brief.locales || ['en']).map(l => (typeof l === 'string' && (contact.address?.country || 'US') === 'US' && ['en', 'es'].includes(l) ? { code: l, og: `${l}_US` } : l));
     const svc = k => CLINIC.services[k] || [briefText(k, def, codes), null];
     const clinics = [];
+    // round 19: a large network (R19: 60 clinics took 96–126 s and 4.8 MB, nearly all of it 60 separate placeholder
+    // drawings, each resized to five widths) draws CLINIC_ART_POOL pictures per setting and reuses them, each with the
+    // clinic's own alt text. They are placeholder art either way (the review list asks for real photos); a network of up
+    // to CLINIC_ART_SOLO clinics still gets one drawing each. With painted photos (siteImages 'generated') nothing is shared.
+    const artPool = clinicsIn.length > CLINIC_ART_SOLO && photos?.mode !== 'generated' ? new Map() : null;
+    const clinicImage = async (c, id, cname) => {
+      const setting = clinicSetting(c, look.setting);
+      const list = artPool ? (artPool.get(setting) || artPool.set(setting, []).get(setting)) : null;
+      if (list && list.length >= CLINIC_ART_POOL) { const b = list[(list.used = (list.used || 0) + 1) % CLINIC_ART_POOL]; return { src: b.src, alt: alt(CLINIC.clinicAlt, { brand: name, city, name: c.name || cname }, codes), art: b.art }; }
+      const im = await img(`clinic-${id}`, 'clinic', setting, CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }, { priority: 1 });
+      if (list) list.push(im);
+      return im;
+    };
     for (const [i, c] of clinicsIn.entries()) {
       const id = slug(c.id || c.name) || `clinic-${i + 1}`;
-      const cname = `${name} ${c.name || ''}`.trim();
-      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.city, region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await img(`clinic-${id}`, 'clinic', clinicSetting(c, look.setting), CLINIC.clinicAlt, { name: c.name || cname }, { width: 1600, height: 1200 }), cta: { label: P(CLINIC.hereCta) } });
+      // round 20: the brand is put before the clinic name only when the name does not carry it already (R20: "Meridian
+      // Health India Meridian Mumbai 1"); a name that contains the whole brand, or starts with its first word, is kept
+      const brandFirst = String(name).trim().split(/\s+/)[0] || '';
+      const carriesBrand = n => { const low = String(n).toLocaleLowerCase(); return !!n && (low.includes(String(name).toLocaleLowerCase()) || (brandFirst.length >= 3 && (low === brandFirst.toLocaleLowerCase() || low.startsWith(`${brandFirst.toLocaleLowerCase()} `)))); };
+      const cname = carriesBrand(c.name) ? String(c.name).trim() : `${name} ${c.name || ''}`.trim();
+      clinics.push({ ...(c.invented ? { placeholder: contact.address?.street && contact.address?.city ? ['hours', 'services'] : true } : { placeholder: [Array.isArray(c.hours) || HOURS[c.hours] ? null : 'hours', c.services ? null : 'services'].filter(Boolean) }), id, name: c.names ? c.names : cname, address: { street: c.street, city: c.cityNames || c.city, ...(c.district ? { district: c.districtNames || c.district } : {}), region: c.region, postalCode: c.postalCode, country: clinicCountry(c) || 'US' }, ...(c.aliases?.length ? { aliases: c.aliases } : {}), phone: c.phone || contact.phone, ...(c.geo ? { geo: c.geo } : {}), hours: Array.isArray(c.hours) ? c.hours : HOURS[c.hours] || HOURS.weekdays, services: (c.services || ['family']).map(k => (typeof k === 'string' && CLINIC.services[k] ? P(svc(k)[0]) : svc(k)[0])), schemaSpecialties: [...new Set((c.services || ['family']).map(k => svc(k)[1]).filter(Boolean))], ...(typeof c.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: c.acceptingNewPatients } : {}), image: await clinicImage(c, id, cname), cta: { label: P(CLINIC.hereCta) } });
     }
+    // the country each clinic was given in the brief, so publishProblems can re-run the check on the current clinics
+    // (a CMS edit, a clinic added later) without mistaking the address default ('US') for a resolved country
+    // round 19 re-review: the brief's declared home market (primaryCountry) breaks a finder tie between countries, openly
+    if (brief.primaryCountry && countryCode(brief.primaryCountry)) base.primaryCountry = countryCode(brief.primaryCountry);
+    if (base.emergency) base.emergency.clinics = clinics.map((c, i) => ({ id: c.id, raw: rawCountry(clinicsIn[i]), as: c.address.country }));
     const providers = [];
     for (const [i, v] of (brief.providers || []).entries()) {
       const id = slug(v.id || v.name) || `provider-${i + 1}`;
-      const sp = v.specialty || 'family';
+      const sp = serviceKeyOf(v.specialty || 'family');
       providers.push({ id, name: v.name, ...(v.credentials ? { credentials: v.credentials } : {}), specialties: [CLINIC.services[sp] ? P(CLINIC.services[sp][0]) : briefText(sp, def, codes)], ...(CLINIC.services[sp]?.[1] ? { schemaSpecialties: [CLINIC.services[sp][1]] } : {}), languages: v.languages || [def.split('-')[0]], ...(v.clinic ? { clinic: slug(v.clinic) } : {}), ...(typeof v.acceptingNewPatients === 'boolean' ? { acceptingNewPatients: v.acceptingNewPatients } : {}), bio: v.bio ? briefText(v.bio, def, codes) : P(CLINIC.bios[sp] || CLINIC.bios.family), ...(v.bio && v.specialty ? {} : { placeholder: [v.bio ? null : 'bio', v.specialty ? null : 'specialties'].filter(Boolean) }), image: await img(`provider-${id}`, 'avatar', look.setting, CLINIC.portraitAlt, { name: v.name }, { width: 960, height: 1200 }, { initials: initialsOf(v.name) }), cta: { label: P(CLINIC.withCta, { name: v.name }) } });
     }
     if (!providers.length) want.delete('providers');
@@ -735,6 +875,11 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const heroText = svcKeys.length ? Object.fromEntries(codes.map(l => {
       const names = svcKeys.map(k => svcName(k, l)), tpl = P(CLINIC.heroTextSvc)[l];
       if (!tpl || names.some(x => !x)) return [l, null];
+      // round 18 review: a site with no English and no starter line for this language: the English sentence, marked
+      if (isMarked(tpl) || names.some(isMarked)) {
+        const en = svcKeys.map(k => (typeof k === 'string' && CLINIC.services[k] ? CLINIC.services[k][0].en : titleCase(cellText(typeof k === 'string' ? k : Object.values(k || {})[0]))));
+        return [l, { text: fill(CLINIC.heroTextSvc.en, { services: new Intl.ListFormat('en', { style: 'long', type: 'conjunction' }).format(en.map((x, i) => (i ? x.toLocaleLowerCase('en') : x))), langList: langList('en') }), needsTranslation: true, from: 'en' }];
+      }
       const list = new Intl.ListFormat(l, { style: 'long', type: 'conjunction' }).format(names.map((x, i) => (i && l.split('-')[0] !== 'de' ? x.toLocaleLowerCase(l) : x)));
       return [l, fill(tpl, { services: list, langList: langList(l) })];
     }).filter(([, v]) => v)) : null;
@@ -743,7 +888,7 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     const findDesc = !sortTable ? CLINIC.findDescNoSort : clinicsIn.every(c => (clinicCountry(c) || 'US') === 'US') ? CLINIC.findDesc : CLINIC.findDescPostal;
     page('home', { title: name, description: P(CLINIC.homeDesc), sections: [
       { type: 'hero', title: P(CLINIC.heroTitle), text: heroText && Object.keys(heroText).length ? heroText : per(CLINIC.heroTextNone), image: await img('hero', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.heroAlt), cta: { label: P(CLINIC.request) } },
-      { type: 'intro', title: plural(CLINIC.introTitle, clinics.length, codes), text: P(clinics.length === 1 ? CLINIC.introTextOne : CLINIC.introText), placeholder: ['text'], cta: { page: want.has('clinics') ? 'clinics' : 'request', label: P(CLINIC.findClinic) } },
+      { type: 'intro', title: plural(CLINIC.introTitle, clinics.length, codes), text: P(clinics.length === 1 ? CLINIC.introTextOne : CLINIC.introText), placeholder: ['text'], ...(photos?.mode === 'generated' ? { image: await img('about', 'clinic', clinicSetting(clinicsIn[0] || {}, look.setting), CLINIC.clinicAlt, { name: name }, { width: 1600, height: 1200 }, { priority: 2, photoSubject: 'about' }), flip: true } : {}), cta: { page: want.has('clinics') ? 'clinics' : 'request', label: P(CLINIC.findClinic) } },
       // home summarises the site: every clinic with its hours, a few clinicians, then the request band
       ...(want.has('clinics') ? [{ type: 'teaser', of: 'clinics', title: P(CLINIC.clinicsTeaser), tone: 'surface', limit: 6, cta: { page: 'clinics', label: P(CLINIC.allClinics) } }] : []),
       ...(providers.length && want.has('providers') ? [{ type: 'teaser', of: 'providers', title: P(CLINIC.teamTeaser), limit: 3, cta: { page: 'providers', label: P(CLINIC.allClinicians) } }] : []),
@@ -752,7 +897,10 @@ async function starter(vertical, brief, { imageDir, codes, def, look: givenLook 
     page('clinics', { title: P(CLINIC.findClinic), navLabel: P(T('Clinics', 'Centres', 'Clínicas')), slug: P(CLINIC.findSlug), description: P(findDesc), sections: [{ type: 'hero', title: P(CLINIC.findClinic) }, { type: 'clinicFinder', title: P(CLINIC.ourClinics), nearby: brief.zipSort === false || brief.nearby === false ? undefined : (brief.zipTable ? { table: brief.zipTable } : true), items: clinics }] });
     page('providers', { title: P(CLINIC.clinicians), navLabel: P(T('Clinicians', 'Praticiens', 'Profesionales')), slug: P(CLINIC.cliniciansSlug), description: P(CLINIC.cliniciansDesc), sections: [{ type: 'hero', title: P(CLINIC.clinicians) }, { type: 'providers', title: P(CLINIC.team), items: providers }] });
     page('request', { title: P(CLINIC.request), nav: false, slug: P(CLINIC.requestSlug), description: P(CLINIC.requestDesc), placeholder: ['description'], sections: [{ type: 'hero', title: P(CLINIC.request) }, { type: 'requestForm', title: P(CLINIC.requestSec), text: P(CLINIC.requestText), action: brief.requestUrl || 'https://scheduling.example.com/request', fields: ['name', 'phone', 'email', 'contactMethod', 'clinic', ...(providers.length ? ['provider'] : []), 'visitType', 'preferredDate', 'preferredTime'], notice: withEmergency(CLINIC.notice), placeholder: ['notice'], consent: P(CLINIC.consent), privacy: { page: 'privacy', label: P(CLINIC.privacyTitle) } }] });
-    page('privacy', { title: P(CLINIC.privacyTitle), slug: P(CLINIC.privacySlug), nav: false, description: P(CLINIC.privacyDesc), sections: [{ type: 'hero', title: P(CLINIC.privacyTitle) }, { type: 'intro', title: P(CLINIC.privacySec), body: P(CLINIC.privacyBody), placeholder: ['body'] }] });
+    page('privacy', { title: P(CLINIC.privacyTitle), slug: P(CLINIC.privacySlug), nav: false, description: P(CLINIC.privacyDesc), sections: [{ type: 'hero', title: P(CLINIC.privacyTitle) }, { type: 'intro', title: P(CLINIC.privacySec), body: P(CLINIC.privacyBody), placeholder: ['body'], reviewNote: 'privacy' }] });
+    // round 23: "this page is a starting point, have it reviewed before the site goes live" was the privacy text's second
+    // paragraph, and it went live once the owner pressed Confirm (R23: on /bn/, /yo/ and /ha/ privacy pages of every
+    // release). It is the Review line's advice now (reviewNote, never rendered), and it goes with the line on Confirm.
     // a clinic site with no clinics page lists them nowhere: keep the finder whenever providers name clinics
     if (!want.has('clinics') && providers.some(v => v.clinic)) for (const v of providers) delete v.clinic;
   }
@@ -847,9 +995,10 @@ export async function translateSpec(spec, chat, { from, batch = 80, markMissing 
   const missing = new Map(codes.map(c => [c, []]));
   const isSrc = x => cellText(x) && !isUntranslated(x);
   eachLocalised(spec, new Set(codes), (v, path) => {
-    const srcLoc = isSrc(v[def]) ? def : isSrc(v.en) ? 'en' : Object.keys(v).find(k => isSrc(v[k]));
-    if (!srcLoc) return;
-    const src = cellText(v[srcLoc]);
+    let srcLoc = isSrc(v[def]) ? def : isSrc(v.en) ? 'en' : Object.keys(v).find(k => isSrc(v[k]));
+    let src = srcLoc ? cellText(v[srcLoc]) : null;
+    // round 18 review: a site with no English carries the starter's English as marked cells; translate from that
+    if (!srcLoc) { const k = Object.keys(v).find(x => isUntranslated(v[x])); if (!k) return; srcLoc = v[k].from || 'en'; src = v[k].text; }
     // a cell still holding another language (an earlier pass had no model) is translated like a missing one
     for (const c of codes) if (!cellText(v[c]).trim() || isUntranslated(v[c])) missing.get(c).push({ v, path, src, srcLoc });
   });
@@ -909,6 +1058,36 @@ export async function translateUi(code, have = {}, chat, industry = 'business') 
 
 // ── brief → spec ────────────────────────────────────────────────────────────────────────────────────────────────────
 /** Validate a brief; returns a list of problems (empty when it can be turned into a spec). */
+/**
+ * Round 20 review: a brief problem as the site owner reads it (no field names such as brand.name, no "brief"); the
+ * developer line stays in SiteBuildError.problems.
+ */
+export function plainBriefProblem(x) {
+  const t = String(x);
+  if (/^vertical must be one of/.test(t)) return `Choose what kind of business this is (${VERTICALS.join(', ')}).`;
+  if (/^brand\.name is required/.test(t)) return 'Give the business a name.';
+  if (/^locales must be/.test(t)) return 'Choose at least one language for the site.';
+  if (/^pages /.test(t)) return 'Choose the pages of the site from the list for this kind of business.';
+  if (/^siteImages must be/.test(t)) return 'Choose how the site gets its pictures.';
+  const url = /^(bookingUrl|requestUrl|reservationsUrl) must be/.exec(t);
+  if (url) return `The ${url[1] === 'requestUrl' ? 'appointment request' : url[1] === 'bookingUrl' ? 'booking' : 'reservations'} address must be a full secure web address starting with https://.`;
+  if (/^a brief must be an object/.test(t)) return 'No details were given for the site.';
+  const site = /^siteUrl (".*?"): siteUrl/.exec(t);
+  if (site) { let u = ''; try { u = JSON.parse(site[1]); } catch { /* keep empty */ } return `The site address cannot be used: ${siteUrlPlain(u) || 'it is not a public secure (https) web address'}. Enter the address your site will live at (it starts with https://), or leave it empty and set it later in Site settings.`; }
+  if (/hidden character/.test(t)) return t;
+  // round 23: a town or district per language, or other names, that cannot be read (R23: a raw TypeError)
+  const place = /^(clinics|properties)\[\d+\] (".*?"): (city|district|aliases) \((\w+)\)/.exec(t);
+  if (place) {
+    let who = ''; try { who = JSON.parse(place[2]); } catch { /* keep empty */ }
+    const of = `the ${place[1] === 'clinics' ? 'clinic' : 'hotel'} "${who}"`;
+    if (place[3] === 'aliases') return `The other names of ${of} must be a list of names (at most 20, each up to 80 characters), for example Chittagong for Chattogram.`;
+    const what = place[3] === 'city' ? 'town' : 'district';
+    if (place[4] === 'tooLong') return `The ${what} of ${of} is too long: 80 characters at most.`;
+    if (place[4] === 'empty') return `The ${what} of ${of} has an empty name. Type the name, or leave that language out.`;
+    return `The ${what} of ${of} must be written as one name, or as one name for each language of the site (for example Dhaka in English and ঢাকা in Bangla).`;
+  }
+  return 'Some details for the site are missing or not valid. Ask your web team to check them.';
+}
 export function briefProblems(brief) {
   const p = [];
   if (!brief || typeof brief !== 'object') return ['a brief must be an object'];
@@ -920,7 +1099,37 @@ export function briefProblems(brief) {
   const v = normaliseVertical(brief.vertical || brief.industry);
   if (v && Array.isArray(brief.pages)) { const bad = brief.pages.filter(x => !VERTICAL_PAGES[v].includes(x)); if (bad.length) p.push(`pages ${bad.join(', ')} are not ${v} pages (have: ${VERTICAL_PAGES[v].join(', ')})`); }
   for (const k of ['bookingUrl', 'requestUrl', 'reservationsUrl']) if (brief[k] != null) { try { if (new URL(brief[k]).protocol !== 'https:') p.push(`${k} must be https`); } catch { p.push(`${k} must be an absolute https URL`); } }
+  // round 20: a bidirectional control character in a name or title (R20: U+202E in the brand reversed the text on
+  // every page, <title> included); the message is the owner's sentence (it is also SiteBuildError.messages)
+  for (const f of bidiFields(brief)) p.push(bidiMessage(f, /^(brand\.name|name)$/.test(f.path) ? 'business name' : null));
+  // round 22: the site's public address from the brief wizard (siteUrl); the older baseUrl key is passed through and
+  // publishing waits while it is a reserved or placeholder name
+  if (brief.siteUrl != null && String(brief.siteUrl).trim() && siteUrlProblem(brief.siteUrl)) p.push(`siteUrl ${JSON.stringify(String(brief.siteUrl).slice(0, 200))}: ${siteUrlProblem(brief.siteUrl)}`);
+  // round 23: a clinic's or hotel's town and district are a name or { <language>: name }, its other names (aliases) a
+  // list of names (R23: city: { bn, en } crashed briefToSpec with "Iterable yielded #<Object> which is not a string")
+  for (const list of ['clinics', 'properties']) if (Array.isArray(brief[list])) brief[list].forEach((c, i) => {
+    if (!isObj(c)) return;
+    const nm = typeof c.name === 'string' ? c.name : isObj(c.name) ? Object.values(c.name).find(x => typeof x === 'string') : null;
+    const who = JSON.stringify(String(nm || c.id || `${list === 'clinics' ? 'clinic' : 'hotel'} ${i + 1}`).slice(0, 80));
+    for (const f of ['city', 'district']) for (const why of placeNameProblems(c[f])) p.push(`${list}[${i}] ${who}: ${f} (${why}) must be a name or { <language>: name } with names up to 80 characters`);
+    for (const why of aliasProblems(c.aliases)) p.push(`${list}[${i}] ${who}: aliases (${why}) must be a list of up to 20 names of up to 80 characters`);
+  });
   return p;
+}
+
+/**
+ * Round 23: a clinic's or hotel's town and district per site language. The starter keeps writing its sentences with the
+ * default-language name (city: string); the per-language names travel as cityNames / districtNames (null when every
+ * language has the same name), names given for languages the site does not have join the other names (aliases).
+ */
+function placeNamesInBrief(brief, codes, def) {
+  const one = c => {
+    if (!isObj(c)) return c;
+    const city = placeNames(c.city, codes, def), district = placeNames(c.district, codes, def);
+    const aliases = [...new Set([...(c.aliases || []), ...city.extra, ...district.extra].map(x => String(x).trim()).filter(Boolean))];
+    return { ...c, city: city.text, ...(city.names ? { cityNames: city.names } : {}), ...(c.district != null ? { district: district.text } : {}), ...(district.names ? { districtNames: district.names } : {}), ...(aliases.length ? { aliases } : { aliases: undefined }) };
+  };
+  return { ...brief, ...(Array.isArray(brief.clinics) ? { clinics: brief.clinics.map(one) } : {}), ...(Array.isArray(brief.properties) ? { properties: brief.properties.map(one) } : {}) };
 }
 
 /**
@@ -935,7 +1144,7 @@ export function briefProblems(brief) {
  */
 export function briefClaims(brief = {}, vertical = normaliseVertical(brief.vertical || brief.industry), kind = null) {
   const out = new Set();
-  const SKIP = new Set(['generated', 'mobile', 'bookingUrl', 'requestUrl', 'reservationsUrl', 'baseUrl', 'email', 'phone', 'palette', 'ui', 'locales', 'defaultLocale', 'currency', 'zipTable', 'geo', 'emergencyNumber', 'pages', 'vertical', 'industry', 'kind', 'setting', 'season']);
+  const SKIP = new Set(['generated', 'mobile', 'bookingUrl', 'requestUrl', 'reservationsUrl', 'baseUrl', 'siteUrl', 'email', 'phone', 'palette', 'ui', 'locales', 'defaultLocale', 'currency', 'zipTable', 'geo', 'emergencyNumber', 'emergencyNumberOverride', 'machineTranslationLater', 'translation', 'pages', 'vertical', 'industry', 'kind', 'setting', 'season']);
   const walk = v => { if (typeof v === 'string') { for (const c of claimsIn(v)) out.add(c.key); return; } if (Array.isArray(v)) return v.forEach(walk); if (isObj(v)) for (const [k, x] of Object.entries(v)) if (!SKIP.has(k)) walk(x); };
   walk(brief);
   for (const c of brief.clinics || []) for (const k of c.services || []) if (typeof k === 'string') out.add(`svc:${k}`);
@@ -945,9 +1154,22 @@ export function briefClaims(brief = {}, vertical = normaliseVertical(brief.verti
   return [...out].sort();
 }
 
-export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto', siteImages = null, photoPainter = null, photoWaitMs = undefined } = {}) {
+/**
+ * Round 22: digits typed in any script in the brief's number fields (emergency number, phones, postcodes) as ASCII
+ * digits (R22: the wizard took "۱۱۵" and publishing then said it did not match 115). A copy; the brief is not changed.
+ */
+const BRIEF_DIGIT_KEYS = new Set(['emergencyNumber', 'phone', 'fax', 'postalCode', 'postcode', 'zip']);
+export function foldBriefDigits(brief) {
+  const walk = (v, on) => (typeof v === 'string' ? (on ? foldDigits(v) : v) : Array.isArray(v) ? v.map(x => walk(x, on)) : isObj(v) ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, walk(x, on || BRIEF_DIGIT_KEYS.has(k))])) : v);
+  return isObj(brief) ? walk(brief, false) : brief;
+}
+
+export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'auto', translate = true, strictTranslations = false, probe = modelAvailable, chatFactory = poolChatFn, embed = 'auto', siteImages = null, photoPainter = null, photoWaitMs = undefined, mapSource = null } = {}) {
+  brief = foldBriefDigits(brief);
+  if (isObj(brief) && brief.siteUrl != null && siteUrlNormal(brief.siteUrl)) brief = { ...brief, baseUrl: siteUrlNormal(brief.siteUrl) };
   const problems = briefProblems(brief);
-  if (problems.length) throw new SiteBuildError(problems.map(x => `brief: ${x}`));
+  // round 20: messages are the same problems without the developer prefix, for a person (the Site CMS shows those)
+  if (problems.length) throw Object.assign(new SiteBuildError(problems.map(x => `brief: ${x}`)), { messages: problems.map(plainBriefProblem) });
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
   const vertical = normaliseVertical(brief.vertical || brief.industry);
   // round 8: locale codes are compared in lower case everywhere (pt-BR and pt-br are one locale; R8 found "no text for
@@ -956,6 +1178,7 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   const locales = (brief.locales?.length ? brief.locales : ['en']).map(l => (typeof l === 'string' ? l.toLowerCase() : { ...l, code: String(l.code).toLowerCase() }));
   const codes = locales.map(l => String(typeof l === 'string' ? l : l.code).toLowerCase());
   const def = String(brief.defaultLocale || codes[0]).toLowerCase();
+  brief = placeNamesInBrief(brief, codes, def);
   // round 6: the model runs by default when one answers (useModel 'auto'); with none, strings stay marked [EN] and
   // publishing waits for a person. 'auto' only probes when the site has a locale the starters cannot write.
   let auto = false;
@@ -978,14 +1201,30 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   // round 9: opt-in generated pictures (site-photos.js); 'art' (the default) keeps the drawn placeholders only
   const imageMode = SITE_IMAGE_MODES.includes(siteImages || brief.siteImages) ? (siteImages || brief.siteImages) : 'art';
   const photos = imageMode === 'generated' ? { mode: 'generated', queue: [] } : null;
-  const spec = await starter(vertical, { ...brief, locales }, { imageDir, codes, def, look, photos });
+  const noEnglish = !codes.some(c => String(c).toLowerCase().split('-')[0] === 'en');
+  const spec = await NO_ENGLISH.run(noEnglish, () => starter(vertical, { ...brief, locales }, { imageDir, codes, def, look, photos }));
   let imagesReport = { mode: imageMode };
   if (photos) {
-    try { imagesReport = await applyGeneratedPhotos(photos.queue, { imageDir, painter: photoPainter || workerPainter({ waitMs: photoWaitMs, outDir: join(imageDir, '..', 'painted') }) }); }
+    try { imagesReport = await applyGeneratedPhotos(photos.queue, { imageDir, max: Number(brief.maxSitePhotos) > 0 ? Math.min(40, Math.floor(Number(brief.maxSitePhotos))) : undefined, painter: photoPainter || workerPainter({ waitMs: photoWaitMs, outDir: join(imageDir, '..', 'painted') }) }); }
     catch (e) { imagesReport = { mode: 'generated', requested: photos.queue.length, generated: 0, fallback: [{ image: '*', reason: String(e.message).slice(0, 200) }] }; }
+  }
+  // round 10: the "Find us" card is drawn by the builder from the coordinates (site-map.js), always offline. Opt-in
+  // brief.siteMap = 'offline' draws the real roads and water around the point from an offline map archive on this
+  // network when one covers it (never the public internet); any failure leaves the card
+  let mapReport = { mode: 'card', geo: !!validGeo(spec.contact?.geo) };
+  if (brief.siteMap === 'offline' || mapSource) {
+    const geo = validGeo(spec.contact?.geo);
+    if (!geo) mapReport = { mode: 'card', geo: false, why: 'no contact.geo coordinates' };
+    else {
+      const got = await (mapSource || offlineMapArt)(geo).catch(e => ({ art: null, why: String(e.message).slice(0, 200) }));
+      if (got?.art) { for (const pg of spec.pages) for (const sec of pg.sections) if (sec.type === 'location') sec.mapArt = got.art; mapReport = { mode: 'offline', geo: true, source: got.source || null, tiles: got.tiles || 0 }; }
+      else mapReport = { mode: 'card', geo: true, why: got?.why || 'no offline map' };
+    }
   }
   spec.claims = { allowed: briefClaims(brief, vertical, kind) };
   if (strictTranslations) spec.strictTranslations = true;
+  // round 18: the owner may publish starter copy in the source language and let the model pool translate it later
+  if (brief.machineTranslationLater === true || brief.translation === 'machine-later') spec.machineTranslationLater = true;
   const copy = chat && !auto ? await fillCopy(spec, chat, { brief: [brief.text, brief.description].filter(Boolean).join('\n') }) : { changed: 0, used: false };
   const tr = translate ? await translateSpec(spec, chat, { from: def }) : { translated: 0, untranslated: 0, used: false };
   // a locale with no built-in interface strings (menu, buttons, form labels): the preview uses English copies, listed
@@ -1002,7 +1241,7 @@ export async function briefToSpec(brief, { imageDir, chat = null, useModel = 'au
   let needsReview = 0, needsTranslation = 0;
   eachLocalised(spec, new Set(codes), v => { for (const c of codes) { if (isUntranslated(v[c])) needsTranslation++; else if (isObj(v[c]) && v[c].needsReview) needsReview++; } });
   const placeholders = placeholderList(spec);
-  return { spec, report: { images: imagesReport, vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), look: { setting: look.setting, kind, method: extra ? 'tokens+embedding' : 'tokens', scores: look.scores, evidence: look.evidence?.slice(0, 16), claims: spec.claims.allowed }, model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
+  return { spec, report: { images: imagesReport, map: mapReport, vertical, locales: codes, defaultLocale: def, pages: spec.pages.map(p => p.id), look: { setting: look.setting, kind, method: extra ? 'tokens+embedding' : 'tokens', scores: look.scores, evidence: look.evidence?.slice(0, 16), claims: spec.claims.allowed }, model: { copy: copy.changed, translated: tr.translated, used: copy.used || tr.used, auto }, untranslated: tr.untranslated, needsReview, needsTranslation, uiNeedsTranslation: spec.uiNeedsTranslation || [], uiNeedsReview: spec.uiNeedsReview || [], ...(spec.emergency ? { emergency: spec.emergency } : {}), ...(spec.machineTranslationLater ? { machineTranslationLater: true } : {}), placeholders: { count: placeholders.length, list: placeholders }, ms: Date.now() - t0 } };
 }
 
 /** Whether 'auto' may look for a model: not under the test runner (NODE_TEST_CONTEXT) and not CHANDRA_SITE_MODEL=off. */

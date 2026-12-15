@@ -16,6 +16,10 @@ const LIST_FIELDS = new Set(['skills', 'interests']);
 const EDIT_FIELDS = ['name', 'profession', 'age', 'presentation', 'temperament', 'interests'];
 const waitingVoice = e => e.status === 'building' && Array.isArray(e.components?.voice?.candidates) && e.components.voice.candidates.length > 0 && !e.components.voice.profileId;
 const tick = (ok, label) => <span style={{ fontSize: 11.5, color: ok ? '#34d399' : '#555', marginRight: 10 }}>{ok ? '✔' : '○'} {label}</span>;
+const PERSONA_FIELDS = [['name', 'Name'], ['age', 'Age'], ['genius', 'Genius'], ['origin', 'Origin'], ['voice', 'Voice'], ['secret', 'Secret'], ['contradiction', 'Contradiction'], ['leak', 'Leak']];
+const BLANK_PERSONA = { name: '', archetype: 'Architect', age: '', genius: '', origin: '', voice: '', secret: '', contradiction: '', leak: '', look: {} };
+// what the builder draws from (a persona without a look stops at the builder's first step)
+const LOOK_FIELDS = [['presentation', 'Woman / man / other'], ['build', 'Build'], ['skin', 'Skin'], ['face', 'Face'], ['hair', 'Hair'], ['facial_hair', 'Facial hair'], ['marks', 'Marks'], ['outfit', 'Outfit'], ['accessories', 'Accessories'], ['manner', 'Manner']];
 const show = v => (Array.isArray(v) ? v.join(', ') : v == null ? '' : String(v));
 
 export default function CastPanel() {
@@ -33,6 +37,9 @@ export default function CastPanel() {
   const [colab, setColab] = useState(null);
   const [exported, setExported] = useState(null);
   const [importing, setImporting] = useState({});
+  const [persona, setPersona] = useState(BLANK_PERSONA);
+  const [forge, setForge] = useState({ archetypes: [], examples: [] });
+  useEffect(() => { if (tab === 'persona') json('/api/cast/persona/examples').then(setForge).catch(e => console.error(`[cast panel] persona examples: ${e.message}`)); }, [tab]);
   // In-panel confirm: window.confirm is blocked silently in some browser panes (the Claude app's), which made every
   // changing button look dead (Vaughn, 2026-12-06). askFirst shows the question here and resolves on Confirm/Cancel.
   const [ask, setAsk] = useState(null);
@@ -60,6 +67,13 @@ export default function CastPanel() {
   }, [naming, load]);
 
   const act = async (fn, done) => { setBusy(true); setMsg(null); try { const r = await fn(); done && say(done(r)); await load(); return r; } catch (e) { say(e.message, true); return null; } finally { setBusy(false); } };
+  const randomPersona = () => { if (forge.examples.length) { const ex = forge.examples[Math.floor(Math.random() * forge.examples.length)]; setPersona({ ...BLANK_PERSONA, ...ex, look: { ...(ex.look || {}) } }); } };
+  const [replacePersona, setReplacePersona] = useState(false);
+  const savePersona = () => act(() => {
+    const look = Object.fromEntries(Object.entries(persona.look || {}).filter(([, v]) => String(v).trim() !== ''));
+    const body = Object.fromEntries(Object.entries(persona).filter(([k, v]) => k !== 'look' && v !== ''));
+    return post('/api/cast/persona', { ...body, ...(Object.keys(look).length ? { look } : {}), ...(replacePersona ? { replace: true } : {}) });
+  }, r => `${r.name} is in the Cast, named. Build them from the People tab.`).then(r => { if (r) setPersona(BLANK_PERSONA); });
   const openLog = id => { setLogFor(id); setTab('log'); };
 
   if (!people) return <div style={{ padding: 20, color: '#888' }}>Reading the Cast…</div>;
@@ -111,7 +125,7 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
       </p>
 
       <div style={{ display: 'flex', gap: 6, marginBottom: 12, flexWrap: 'wrap' }}>
-        {[['people', 'People'], ['approve', `Approve names (${proposed.length})`], ['merges', 'Merges'], ['voices', `Voices (${voices.length})`], ['colab', 'Likeness (Colab)'], ['log', 'Log']].map(([t, l]) =>
+        {[['people', 'People'], ['approve', `Approve names (${proposed.length})`], ['merges', 'Merges'], ['voices', `Voices (${voices.length})`], ['persona', 'New persona'], ['colab', 'Likeness (Colab)'], ['log', 'Log']].map(([t, l]) =>
           <button key={t} data-tab={t} style={btn(tab === t, '#ec4899')} onClick={() => { setTab(t); setMsg(null); }}>{l}</button>)}
         <button style={btn()} onClick={() => { load(); setMerges(null); }} disabled={busy}>Refresh</button>
       </div>
@@ -131,10 +145,18 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
         return (
           <div key={e.id} style={card} data-person={e.id}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline' }}>
-              <div><b style={{ fontSize: 14 }}>{e.name}</b> <span style={{ color: '#999', fontSize: 12 }}>{id.profession || ''}</span></div>
+              <div><b style={{ fontSize: 14 }}>{e.name}</b> <span style={{ color: '#999', fontSize: 12 }}>{id.profession || ''}</span>{id.canon && <span data-canon title="Persona Forge 2 canon: protected from replace" style={{ marginLeft: 8, fontSize: 10.5, color: '#f9a8d4', border: '1px solid #9d174d', borderRadius: 8, padding: '0 6px' }}>canon</span>}</div>
               <span data-status style={{ fontSize: 11.5, color: STATUS_COLOR[e.status] || '#aaa', border: `1px solid ${STATUS_COLOR[e.status] || '#444'}`, borderRadius: 10, padding: '1px 8px' }}>{waitingVoice(e) ? 'waiting for voice' : e.status.replace('_', ' ')}</span>
             </div>
             <div style={{ fontSize: 11.5, color: '#777', margin: '4px 0' }}>agent {e.agentId || '—'} · {e.id}</div>
+            {id.traits && (
+              <div data-traits style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: '2px 12px', margin: '4px 0 6px' }}>
+                {['rigor', 'empathy', 'chaos', 'taste', 'speed', 'skepticism'].filter(k => typeof id.traits[k] === 'number').map(k => (
+                  <div key={k} data-trait={k} style={{ fontSize: 11, color: '#999' }} title={`${k} ${id.traits[k]} of 100`}>
+                    {k} <span style={{ color: '#ddd' }}>{id.traits[k]}</span>
+                    <div style={{ height: 3, background: '#2a2a2a', borderRadius: 2, marginTop: 1 }}><div style={{ width: `${Math.max(0, Math.min(100, id.traits[k]))}%`, height: 3, background: '#ec4899', borderRadius: 2 }} /></div>
+                  </div>))}
+              </div>)}
             <div>{tick(!!c.look?.faces, 'face')}{tick(!!c.voice?.profileId, 'voice')}{tick(!!c.body?.rig, 'body')}<span style={{ fontSize: 11.5, color: '#888' }}>last study: {when(c.mind?.last_study)}</span></div>
             {Array.isArray(c.merge?.merged) && c.merge.merged.length > 0 && (
               <div style={{ fontSize: 11.5, color: '#999', marginTop: 6 }}>Merged in: {c.merge.merged.map(m => <span key={m.agentId} style={{ marginRight: 8 }}>{m.name || m.agentId} <button style={{ ...btn(), padding: '1px 6px', fontSize: 11 }} disabled={busy} onClick={() => undoMerge(e, m.agentId)}>undo</button></span>)}</div>
@@ -148,6 +170,8 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
             <div style={{ marginTop: 8, display: 'flex', gap: 6 }}>
               <button style={btn()} onClick={() => openLog(e.id)}>Log</button>
               <button style={btn()} disabled={busy} data-export onClick={() => exportPerson(e)}>Export</button>
+              <a data-mender href={`/api/cast/${encodeURIComponent(e.id)}/mender-profile`} target="_blank" rel="noopener noreferrer" style={{ ...btn(), textDecoration: 'none' }}>Mender profile</a>
+              <a data-modelfile href={`/api/cast/${encodeURIComponent(e.id)}/modelfile`} download style={{ ...btn(), textDecoration: 'none' }}>Download Modelfile</a>
               <a href={`/api/cast/${encodeURIComponent(e.id)}`} target="_blank" rel="noopener noreferrer" style={{ ...btn(), textDecoration: 'none' }}>All data</a>
             </div>
           </div>);
@@ -181,6 +205,37 @@ ${hand.join(', ')} ${hand.length > 1 ? 'are' : 'is'} HAND-WRITTEN and would be r
                 </div>)}
               <div style={{ marginTop: 8 }}><button style={btn()} disabled={busy} onClick={() => leave(e)}>Leave out</button></div>
             </div>))}
+        </div>)}
+
+      {tab === 'persona' && (
+        <div data-persona-form style={card}>
+          <div style={{ fontSize: 12, color: '#999', marginBottom: 8 }}>A Persona Forge persona becomes a named person in the Cast, ready to build (look, voice, body).</div>
+          <div style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: 6, alignItems: 'center' }}>
+            <span style={{ fontSize: 12, color: '#999' }}>Archetype</span>
+            <select style={box} name="archetype" value={persona.archetype} onChange={ev => setPersona(p => ({ ...p, archetype: ev.target.value }))}>
+              {(forge.archetypes.length ? forge.archetypes : [persona.archetype]).map(a => <option key={a} value={a}>{a}</option>)}
+            </select>
+            {PERSONA_FIELDS.map(([k, label]) => (
+              <React.Fragment key={k}>
+                <span style={{ fontSize: 12, color: '#999' }}>{label}</span>
+                <input style={box} name={k} maxLength={k === 'name' ? 80 : 600} value={persona[k]} onChange={ev => setPersona(p => ({ ...p, [k]: ev.target.value }))} />
+              </React.Fragment>))}
+          </div>
+          <div style={{ fontSize: 12, color: '#999', margin: '12px 0 6px' }}>Look: what the builder draws from</div>
+          <div data-persona-look style={{ display: 'grid', gridTemplateColumns: '110px 1fr', gap: 6, alignItems: 'center' }}>
+            {LOOK_FIELDS.map(([k, label]) => (
+              <React.Fragment key={k}>
+                <span style={{ fontSize: 12, color: '#999' }}>{label}</span>
+                <input style={box} name={`look.${k}`} maxLength={300} value={persona.look?.[k] || ''} onChange={ev => setPersona(p => ({ ...p, look: { ...(p.look || {}), [k]: ev.target.value } }))} />
+              </React.Fragment>))}
+          </div>
+          <label style={{ display: 'block', fontSize: 12, color: '#999', marginTop: 8 }}>
+            <input type="checkbox" checked={replacePersona} onChange={ev => setReplacePersona(ev.target.checked)} /> Update this name if it is already in the Cast and not built yet
+          </label>
+          <div style={{ marginTop: 10, display: 'flex', gap: 6 }}>
+            <button style={btn()} data-random disabled={busy || !forge.examples.length} onClick={randomPersona}>Random example</button>
+            <button style={btn(true, '#ec4899')} data-save-persona disabled={busy || persona.name.trim().length < 2} onClick={savePersona}>Save</button>
+          </div>
         </div>)}
 
       {tab === 'merges' && (

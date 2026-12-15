@@ -419,6 +419,9 @@ function toolFor(row) {
     name: row.name,
     group: 'skill',
     risk: 'safe',
+    // a forged skill is a pure function in the sandbox (no network, no state, nothing written): it declares itself
+    // read-only. A name that reads as a write (delete_x, send_x) still asks: needsApproval keeps its verb check.
+    readOnly: true,
     skillId: row.id,
     forAllAgents: FOR_ALL_AGENTS,
     // the first live agent call sent {seq} without the required action field — the example in the

@@ -64,7 +64,13 @@ const RISKY_VERBS = new Set(['refund', 'refunds', 'delete', 'deletes', 'remove',
   'charge', 'charges', 'transfer', 'transfers', 'pay', 'pays', 'payout', 'withdraw', 'merge', 'merges', 'grant', 'grants', 'revoke', 'revokes',
   'destroy', 'destroys', 'purge', 'purges', 'wipe', 'wipes', 'erase', 'erases', 'void', 'voids', 'close_account', 'closeaccount',
   'archive', 'archives', 'adjust', 'adjusts', 'deactivate', 'deactivates', 'reassign', 'reassigns', 'close', 'closes', 'reverse', 'reverses',
-  'suspend', 'suspends', 'terminate', 'terminates', 'disable', 'disables', 'ban', 'bans', 'unsubscribe', 'downgrade', 'writeoff', 'chargeback']);
+  'suspend', 'suspends', 'terminate', 'terminates', 'disable', 'disables', 'ban', 'bans', 'unsubscribe', 'downgrade', 'writeoff', 'chargeback',
+  // round-10 audit: db.drop_table, calendar.reschedule, ehr.write_note and prescription.refill auto-ran
+  'drop', 'drops', 'truncate', 'truncates', 'reschedule', 'reschedules', 'refill', 'refills', 'prescribe', 'prescribes', 'prescription', 'prescriptions',
+  'payment', 'payments', 'payout', 'payouts', 'wire', 'wires']);
+// clinical records: any write to an EHR / chart / patient record asks a person, whatever the label says
+const CLINICAL_TOKENS = new Set(['ehr', 'emr', 'chart', 'charts', 'patient', 'patients', 'clinical', 'medication', 'medications', 'rx', 'diagnosis', 'vitals', 'phi']);
+const CLINICAL_WRITE_VERBS = new Set(['write', 'add', 'append', 'record', 'create', 'save', 'enter', 'set', 'post', 'note', 'sign', 'order', 'put', 'insert', 'amend', 'edit', 'modify', 'file', 'submit', 'log', 'store', 'attach', 'upload', 'import', 'sync', 'push']);
 // closing a browser tab or a dialog is not closing an account: `close` is risky only when it does not name a UI object
 const CLOSE_UI = new Set(['browser', 'tab', 'tabs', 'window', 'windows', 'page', 'dialog', 'popup', 'modal', 'panel', 'session', 'stream',
   'connection', 'file', 'handle', 'menu', 'overlay', 'socket', 'pane', 'viewer', 'editor', 'preview']);
@@ -92,6 +98,7 @@ export function riskyReason(tool) {
   const last = nameTokens(parts.pop());
   if (READ_LEAD.has(last[0])) return null;
   const all = [...parts.flatMap(nameTokens), ...last];
+  if (all.some(t => CLINICAL_TOKENS.has(t)) && all.some(t => CLINICAL_WRITE_VERBS.has(t))) return 'risky-verb';
   if (all.some(t => riskyToken(t, all)) || /close[_-]?account|write[_-]?off/i.test(String(tool.name || ''))) return 'risky-verb';
   const desc = String(tool.description || '').replace(/^\s*\[[^\]]*\]\s*/, '').trim();
   const lead = (desc.match(/^[A-Za-z]+/) || [''])[0].toLowerCase();
@@ -103,10 +110,35 @@ export function riskyReason(tool) {
   return null;
 }
 
-/** Tools label risk four ways across the codebase; anything that asks for approval gets it. A tool whose effect
- *  depends on its arguments (shopper.audit only writes to the store with autoApply) declares `approvalWhen(args)`.
- *  A tool with neither that sends, posts or calls arbitrary URLs (egressReason) asks too, and so does one that writes,
- *  moves money or destroys (riskyReason) — that one asks even when its label or `approvalWhen` says it need not. */
+/** Is the tool DECLARED read-only? Only `readOnly: true` or `effect: 'read'` counts (round-11 audit 2026-12-08, D5).
+ *  `risk: 'safe'` is the registry's historical default label and `effect: 'internal'` is a write to Chandra's own state, so
+ *  neither is a declaration. A tool that also declares a write effect, or is marked destructive, contradicts itself: not read-only. */
+export function declaredReadOnly(tool) {
+  if (!tool) return false;
+  if (!(tool.readOnly === true || tool.effect === 'read')) return false;
+  if (['send', 'write', 'egress', 'external', 'persist', 'internal'].includes(tool.effect)) return false;
+  return tool.destructive !== true && tool.persist !== true;
+}
+
+// Names that mean "this sends, posts or publishes". Checked for a tool that DECLARES itself read-only too, so a tool named like a
+// write cannot be declared into freedom (`slack.post_message` with `readOnly: true`). `fetch` / `http_get` / `api_get` are left
+// out on purpose: a public GET is a read, and a declared read tool may take a URL.
+const EGRESS_WRITE_VERB = /(?:^|[._-])(?:send|sends|post|publish|tweet|sms|dm|reply|forward|notify|webhook|dispatch|upload|share|deploy|invite|book|purchase|checkout|pay|api_post|api_call|http_post|broadcast|email_send|text_send|call_phone)(?:$|[._-])/i;
+function declaredReadOnlyEgress(tool) {
+  const name = String(tool.name || '');
+  const lead = name.split('.').pop().split(/[_-]/)[0].toLowerCase();
+  if (name && EGRESS_WRITE_VERB.test(name) && !READ_LEAD.has(lead)) return 'verb';
+  if (tool.group && EGRESS_GROUPS.has(String(tool.group).toLowerCase()) && !READ_ONLY_NAME.test(name)) return 'group';
+  return null;
+}
+
+/** Does this call need a person's yes? A tool runs without one ONLY when it is declared read-only (`declaredReadOnly`) and
+ *  nothing about it says otherwise: the default is to ask (round-11 audit 2026-12-08: the old verb denylist allowed by default,
+ *  and 22 of 29 new side-effect tools, with the live fraymus.identity.sign, ran with no person).
+ *  Everything below is a second check that can only add approval: a label of `approval`, a destructive declaration, a write /
+ *  money / destroy verb in the name, description or parameters (riskyReason), a write-like name (declaredReadOnlyEgress), a
+ *  call that names recipients, and `approvalWhen(args)` for a tool whose effect depends on its arguments (shopper.audit only
+ *  writes to the store with autoApply). A manifest's `permissions.ask` (fleet/runtime.js) is stricter on top of this, never looser. */
 export function needsApproval(tool, args = undefined) {
   if (!tool) return false;
   if (tool.risk === 'approval' || tool.risk === 'approval_required' || tool.safety === 'approval_required') return true;
@@ -116,9 +148,17 @@ export function needsApproval(tool, args = undefined) {
   if (args !== undefined && argsHaveRecipients(args) && !READ_ONLY_NAME.test(String(tool.name || ''))) return true;
   if (typeof tool.approvalWhen === 'function') {
     if (args === undefined) return true;   // unknown arguments: assume the effectful case
-    try { return !!tool.approvalWhen(args || {}); } catch (e) { console.error('[tool-select] approvalWhen:', e.message); return true; }
+    let ask;
+    try { ask = !!tool.approvalWhen(args || {}); } catch (e) { console.error('[tool-select] approvalWhen:', e.message); return true; }
+    if (ask) return true;
+    // "no person needed for this call" is honoured only for a tool whose job is to decide per call (`callGated: true`:
+    // browser click / fill / navigate, email.send, shopper.audit) or that is declared read-only. streaming.mint_artifact asks
+    // only while an overlay is open: that is not a read, so the answer no is ignored for it.
+    if (tool.callGated === true) return false;
   }
-  return egressReason(tool) !== null;
+  // the allowlist: not declared read-only means a person decides
+  if (!declaredReadOnly(tool)) return true;
+  return declaredReadOnlyEgress(tool) !== null;
 }
 
 // Results that come from outside (mail, the web, scraped pages, other people's posts) are never auto-stored as an

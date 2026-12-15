@@ -21,7 +21,7 @@ export function createBrowserTools() {
       group: 'browser',
       // opening a page is a request to an arbitrary URL (the URL itself can carry data out): the same origin rule as
       // browser_navigate — an origin in BROWSER_AGENT_ORIGINS is free, anywhere else asks a person (2026-12-07)
-      approvalWhen: args => navigateNeedsApproval(args, {}),
+      callGated: true, approvalWhen: args => navigateNeedsApproval(args, {}),
       description: 'Open a new headless browser page at the given URL. Returns a pageId for subsequent operations.',
       parameters: {
         type: 'object',
@@ -37,7 +37,7 @@ export function createBrowserTools() {
       name: 'browser_navigate',
       group: 'browser',
       // moving within the page's own site, or to an origin in BROWSER_AGENT_ORIGINS, is free; anywhere else asks a person
-      approvalWhen: args => navigateNeedsApproval(args, { currentUrl: pageUrl(args?.pageId) }),
+      callGated: true, approvalWhen: args => navigateNeedsApproval(args, { currentUrl: pageUrl(args?.pageId) }),
       description: 'Navigate an open browser page to a new URL. Staying on the same site is free; another site asks a person first unless it is allow-listed.',
       parameters: {
         type: 'object',
@@ -51,7 +51,7 @@ export function createBrowserTools() {
       execute: async ({ args: { pageId, url } = {} }) => navigatePage(pageId, url),
     },
     {
-      name: 'browser_screenshot',
+      name: 'browser_screenshot', readOnly: true,
       group: 'browser',
       description: 'Take a PNG screenshot of the current browser page. Saves to disk and returns the file path.',
       parameters: {
@@ -65,7 +65,7 @@ export function createBrowserTools() {
       execute: async ({ args: { pageId, fullPage } = {} }) => screenshotPage(pageId, { fullPage }),
     },
     {
-      name: 'browser_extract_text',
+      name: 'browser_extract_text', readOnly: true,
       group: 'browser',
       description: 'Extract visible text content from the browser page. Optionally target a CSS selector.',
       parameters: {
@@ -80,7 +80,7 @@ export function createBrowserTools() {
       execute: async ({ args: { pageId, selector, maxChars } = {} }) => extractText(pageId, { selector, maxChars }),
     },
     {
-      name: 'browser_extract_links',
+      name: 'browser_extract_links', readOnly: true,
       group: 'browser',
       description: 'Extract all links (href + text) from the current page.',
       parameters: {
@@ -91,7 +91,7 @@ export function createBrowserTools() {
       execute: async ({ args: { pageId } = {} }) => extractLinks(pageId),
     },
     {
-      name: 'browser_extract_images',
+      name: 'browser_extract_images', readOnly: true,
       group: 'browser',
       description: 'Extract all image sources from the current page (src, alt, dimensions).',
       parameters: {
@@ -104,7 +104,7 @@ export function createBrowserTools() {
     {
       name: 'browser_click',
       group: 'browser',
-      approvalWhen: clickNeedsApproval,   // submit / pay / buy / delete / send / place order asks a person first
+      callGated: true, approvalWhen: clickNeedsApproval,   // submit / pay / buy / delete / send / place order asks a person first
       description: 'Click an element on the page by CSS selector. Submitting a form, paying, buying, deleting or sending asks a person first.',
       parameters: {
         type: 'object',
@@ -123,7 +123,7 @@ export function createBrowserTools() {
     {
       name: 'browser_fill',
       group: 'browser',
-      approvalWhen: fillNeedsApproval,   // password / card / CVV / SSN / payment fields, card or SSN values, Enter (submits)
+      callGated: true, approvalWhen: fillNeedsApproval,   // password / card / CVV / SSN / payment fields, card or SSN values, Enter (submits)
       description: 'Fill an input field on the page. Password, card, security-code, SSN or payment fields, and a value that presses Enter, ask a person first.',
       parameters: {
         type: 'object',
@@ -141,7 +141,7 @@ export function createBrowserTools() {
       },
     },
     {
-      name: 'browser_scroll',
+      name: 'browser_scroll', readOnly: true,
       group: 'browser',
       description: 'Scroll the page up or down.',
       parameters: {
@@ -171,7 +171,7 @@ export function createBrowserTools() {
       execute: async ({ args: { pageId, code } = {} }) => evaluateJs(pageId, code),
     },
     {
-      name: 'browser_wait',
+      name: 'browser_wait', readOnly: true,
       group: 'browser',
       description: 'Wait for a CSS selector to appear on the page.',
       parameters: {
@@ -186,7 +186,7 @@ export function createBrowserTools() {
       execute: async ({ args: { pageId, selector, timeout } = {} }) => waitForSelector(pageId, selector, timeout),
     },
     {
-      name: 'browser_close',
+      name: 'browser_close', readOnly: true,
       group: 'browser',
       description: 'Close a browser page.',
       parameters: {
@@ -197,7 +197,7 @@ export function createBrowserTools() {
       execute: async ({ args: { pageId } = {} }) => closePage(pageId),
     },
     {
-      name: 'browser_status',
+      name: 'browser_status', readOnly: true,
       group: 'browser',
       description: 'Check if the headless browser is running and list open pages.',
       parameters: { type: 'object', properties: {} },

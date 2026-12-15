@@ -1,0 +1,4 @@
+postgresql:
+  auth:
+    postgresPassword: "Helm-Clinic-Pg-2026x" # V-H-PW
+    existingSecret: ""

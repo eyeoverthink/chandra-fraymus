@@ -21,6 +21,7 @@
 import { db } from '../db.js';
 import { getCTRNN } from './ctrnn-instance.js';
 import { getAutonomyModifiers } from './consciousness-gate.js';
+import { fleetMood, blendFleetMood } from '../affect/fleet-mood.js';
 import { randomUUID } from 'node:crypto';
 
 const now = () => Date.now();
@@ -90,7 +91,8 @@ function readEmotionalState() {
       0, 1
     );
 
-    return {
+    // the agents' own feelings (server/affect/, when on) weigh in at 30%; with none saved this is the user's mood alone
+    return blendFleetMood({
       primary: mood.mood,
       readings: mood.readings,
       distribution: normalized,
@@ -98,7 +100,7 @@ function readEmotionalState() {
       arousal,
       surprise: normalized.surprise || 0,
       sadness: normalized.sadness || 0,
-    };
+    }, fleetMood());
   } catch (_) { return null; }
 }
 

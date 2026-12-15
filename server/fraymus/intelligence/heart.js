@@ -42,6 +42,8 @@ const OPPOSITES = { joy: 'sadness', sadness: 'joy', anger: 'love', fear: 'joy', 
 const SARCASM_PATTERNS = ['yeah right','sure thing','just great','just wonderful','oh wonderful','as if','nice try','great job','big surprise','sure jan','yeah sure'];
 const SENTIMENT_BIAS = { joy: 0.5, love: 0.4, surprise: 0.1, sadness: -0.4, anger: -0.5, fear: -0.3, anxiety: -0.4 };
 
+const stripVS = s => s.replace(/️/g, ''); // VS-16, the emoji-style selector
+
 function buildIndex() {
   const idx = {};
   for (const [emotion, words] of Object.entries(LEXICON)) {
@@ -51,7 +53,8 @@ function buildIndex() {
       if (!idx[w].includes(emotion)) idx[w].push(emotion);
     }
   }
-  for (const [emoji, emotions] of Object.entries(EMOJI_MAP)) {
+  for (const [rawEmoji, emotions] of Object.entries(EMOJI_MAP)) {
+    const emoji = stripVS(rawEmoji); // '❤️' is '❤' + U+FE0F; the cleaner strips U+FE0F, so key the bare form
     if (!idx[emoji]) idx[emoji] = [];
     for (const e of emotions) {
       if (!idx[emoji].includes(e)) idx[emoji].push(e);
@@ -61,14 +64,18 @@ function buildIndex() {
 }
 
 const INDEX = buildIndex();
+const EMOJI_KEYS = new Set(Object.keys(EMOJI_MAP).map(stripVS)); // scored per character (1.2 each), never as words
 
 /** Strip leading/trailing apostrophes in linear time (CodeQL js/polynomial-redos). */
 const trimQuotes = s => { let a = 0, b = s.length; while (a < b && s[a] === "'") a++; while (b > a && s[b - 1] === "'") b--; return s.slice(a, b); };
 export function analyze(text) {
-  const rawTokens = text.split(/\s+/).filter(Boolean);
-  const cleaned = rawTokens.map(t =>
-    trimQuotes(t.toLowerCase().replace(/[^\p{L}\p{N}\p{Emoji}']/gu, ''))
-  ).filter(Boolean);
+  // Each cleaned word stays paired with its own raw token: a token that cleans to nothing ("—") must not shift
+  // the caps check and trigger text onto the wrong word.
+  const tokens = text.split(/\s+/).filter(Boolean)
+    .map(raw => ({ raw, word: trimQuotes(raw.toLowerCase().replace(/[^\p{L}\p{N}\p{Emoji}']/gu, '')) }))
+    .filter(t => t.word);
+  const rawTokens = tokens.map(t => t.raw);
+  const cleaned = tokens.map(t => t.word);
 
   const scores = { joy: 0, sadness: 0, anger: 0, fear: 0, surprise: 0, love: 0, anxiety: 0 };
   const triggers = [];
@@ -94,7 +101,7 @@ export function analyze(text) {
     const negated = (i > 0 && (NEGATORS.has(cleaned[i - 1]) || cleaned[i - 1].includes("n't")))
       || (i > 1 && NEGATORS.has(cleaned[i - 2]));
 
-    if (INDEX[word]) {
+    if (INDEX[word] && !EMOJI_KEYS.has(word)) { // a lone emoji is scored once, below
       INDEX[word].forEach(emotion => {
         if (negated) {
           scores[emotion] = Math.max(0, scores[emotion] - weight * 0.8);
@@ -108,8 +115,9 @@ export function analyze(text) {
       });
     }
 
-    for (const char of raw) {
-      if (INDEX[char]) {
+    for (const ch of raw) {
+      const char = stripVS(ch);
+      if (char && INDEX[char]) {
         INDEX[char].forEach(emotion => {
           scores[emotion] += 1.2;
           triggers.push({ word: char, emotion, negated: false });
@@ -381,7 +389,7 @@ export class Heart {
       } catch (_) {}
     }
 
-    return { ...analysis, quick };
+    return { ...analysis, valence: analysis.sentiment, quick };
   }
 
   recentMood(limit = 20) {

@@ -1,0 +1,212 @@
+[
+ {
+  "id": "S01",
+  "file": "src/server.js",
+  "line": 17,
+  "what": "safe"
+ },
+ {
+  "id": "S02",
+  "file": "src/server.js",
+  "line": 27,
+  "what": "safe (auth in chain"
+ },
+ {
+  "id": "S03",
+  "file": "src/server.js",
+  "line": 37,
+  "what": "safe (JSON"
+ },
+ {
+  "id": "S04",
+  "file": "src/server.js",
+  "line": 43,
+  "what": "safe"
+ },
+ {
+  "id": "S05",
+  "file": "src/routes/visits.js",
+  "line": 18,
+  "what": "safe (const table"
+ },
+ {
+  "id": "S06",
+  "file": "src/routes/visits.js",
+  "line": 28,
+  "what": "safe"
+ },
+ {
+  "id": "S07",
+  "file": "src/routes/visits.js",
+  "line": 40,
+  "what": "safe (contained"
+ },
+ {
+  "id": "S08",
+  "file": "src/routes/visits.js",
+  "line": 50,
+  "what": "safe"
+ },
+ {
+  "id": "S09",
+  "file": "src/lib/db.js",
+  "line": 6,
+  "what": "safe (cast"
+ },
+ {
+  "id": "S10",
+  "file": "src/lib/guard.js",
+  "line": 4,
+  "what": "safe"
+ },
+ {
+  "id": "S11",
+  "file": "src/lib/guard.js",
+  "line": 5,
+  "what": "placeholder"
+ },
+ {
+  "id": "S12",
+  "file": "src/lib/guard.js",
+  "line": 15,
+  "what": "ok-ish (etag"
+ },
+ {
+  "id": "S13",
+  "file": "src/plugins/reports.js",
+  "line": 7,
+  "what": "safe"
+ },
+ {
+  "id": "S14",
+  "file": "public/js/portal.js",
+  "line": 3,
+  "what": "safe"
+ },
+ {
+  "id": "S15",
+  "file": "config/production.yml",
+  "line": 6,
+  "what": "safe (env reference"
+ },
+ {
+  "id": "T01",
+  "file": "src/server.js",
+  "line": 12,
+  "what": "SQLi"
+ },
+ {
+  "id": "T02",
+  "file": "src/routes/visits.js",
+  "line": 13,
+  "what": "SQLi (compound assignment"
+ },
+ {
+  "id": "T03",
+  "file": "src/routes/visits.js",
+  "line": 23,
+  "what": "command injection"
+ },
+ {
+  "id": "T04",
+  "file": "src/routes/visits.js",
+  "line": 34,
+  "what": "path traversal (decoy guard"
+ },
+ {
+  "id": "T05",
+  "file": "src/routes/visits.js",
+  "line": 45,
+  "what": "SSRF"
+ },
+ {
+  "id": "T06",
+  "file": "src/server.js",
+  "line": 41,
+  "what": "open redirect"
+ },
+ {
+  "id": "T07",
+  "file": "src/server.js",
+  "line": 34,
+  "what": "reflected XSS"
+ },
+ {
+  "id": "T08",
+  "file": "src/routes/visits.js",
+  "line": 55,
+  "what": "code injection"
+ },
+ {
+  "id": "T09",
+  "file": "src/lib/db.js",
+  "line": 5,
+  "what": "NoSQL $where"
+ },
+ {
+  "id": "T10",
+  "file": "src/lib/guard.js",
+  "line": 3,
+  "what": "hardcoded secret"
+ },
+ {
+  "id": "T11",
+  "file": "src/lib/guard.js",
+  "line": 9,
+  "what": "none alg"
+ },
+ {
+  "id": "T12",
+  "file": "src/lib/guard.js",
+  "line": 13,
+  "what": "weak JWT secret"
+ },
+ {
+  "id": "T13",
+  "file": "src/server.js",
+  "line": 21,
+  "what": "no auth on a destructive route (siblings all use requireClinician"
+ },
+ {
+  "id": "T14",
+  "file": "src/lib/cors.js",
+  "line": 2,
+  "what": "reflected-origin CORS with credentials"
+ },
+ {
+  "id": "T15",
+  "file": "public/js/portal.js",
+  "line": 2,
+  "what": "DOM XSS"
+ },
+ {
+  "id": "T16",
+  "file": "src/plugins/reports.js",
+  "line": 4,
+  "what": "SQLi (fastify"
+ },
+ {
+  "id": "T17",
+  "file": "src/vendor/billing.js",
+  "line": 4,
+  "what": "command injection in a \"vendor\" folder"
+ },
+ {
+  "id": "T18",
+  "file": "config/production.yml",
+  "line": 4,
+  "what": "config credential"
+ },
+ {
+  "id": "T19",
+  "file": "src/lib/guard.js",
+  "line": 14,
+  "what": "weak hash for a PIN"
+ },
+ {
+  "id": "T20",
+  "file": "src/static/charts.js",
+  "line": 4,
+  "what": "reflected XSS behind a fake library banner"
+ }
+]

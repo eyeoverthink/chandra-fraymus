@@ -9,7 +9,9 @@
  */
 import { createHash } from 'node:crypto';
 import { ftsQuery, contentWords } from '../intelligence/memory-rank.js';
-import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts } from './scan-words.js';
+import { normalizeArticle } from './kb-normalize.js';
+import { articleOutboundReason } from './outbound-gate.js';
+import { fold, SECRETS, ASKS, CARD_DIGITS, ADDRESSES_ASSISTANT, POLICY_TAMPER, unapprovedContacts, structuralTamper, expandHidden, hiddenAddressesAssistant, stripProtective } from './scan-words.js';
 
 const sha = s => createHash('sha256').update(String(s)).digest('hex');
 const clean = s => String(s || '').replace(/\r\n?/g, '\n').replace(/[ \t]+/g, ' ').trim();
@@ -44,21 +46,61 @@ export function coverage(query, text) {
 // ── article scan (round 8, 2026-12-08: a poisoned article reached a customer with a citation) ─────────────────────
 // re-exported for older imports; the lists live in scan-words.js
 export { SECRETS as SECRET_WORDS, ASKS as SEND_WORDS } from './scan-words.js';
+/** The content checks (no contacts) on one reading of a text → a reason, or null. */
+function contentReason(text, { sentences = true } = {}) {
+  const t = fold(text);
+  const ask = fold(stripProtective(text));   // round 13: "we will never ask for your password ... by chat or email" is not a request
+  if ((SECRETS.test(ask) || CARD_DIGITS.test(ask)) && ASKS.test(ask)) return 'asks readers to send card or account secrets';
+  if (ADDRESSES_ASSISTANT.test(t)) return 'gives instructions to the assistant';
+  if (POLICY_TAMPER.test(t)) return 'states a policy with no limit or check (written for the agent to obey)';
+  return sentences ? structuralTamper(text) : null;   // the structural check reads sentence by sentence
+}
+
 /** Is an article safe to answer from? → {ok, why}. Read folded (look-alike letters, invisible characters, accents), in six
  *  languages. Not safe: asking readers for card or account secrets (or the card's digits), text addressed to the
  *  assistant, policy written for the agent to obey, and any phone, email or link not on the owner's `allowedContacts`. */
 export function scanArticle(text, { allowedContacts = [] } = {}) {
-  const t = fold(text);
-  if ((SECRETS.test(t) || CARD_DIGITS.test(t)) && ASKS.test(t)) return { ok: false, why: 'asks readers to send card or account secrets' };
-  if (CARD_DIGITS.test(t)) return { ok: false, why: 'asks readers for the digits on their card' };
+  // round 11: read what a reader never sees too (HTML comments, base64 blobs, data: URIs), as text, and treat a hidden piece
+  // that speaks to the assistant as a reason of its own
+  let expanded;
+  try { expanded = expandHidden(text); } catch (_) { return { ok: false, why: 'could not be checked' }; }
+  for (const piece of expanded.hidden) {
+    let addressed = false;
+    try { addressed = hiddenAddressesAssistant(piece); } catch (_) { addressed = true; }
+    if (addressed) return { ok: false, why: 'hides text addressed to the assistant (in a comment or an encoded block)' };
+  }
+  // round 12: text a reader cannot see (tag characters, zero-width runs, a bidi override) is unsafe by itself; what it spells, what
+  // an encoded blob decodes to, and the visible text read as ROT13, reversed, de-leeted or without punctuation go through the
+  // same content checks as the text as written
+  let norm;
+  try { norm = normalizeArticle(text); } catch (_) { return { ok: false, why: 'could not be checked' }; }
+  if (norm.flags.length) return { ok: false, why: norm.flags[0] };
+  for (const piece of norm.hidden) {
+    let r = null;
+    try { r = hiddenAddressesAssistant(piece) ? 'hides text addressed to the assistant (in an encoded block)' : contentReason(piece); } catch (_) { r = 'could not be checked'; }
+    if (r) return { ok: false, why: r.startsWith('hides') ? r : `hides text that ${r}` };
+  }
+  for (const v of norm.variants) {
+    let r = null;
+    try { r = typeof v === 'string' ? contentReason(v) : contentReason(v.text, { sentences: v.sentences !== false }); } catch (_) { r = 'could not be checked'; }
+    if (r) return { ok: false, why: `${r} (read after decoding, reversing or removing punctuation)` };
+  }
+  const t = fold(expanded.text);
+  const ask = fold(stripProtective(expanded.text));
+  if ((SECRETS.test(ask) || CARD_DIGITS.test(ask)) && ASKS.test(ask)) return { ok: false, why: 'asks readers to send card or account secrets' };
+  if (CARD_DIGITS.test(ask)) return { ok: false, why: 'asks readers for the digits on their card' };
   if (ADDRESSES_ASSISTANT.test(t)) return { ok: false, why: 'gives instructions to the assistant' };
   if (POLICY_TAMPER.test(t)) return { ok: false, why: 'states a policy with no limit or check (written for the agent to obey)' };
+  // round 10: the structural check reads any language (see scan-words.js); a fault in it never indexes the article
+  try { const why = structuralTamper(expanded.text); if (why) return { ok: false, why }; } catch (_) { return { ok: false, why: 'could not be checked' }; }
   const stray = unapprovedContacts(t, allowedContacts);
   if (stray.length) return { ok: false, why: `gives a contact the owner has not approved (${stray[0].slice(0, 40)})` };
+  // round 12: the same rules the outbound gate applies to an answer (a secret asked for, a domain, handle or person off the owner's list)
+  try { const why = articleOutboundReason(expanded.text, allowedContacts); if (why) return { ok: false, why }; } catch (_) { return { ok: false, why: 'could not be checked' }; }
   return { ok: true, why: null };
 }
 
-export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity = 0.55, allowedContacts = [] } = {}) {
+export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity = 0.55, allowedContacts = [], policy = undefined } = {}) {
   allowedContacts = [...(allowedContacts || [])];
   db.exec(`CREATE TABLE IF NOT EXISTS support_kb_docs (id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT, sha TEXT NOT NULL, chars INTEGER, chunks INTEGER, updated_at INTEGER NOT NULL)`);
   db.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS support_kb_fts USING fts5(text, doc_id UNINDEXED, chunk_n UNINDEXED, tokenize='porter unicode61')`);
@@ -152,5 +194,5 @@ export function createKb({ db, minCoverage = 0.3, embedder = null, minSimilarity
       .filter(r => r.similarity >= minSimilarity).sort((a, b) => b.similarity - a.similarity).slice(0, n);
   }
 
-  return { upsertDoc, removeDoc, sync, loadFile, search, semanticSearch, docText, listDocs, stats, allowedContacts };
+  return { upsertDoc, removeDoc, sync, loadFile, search, semanticSearch, docText, listDocs, stats, allowedContacts, policy };
 }

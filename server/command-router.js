@@ -150,7 +150,7 @@ export function installCommandRouter(app, { broadcast, startRun: start = startRu
         if (!agent) {
           return res.json({ type: 'error', error: `Agent "${agentId}" not found`, agents: agents.map(a => a.id) });
         }
-        const result = start(user, agent.id, message, undefined, { interactive: true });
+        const result = await start(user, agent.id, message, undefined, { interactive: true });   // round 24: startRun is async (guarded)
         broadcast('agents', { agentId: agent.id, agentName: agent.name, action: 'started', preview: message.slice(0, 100) });
         return res.json({ type: 'agent_run', runId: result.runId, threadId: result.threadId, agentId: agent.id, agentName: agent.name });
       }
@@ -234,7 +234,7 @@ export function installCommandRouter(app, { broadcast, startRun: start = startRu
         }
       } catch (_) { /* TAG-not-BLOCK: 3s timeout, proceed without framing */ }
 
-      const result = start(user, targetAgent, trimmed, undefined, { interactive: true });
+      const result = await start(user, targetAgent, trimmed, undefined, { interactive: true });
       broadcast('agents', { agentId: targetAgent, agentName: targetName, action: 'started', preview: trimmed.slice(0, 100), perspectiveHint });
       return res.json({ type: 'agent_run', runId: result.runId, threadId: result.threadId, agentId: targetAgent, agentName: targetName, perspectiveHint });
     } catch (err) {

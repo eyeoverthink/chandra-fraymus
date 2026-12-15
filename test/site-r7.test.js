@@ -91,7 +91,7 @@ test('1 distance sort reads a postcode only in its own country: Berlin and Lisbo
   assert.equal(pickZipTable(true, ['98101', '98402'], { countries: ['US', 'US'] }).unit, 'mi', 'the US still sorts in miles');
   // the builds: no "sort is off" warning for Berlin/Lisbon; the finder page carries the country table
   for (const n of ['r7-zahnwerk-berlin', 'r7-alfama-clinica', 'r7-meridian-seattle']) assert.ok(!built[n].build.warnings.some(w => /sort by distance is off/.test(w)), `${n}: ${built[n].build.warnings.join(' | ')}`);
-  const berlinFinder = pagesIn(join(built['r7-zahnwerk-berlin'].out, 'de')).map(p => readFileSync(p, 'utf8')).find(h => h.includes('data-finder-near'));
+  const berlinFinder = pagesIn(join(built['r7-zahnwerk-berlin'].out, 'de')).map(p => readFileSync(p, 'utf8')).find(h => /<form[^>]*data-finder-near/.test(h));   // the form, not the stylesheet's [data-finder-near]
   assert.match(berlinFinder, /data-cc="de"/); assert.match(berlinFinder, /data-unit="km"/);
   // France (no bundled table): sorting off, with the warning, and the finder description does not promise it
   const lyon = await build('lyon', { vertical: 'clinic', brand: { name: 'Santé Lyon' }, locales: ['fr', 'en'], contact: { address: { street: '5 place Bellecour', city: 'Lyon', postalCode: '69002', country: 'FR' } }, clinics: [{ id: 'bellecour', name: 'Bellecour', street: '5 place Bellecour', city: 'Lyon', postalCode: '69002', country: 'FR', services: ['family'] }, { id: 'croix', name: 'Croix-Rousse', street: '1 rue d’Austerlitz', city: 'Lyon', postalCode: '69004', country: 'FR', services: ['family'] }] });
@@ -105,7 +105,7 @@ test('1 distance sort reads a postcode only in its own country: Berlin and Lisbo
     const srv = await serveStatic(built[n].out);
     try {
       const dir = join(built[n].out, loc);
-      const page = readdirSync(dir).find(d => { try { return read(dir, join(d, 'index.html')).includes('data-finder-near'); } catch { return false; } });
+      const page = readdirSync(dir).find(d => { try { return /<form[^>]*data-finder-near/.test(read(dir, join(d, 'index.html'))); } catch { return false; } });
       const tab = await browser.newPage();
       await tab.goto(`${srv.origin}/${loc}/${page}/`, { waitUntil: 'load' });
       await tab.type('[data-finder-near] input', zip);
@@ -178,7 +178,7 @@ test('3 brief text is filed under the language it is written in: the English tag
   const en = read(out, 'en/index.html');
   assert.match(en, /<h1 id="h-top">Hot springs, cedar baths and kaiseki in Hakone\.<\/h1>/);
   assert.doesNotMatch(en, /\[JA\]/);
-  assert.match(read(out, 'ja/index.html'), /<span lang="en" dir="ltr">\[EN\] Hot springs/, 'the Japanese page marks the English run as English');
+  assert.match(read(out, 'ja/index.html'), /<span lang="en" dir="ltr">Hot springs/, 'the Japanese page marks the English run as English');
   // the tatami room is kept
   assert.match(read(out, 'en/rooms/index.html'), /Tatami room/);
 });
@@ -231,9 +231,15 @@ test('3 with a model (stub) translating: no untranslated strings or [EN]/[JA] ma
   const { confirmPlaceholder, createSiteFromBrief, getSite, assembleSpec } = await import('../server/site-cms/index.js');
   for (const n of ['r7-kinoya-ryokan', 'r7-mara-lodge', 'r7-zahnwerk-berlin', 'r7-alfama-clinica']) {
     const slug = `r7-stub-${n}`;
-    const site = await createSiteFromBrief(slug, BRIEFS[n], { by: 'test', chat: stubChat });
+    // round 19 review: a .example receiver is refused at publish (reserved name); round 22 ruling: so is example.com, so
+    // this publish test posts to a realistic demo domain
+    const pub = u => (u ? u.replace(/\.example(?=[/?#]|$)/, '-demo.com') : u);
+    // round 22: an unset site address (www.example.com) blocks publishing, so the brief gives one
+    const site = await createSiteFromBrief(slug, { ...BRIEFS[n], siteUrl: `https://www.${n}.com`, ...(BRIEFS[n].bookingUrl ? { bookingUrl: pub(BRIEFS[n].bookingUrl) } : {}), ...(BRIEFS[n].requestUrl ? { requestUrl: pub(BRIEFS[n].requestUrl) } : {}), ...(BRIEFS[n].contact?.email ? { contact: { ...BRIEFS[n].contact, email: BRIEFS[n].contact.email.replace(/\.example$/, '-demo.com') } } : {}) }, { by: 'test', chat: stubChat });
     assert.equal(site.brief.needsTranslation, 0, n); assert.deepEqual(site.brief.uiNeedsTranslation, [], n);
-    assert.ok(site.brief.model.translated > 0, n);
+    // round 17: the clinic starter ships in pt and en, so the Alfama brief (pt/en, no free text) leaves nothing to translate;
+    // round 18: the same for Zahnwerk (de/tr/en, no free text) now that the starter ships in tr
+    if (n !== 'r7-alfama-clinica' && n !== 'r7-zahnwerk-berlin') assert.ok(site.brief.model.translated > 0, n);
     // publishing is still blocked by the sample facts (the emergency line among them for clinics) until confirmed
     const before = publishProblems(assembleSpec(slug));
     assert.ok(before.length > 0 && before.every(p => /sample value/.test(p)), `${n}: ${before.join('\n')}`);
@@ -246,9 +252,9 @@ test('3 with a model (stub) translating: no untranslated strings or [EN]/[JA] ma
     assert.ok(b.pages.length >= 4, n);
     for (const p of pagesIn(out)) assert.doesNotMatch(readFileSync(p, 'utf8'), /\[(EN|JA|DE|PT|SW|TR)\]/, `${n}: ${p}`);
   }
-  // a locale no table bundles (Polish): the model translates the interface too, for a person to review
-  const pl = await briefToSpec({ ...BRIEFS['r7-mara-lodge'], locales: ['en', 'pl'] }, { imageDir: join(ROOT, 'pl', 'img'), chat: stubChat });
-  assert.deepEqual(pl.report.uiNeedsTranslation, []); assert.deepEqual(pl.report.uiNeedsReview, ['pl']);
-  assert.deepEqual(missingUiStrings('pl', pl.spec.ui), []);
-  assert.match(pl.spec.ui.pl.zipSorted, /\{zip\}/);
+  // a locale no table bundles (Czech; Polish had none until round 11): the model translates the interface too, for a person to review
+  const cz = await briefToSpec({ ...BRIEFS['r7-mara-lodge'], locales: ['en', 'cs'] }, { imageDir: join(ROOT, 'cs', 'img'), chat: stubChat });
+  assert.deepEqual(cz.report.uiNeedsTranslation, []); assert.deepEqual(cz.report.uiNeedsReview, ['cs']);
+  assert.deepEqual(missingUiStrings('cs', cz.spec.ui), []);
+  assert.match(cz.spec.ui.cs.zipSorted, /\{zip\}/);
 });

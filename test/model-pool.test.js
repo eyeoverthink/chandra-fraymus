@@ -214,3 +214,12 @@ test('every call to a machine asks for that machine\'s context window, so Ollama
   assert.equal(parseHosts('local|ctx=16384').hosts[0].ctx, 16384, 'local|ctx= sets the window for this PC');
   assert.equal(parseHosts('x=m@http://100.99.98.103:11434|ctx=999999').hosts[0].ctx, 40960, 'clamped to what qwen3 supports');
 });
+
+test('a machine named "local" is refused: local|ctx=N is this PC, and two hosts called local hid the window', () => {
+  // 2026-12-11 app bench: MODEL_HOSTS="local=qwen3-coder:30b@http://127.0.0.1:11434|ctx=32768" made a remote host named
+  // local plus the built-in local host (no window), so promptContext was null and the builder used its smallest caps
+  const p = parseHosts('local=qwen3-coder:30b@http://127.0.0.1:11434|ctx=32768');
+  assert.deepEqual(p.hosts.map(h => [h.name, h.local]), [['local', true]]);
+  assert.match(p.refused[0].reason, /reserved/);
+  assert.equal(parseHosts('local|ctx=32768').hosts[0].ctx, 32768);
+});

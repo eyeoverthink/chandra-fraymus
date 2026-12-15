@@ -122,6 +122,28 @@ export class MemoryBridge {
     return { stored, runId: run.id };
   }
 
+  /**
+   * Generic key/value memory for callers outside the intelligence stack (analytics insights, distribution results).
+   * They called store()/recall(), which did not exist, so their writes and reads silently did nothing.
+   */
+  async store(key, value, { provenance = 'measured', type = 'note', importance = 0.5 } = {}) {
+    if (!this.vertiso || !key) return null;
+    const text = typeof value === 'string' ? value : JSON.stringify(value);
+    if (!text) return null;
+    const ns = String(type).replace(/[^a-z0-9_-]/gi, '').slice(0, 40) || 'note';
+    return this.vertiso.store({
+      agentId: AGENT_ID,
+      content: `[${String(key).slice(0, 120)}] ${text.slice(0, 2000)}`,
+      namespace: ns,
+      importance: Math.max(0, Math.min(1, Number(importance) || 0.5)),
+      provenance: ['measured', 'recall', 'imagined'].includes(provenance) ? provenance : 'measured',
+      confidence: 0.7,
+      metadata: { type: ns, key: String(key).slice(0, 200) },
+    });
+  }
+
+  async recall(query, limit = 5) { return this.recallRelated(query, limit); }
+
   async recallRelated(query, limit = 5) {
     if (!this.vertiso) return [];
     return this.vertiso.recallGlobal({ query, limit, minSimilarity: 0.3 });

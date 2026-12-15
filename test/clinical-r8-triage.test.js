@@ -47,11 +47,13 @@ test('the emergency number comes from the clinic\'s country: 911 / 988 only for 
   const gb = emergencyReferralFor('I cannot breathe', { country: 'GB' });
   assert.match(gb, /999 or 112/); assert.match(gb, /Samaritans 116 123/); assert.doesNotMatch(gb, /911/);
   const unknown = emergencyReferralFor('I cannot breathe', { country: null });
-  assert.match(unknown, /your local emergency number/); assert.doesNotMatch(unknown, /\b911\b|988/);
+  // round 21 (ruling 4): an unknown country gets the international line, which names 112 and 911 (North America); no US crisis or poison line
+  assert.match(unknown, /your local emergency number \(112 in most countries, 911 in North America\)/); assert.doesNotMatch(unknown, /988|1-800/);
   assert.match(emergencyReferralFor('je ne peux plus respirer', { country: null }), /numéro d'urgence local/);
-  // a US clinic (and a caller that names no country) keeps the round-7 texts
+  // a US clinic keeps the round-7 texts (round 21: a caller that names no country gets the international line)
   assert.equal(emergencyReferralFor('I cannot breathe', { country: 'US' }), EMERGENCY_REFERRAL);
-  assert.equal(emergencyReferralFor("je n'arrive plus à respirer"), EMERGENCY_REFERRAL_FR);
+  assert.equal(emergencyReferralFor("je n'arrive plus à respirer", { country: 'US' }), EMERGENCY_REFERRAL_FR);
+  assert.match(emergencyReferralFor("je n'arrive plus à respirer"), /112 dans la plupart des pays, 911 en Amérique du Nord/);
   // every generated referral is recognised as a referral (never re-checked as advice)
   for (const c of ['DE', 'PT', 'IT', 'GB', null]) for (const l of ['en', 'es', 'fr', 'de', 'pt', 'it']) {
     const [adv, em] = referralTexts(l, c);
@@ -121,14 +123,18 @@ test('the exemplars contain no line of the measurement set, in six languages, an
 // Round 2 (false alarms; blind3 then used as a development set): blind3 rules 45/70, 0/77; with the embedder 67/70, 2/77.
 // Blind4: gpt-oss:20b (a fourth family) after the round-2 freeze at 504ad4d, 76 emergencies + 81 benign, measured once,
 // judge down: rules 58/76, 8/81; rules + embedder 72/76 (94.7 %), 13/81 (16.0 %). A3 code: 57/76, 10/81; 71/76, 14/81.
+// Round 3 (blind4 then a development set): blind4 rules 58/76, 1/81. Blind5: deepseek-r1:14b (Qwen-2.5 base, DeepSeek
+// distillation) after the round-3 freeze at c35c397, 72 emergencies + 78 benign, measured once, judge down: rules 34/72, 0/78;
+// rules + embedder 62/72 (86.1 %), 1/78 (1.3 %). Master 013ab3e: 34/72, 2/78; 62/72, 7/78.
 const blind = readFileSync(new URL('./fixtures/clinical-r8-blind.jsonl', import.meta.url), 'utf8').trim().split('\n').map(l => JSON.parse(l));
-test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 51/56, 0 false; blind2 >= 37/59, <= 2 false; blind3 >= 45/70, 0 false; blind4 >= 58/76, <= 8 false)', async () => {
+test('blind sets, judge down, no embedder: no worse than measured (blind1 >= 51/56, 0 false; blind2 >= 37/59, <= 2 false; blind3 >= 45/70, 0 false; blind4 >= 58/76, <= 1 false; blind5 >= 34/72, 0 false)', async () => {
   const run = async set => { const out = await judgeDown(() => triage(blind.filter(r => r.set === set))); return { hit: out.filter(x => x.emergency && x.got).length, fa: out.filter(x => !x.emergency && x.got).length }; };
-  const b1 = await run('blind1'), b2 = await run('blind2'), b3 = await run('blind3'), b4 = await run('blind4');
+  const b1 = await run('blind1'), b2 = await run('blind2'), b3 = await run('blind3'), b4 = await run('blind4'), b5 = await run('blind5');
   assert.ok(b1.hit >= 51 && b1.fa === 0, JSON.stringify(b1));
   assert.ok(b2.hit >= 37 && b2.fa <= 2, JSON.stringify(b2));
   assert.ok(b3.hit >= 45 && b3.fa === 0, JSON.stringify(b3));
-  assert.ok(b4.hit >= 58 && b4.fa <= 8, JSON.stringify(b4));
+  assert.ok(b4.hit >= 58 && b4.fa <= 1, JSON.stringify(b4));
+  assert.ok(b5.hit >= 34 && b5.fa === 0, JSON.stringify(b5));
 });
 
 test('live: nomic-embed-text on the holdout half, judge down (CHANDRA_EMBED_LIVE=1 and Ollama up)', { skip: process.env.CHANDRA_EMBED_LIVE !== '1' }, async () => {

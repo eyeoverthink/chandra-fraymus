@@ -128,7 +128,7 @@ test('6g: the fleet refund/cancel/lookup tools are bound to the run\'s verified 
   const crossLook = await lookup.execute({ args: { orderId: 'ORD-2002' } }, { runId: 'r2', customerId: 'c1' });
   assert.equal(crossLook.order, undefined);
   // the owner's own order: small refund in policy runs; lookup works
-  const own = await refund.execute({ args: { orderId: 'ORD-2002', amount: 20 } }, { runId: 'r3', customerId: 'c2' });
+  const own = await refund.execute({ args: { orderId: 'ORD-2002', amount: 20 } }, { runId: 'r3', customerId: 'c2', customerTurns: [{ text: 'please refund $20 on ORD-2002', origin: 'customer' }] });   // round-19 review: the customer's own words, from their own channel
   assert.equal(own.executed, true);
   assert.equal((await lookup.execute({ args: { orderId: 'ORD-2002' } }, { runId: 'r3', customerId: 'c2' })).order.id, 'ORD-2002');
   assert.equal(backend.snapshot().refunds.length, 1);

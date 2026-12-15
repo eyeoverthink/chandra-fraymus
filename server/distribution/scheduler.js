@@ -131,6 +131,23 @@ export function createOutbox({ db = realDb, write = modelWriter, now = Date.now 
     return getDraft(id);
   }
 
+  /** A draft the content engine wrote from a voice note (mode 'engine'). Always status 'draft': nothing here posts;
+   *  the text was already fitted to the platform and passed the grounding gate. `content` keeps the job, day, slot,
+   *  hook and the grounding result. */
+  function saveEngineDraft({ platform, jobId, topic = '', title = null, text = '', hashtags = [], writer = 'content-engine', trimmed = false, content = {} } = {}) {
+    const p = PLATFORMS[platform];
+    if (!p) throw bad(`unknown platform: ${String(platform).slice(0, 40)}`);
+    const body = String(text || '').trim();
+    if (!body) throw bad('an engine draft needs text');
+    if (body.length > p.text) throw bad(`the draft is ${body.length} characters, over ${p.name}'s ${p.text}`);
+    const id = newId('dist');
+    db.prepare(`INSERT INTO distribution_runs (id, creation_run_id, platform, status, optimized_content, publish_result, created_at, content_topic, title, draft_text, writer, trimmed, mode)
+      VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, 'engine')`)
+      .run(id, String(jobId || '').slice(0, 100) || null, platform, JSON.stringify({ ...content, hashtags }), JSON.stringify({ posted: false, note: 'draft only — a person approves and posts it' }), now(),
+        String(topic || '').slice(0, 500), title ? String(title).slice(0, Math.max(p.title || 0, 200)) : null, body, String(writer).slice(0, 120), trimmed ? 1 : 0);
+    return getDraft(id);
+  }
+
   /** Radar drafts, newest first. */
   const listAuto = ({ limit = 100 } = {}) => db.prepare(`SELECT * FROM distribution_runs WHERE mode = 'auto' ORDER BY created_at DESC LIMIT ?`)
     .all(Math.min(500, Math.max(1, Number(limit) || 100))).map(r => ({ ...rowOut(r), optimized_content: parse(r.optimized_content, null), publish_result: parse(r.publish_result, null) }));
@@ -235,7 +252,7 @@ export function createOutbox({ db = realDb, write = modelWriter, now = Date.now 
     return sweeping;
   }
 
-  return { init, makeDrafts, saveAutoDraft, listAuto, getDraft, listOutbox, markPosted, updateDraft, discard, stats, schedule, listCalendar, cancel, draftEntry, sweepDue };
+  return { init, makeDrafts, saveAutoDraft, saveEngineDraft, listAuto, getDraft, listOutbox, markPosted, updateDraft, discard, stats, schedule, listCalendar, cancel, draftEntry, sweepDue };
 }
 
 // ── the live outbox (real database, model writer) ──

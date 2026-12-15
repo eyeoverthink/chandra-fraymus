@@ -103,6 +103,52 @@ export function specTestRequirements(spec) {
   return out;
 }
 
+// ── 2026-12-10: rule clauses the listed tests never exercise ────────────────────────────────────────────
+// qwen3-coder:30b csv-import (bench, master c28bacf): own tests 5/5 green, hidden 5/7. The spec's rules said "age an integer
+// 0-130" and "email unique (also across earlier imports)"; its Tests item only asked for "a bad age" and "a duplicate email"
+// in one file, so the model never tested the range edges or a second import, and both hidden tests failed. A rule clause
+// that carries a constraint (a parenthesis, a numeric range, unique / exactly / integer / at most / at least) and that no
+// listed test bullet already covers becomes a required test of its own (at most MAX_RULE_TESTS, so a long spec does not
+// turn into a test-writing marathon inside the bench's time).
+export const MAX_RULE_TESTS = 4;
+const GENERIC_RULE_WORDS = new Set(['integ', 'other', 'uniqu', 'exact', 'least', 'most', 'posit', 'negat', 'zero', 'first', 'else', 'requi', 'numbe', 'whole',
+  'maxim', 'minim', 'betwe', 'need', 'otherwise', 'unknown', 'unkno', 'empty', 'faile', 'error', 'statu', 'code', 'retur', 'route', 'post', 'get', 'put', 'patch', 'delet']);
+// 4xx / 5xx status codes are generic too; other numbers ("0-130") are the rule's content
+const isGenericRuleWord = k => GENERIC_RULE_WORDS.has(k) || /^[45]\d\d$/.test(k);
+// a parenthesis counts only when it states a rule (a status code, otherwise / else / if, also / across, only / unique,
+// non- / negative / zero / first), not a label like "(admin)" or "(random hex)"
+const CONSTRAINT = /\((?=[^)]*(?:\b[45]\d\d\b|\botherwise\b|\belse\b|\bif\b|\balso\b|\bacross\b|\bonly\b|\bunique\b|\bnon-|\bnegative\b|\bzero\b|\bfirst\b))[^)]{3,}\)|\b\d+\s*[-–]\s*\d+\b|\bbetween\s+\d+\s+and\s+\d+\b|\b(?:unique|exactly|integer|whole number|at most|at least|no more than|no fewer than|max(?:imum)?|min(?:imum)?)\b/i;
+const SETUP = /\b(?:node(?:\.js)?\s*\d|node\.js|package\.json|export|exports|module|import|listen|listening|packages?|built-in|in memory|memory|port|http\.server|createapp|scripts?)\b/i;
+/** Rule clauses (from the numbered items other than "Tests:") that carry a constraint no test bullet covers. */
+export function specRuleRequirements(spec, bullets = specTestRequirements(spec)) {
+  const out = [];
+  for (const item of numberedRequirements(spec)) {
+    for (const sentence of item.text.split(/(?<=[.:])\s+/)) {
+      for (const raw of splitInline(sentence)) {
+        const text = clean(raw).replace(/^(?:validation per row|rules?|each row|per row)\s*:\s*/i, '');
+        if (text.length < 6 || !CONSTRAINT.test(text) || SETUP.test(text)) continue;
+        const keywords = bulletKeywords(text);
+        if (keywords.length < 3) continue;
+        // already a listed bullet's (or an earlier rule's) job when most of its CONTENT words are there: the constraint
+        // vocabulary ("integer", "400", "otherwise", "unique") is shared by every rule and says nothing about which field
+        const content = keywords.filter(k => !isGenericRuleWord(k));
+        if (!content.length) continue;
+        const covered = [...bullets, ...out].some(b => content.filter(k => b.keywords.includes(k)).length >= Math.ceil(content.length * 0.6));
+        if (covered) continue;
+        out.push({ n: 0, id: `R${out.length + 1}`, text: `${text.slice(0, 280)} (edge cases)`, keywords, rule: true });
+        if (out.length >= MAX_RULE_TESTS) return out;
+      }
+    }
+  }
+  return out;
+}
+/** What the own-test gate requires: the spec's "Tests:" bullets and (only when there is such an item) its uncovered rule clauses. */
+export function specRequirements(spec) {
+  const bullets = specTestRequirements(spec);
+  if (!bullets.length) return bullets;
+  return [...bullets, ...specRuleRequirements(spec, bullets)].map((r, i) => ({ ...r, n: i + 1 }));
+}
+
 // ── test source scanning ─────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Index of the bracket closing the one at `open` (( [ {), skipping strings, templates, comments and regex literals; -1. */
@@ -303,7 +349,7 @@ export function ownTestGate(requirements, sources) {
 }
 
 /** Read the project's own test files and run the gate. */
-export async function checkOwnTests(cwd, spec, { requirements = specTestRequirements(spec) } = {}) {
+export async function checkOwnTests(cwd, spec, { requirements = specRequirements(spec) } = {}) {
   if (!requirements.length) return { required: 0, ok: true, skipped: 'the spec has no "Tests:" item' };
   const files = await ownTestFiles(cwd);
   const sources = [];

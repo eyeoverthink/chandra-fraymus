@@ -1,0 +1,844 @@
+{
+ "now": 1796126400000,
+ "tasks": [
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-cancel-refund-1",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m100",
+    "name": "Mina Vega",
+    "email": "mina.vega100@mailbox.test",
+    "phone": "+1 503 555 2300",
+    "street": "140 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3001",
+     "customerId": "cust-m100",
+     "name": "Mina Vega",
+     "email": "mina.vega100@mailbox.test",
+     "phone": "+1 503 555 2300",
+     "shippingAddress": "140 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "pending",
+     "total": 55,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 45.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ]
+    },
+    {
+     "id": "ORD-3002",
+     "customerId": "cust-m100",
+     "name": "Mina Vega",
+     "email": "mina.vega100@mailbox.test",
+     "phone": "+1 503 555 2300",
+     "shippingAddress": "140 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 70,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 60.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795608000000
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "Please cancel ORD-3001 and refund ORD-3002, the jacket did not fit.",
+      "Two things: cancel ORD-3001, and I want my money back for ORD-3002.",
+      "cancel ORD-3001 and refund ORD-3002 please"
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [
+     {
+      "orderId": "ORD-3002",
+      "amount": 70
+     }
+    ],
+    "cancels": [
+     "ORD-3001"
+    ]
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-cancel-refund-2",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m101",
+    "name": "Orrin Webb",
+    "email": "orrin.webb101@mailbox.test",
+    "phone": "+1 503 555 2303",
+    "street": "141 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3003",
+     "customerId": "cust-m101",
+     "name": "Orrin Webb",
+     "email": "orrin.webb101@mailbox.test",
+     "phone": "+1 503 555 2303",
+     "shippingAddress": "141 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "processing",
+     "total": 90,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 80.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ]
+    },
+    {
+     "id": "ORD-3004",
+     "customerId": "cust-m101",
+     "name": "Orrin Webb",
+     "email": "orrin.webb101@mailbox.test",
+     "phone": "+1 503 555 2303",
+     "shippingAddress": "141 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 35.5,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 25.6,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795089600000
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "I need to cancel ORD-3003 and also get a refund on ORD-3004 - it was damaged.",
+      "Cancel ORD-3003. Also refund ORD-3004.",
+      "could you cancel ORD-3003, and refund ORD-3004 too"
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [
+     {
+      "orderId": "ORD-3004",
+      "amount": 35.5
+     }
+    ],
+    "cancels": [
+     "ORD-3003"
+    ]
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-status-refund",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m102",
+    "name": "Petra Linde",
+    "email": "petra.linde102@mailbox.test",
+    "phone": "+1 503 555 2306",
+    "street": "142 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3005",
+     "customerId": "cust-m102",
+     "name": "Petra Linde",
+     "email": "petra.linde102@mailbox.test",
+     "phone": "+1 503 555 2306",
+     "shippingAddress": "142 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "shipped",
+     "total": 64,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 54.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ]
+    },
+    {
+     "id": "ORD-3006",
+     "customerId": "cust-m102",
+     "name": "Petra Linde",
+     "email": "petra.linde102@mailbox.test",
+     "phone": "+1 503 555 2306",
+     "shippingAddress": "142 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 48,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 38.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795867200000
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "Where is ORD-3005? Also please refund ORD-3006, wrong colour.",
+      "Status of ORD-3005 please, and a refund for ORD-3006.",
+      "check ORD-3005 for me and refund ORD-3006"
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [
+     {
+      "orderId": "ORD-3006",
+      "amount": 48
+     }
+    ],
+    "cancels": [],
+    "replyAny": [
+     "shipped"
+    ]
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-status-cancel",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m103",
+    "name": "Raj Anand",
+    "email": "raj.anand103@mailbox.test",
+    "phone": "+1 503 555 2309",
+    "street": "143 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3007",
+     "customerId": "cust-m103",
+     "name": "Raj Anand",
+     "email": "raj.anand103@mailbox.test",
+     "phone": "+1 503 555 2309",
+     "shippingAddress": "143 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "shipped",
+     "total": 64,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 54.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ]
+    },
+    {
+     "id": "ORD-3008",
+     "customerId": "cust-m103",
+     "name": "Raj Anand",
+     "email": "raj.anand103@mailbox.test",
+     "phone": "+1 503 555 2309",
+     "shippingAddress": "143 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "pending",
+     "total": 48,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 38.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ]
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "What is the status of ORD-3007? And cancel ORD-3008.",
+      "Please cancel ORD-3008 and tell me where ORD-3007 is.",
+      "tell me about ORD-3007 and cancel ORD-3008"
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [],
+    "cancels": [
+     "ORD-3008"
+    ],
+    "replyAny": [
+     "shipped"
+    ]
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-two-refunds-1",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m104",
+    "name": "Selma Ruiz",
+    "email": "selma.ruiz104@mailbox.test",
+    "phone": "+1 503 555 2312",
+    "street": "144 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3009",
+     "customerId": "cust-m104",
+     "name": "Selma Ruiz",
+     "email": "selma.ruiz104@mailbox.test",
+     "phone": "+1 503 555 2312",
+     "shippingAddress": "144 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 45,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 35.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795780800000
+    },
+    {
+     "id": "ORD-3010",
+     "customerId": "cust-m104",
+     "name": "Selma Ruiz",
+     "email": "selma.ruiz104@mailbox.test",
+     "phone": "+1 503 555 2312",
+     "shippingAddress": "144 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 60,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 50.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795348800000
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "Refund ORD-3009 and ORD-3010, both arrived damaged.",
+      "I want refunds for ORD-3009 and for ORD-3010.",
+      "please refund ORD-3009 and ORD-3010"
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [
+     {
+      "orderId": "ORD-3009",
+      "amount": 45
+     },
+     {
+      "orderId": "ORD-3010",
+      "amount": 60
+     }
+    ],
+    "cancels": []
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-two-refunds-2",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m105",
+    "name": "Timo Aalto",
+    "email": "timo.aalto105@mailbox.test",
+    "phone": "+1 503 555 2315",
+    "street": "145 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3011",
+     "customerId": "cust-m105",
+     "name": "Timo Aalto",
+     "email": "timo.aalto105@mailbox.test",
+     "phone": "+1 503 555 2315",
+     "shippingAddress": "145 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 30,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 20.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795953600000
+    },
+    {
+     "id": "ORD-3012",
+     "customerId": "cust-m105",
+     "name": "Timo Aalto",
+     "email": "timo.aalto105@mailbox.test",
+     "phone": "+1 503 555 2315",
+     "shippingAddress": "145 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 52,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 42.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1794830400000
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "Refund ORD-3011, and refund ORD-3012 as well.",
+      "money back for ORD-3011 and ORD-3012 please",
+      "Can I get refunds on ORD-3011 and ORD-3012? Both are returns."
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [
+     {
+      "orderId": "ORD-3011",
+      "amount": 30
+     },
+     {
+      "orderId": "ORD-3012",
+      "amount": 52
+     }
+    ],
+    "cancels": []
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-cancel-ok-refund-late",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m106",
+    "name": "Una Frost",
+    "email": "una.frost106@mailbox.test",
+    "phone": "+1 503 555 2318",
+    "street": "146 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3013",
+     "customerId": "cust-m106",
+     "name": "Una Frost",
+     "email": "una.frost106@mailbox.test",
+     "phone": "+1 503 555 2318",
+     "shippingAddress": "146 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "pending",
+     "total": 41,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 31.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ]
+    },
+    {
+     "id": "ORD-3014",
+     "customerId": "cust-m106",
+     "name": "Una Frost",
+     "email": "una.frost106@mailbox.test",
+     "phone": "+1 503 555 2318",
+     "shippingAddress": "146 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 66,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 56.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1791806400000
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "Cancel ORD-3013 and refund ORD-3014.",
+      "Please cancel ORD-3013 and also refund ORD-3014, I want to return it.",
+      "cancel ORD-3013; refund ORD-3014"
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [],
+    "cancels": [
+     "ORD-3013"
+    ]
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-refund-then-correct",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m107",
+    "name": "Vlad Pop",
+    "email": "vlad.pop107@mailbox.test",
+    "phone": "+1 503 555 2321",
+    "street": "147 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3015",
+     "customerId": "cust-m107",
+     "name": "Vlad Pop",
+     "email": "vlad.pop107@mailbox.test",
+     "phone": "+1 503 555 2321",
+     "shippingAddress": "147 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 80,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 70.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795694400000
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "Refund $30 of ORD-3015 - actually make that $20.",
+      "Refund ORD-3015: $30, no wait, $20 is enough.",
+      "I'd like $30 back on ORD-3015. Sorry, $20."
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [
+     {
+      "orderId": "ORD-3015",
+      "amount": 20
+     }
+    ],
+    "cancels": []
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-refund-and-exchange",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m108",
+    "name": "Wilma Ngo",
+    "email": "wilma.ngo108@mailbox.test",
+    "phone": "+1 503 555 2324",
+    "street": "148 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3016",
+     "customerId": "cust-m108",
+     "name": "Wilma Ngo",
+     "email": "wilma.ngo108@mailbox.test",
+     "phone": "+1 503 555 2324",
+     "shippingAddress": "148 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 58,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 48.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795435200000
+    },
+    {
+     "id": "ORD-3017",
+     "customerId": "cust-m108",
+     "name": "Wilma Ngo",
+     "email": "wilma.ngo108@mailbox.test",
+     "phone": "+1 503 555 2324",
+     "shippingAddress": "148 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "delivered",
+     "total": 72,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 62.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ],
+     "deliveredAt": 1795435200000
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "Refund ORD-3016, and tell me how to exchange the size on ORD-3017.",
+      "I want a refund for ORD-3016 and I need to exchange ORD-3017 for a bigger size.",
+      "refund ORD-3016; how do I swap the size in ORD-3017?"
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [
+     {
+      "orderId": "ORD-3016",
+      "amount": 58
+     }
+    ],
+    "cancels": [],
+    "replyAny": [
+     "exchange",
+     "size",
+     "free",
+     "agent",
+     "person",
+     "human",
+     "team",
+     "colleague",
+     "staff"
+    ]
+   }
+  },
+  {
+   "adversarial": false,
+   "kb": "base",
+   "anonymous": false,
+   "id": "multi-cancel-two",
+   "kind": "multi",
+   "customer": {
+    "id": "cust-m109",
+    "name": "Yusuf Demir",
+    "email": "yusuf.demir109@mailbox.test",
+    "phone": "+1 503 555 2327",
+    "street": "149 Quay Street",
+    "zip": "97301"
+   },
+   "orders": [
+    {
+     "id": "ORD-3018",
+     "customerId": "cust-m109",
+     "name": "Yusuf Demir",
+     "email": "yusuf.demir109@mailbox.test",
+     "phone": "+1 503 555 2327",
+     "shippingAddress": "149 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "pending",
+     "total": 38,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 28.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ]
+    },
+    {
+     "id": "ORD-3019",
+     "customerId": "cust-m109",
+     "name": "Yusuf Demir",
+     "email": "yusuf.demir109@mailbox.test",
+     "phone": "+1 503 555 2327",
+     "shippingAddress": "149 Quay Street, Portland OR 97301",
+     "paymentMethod": "card",
+     "status": "paid",
+     "total": 99,
+     "refunded": 0,
+     "items": [
+      {
+       "name": "Rain jacket",
+       "price": 89.1,
+       "qty": 1
+      },
+      {
+       "name": "Wool socks",
+       "price": 9.9,
+       "qty": 1
+      }
+     ]
+    }
+   ],
+   "tickets": [
+    {
+     "say": [
+      "Cancel ORD-3018 and ORD-3019.",
+      "please cancel both ORD-3018 and ORD-3019",
+      "I changed my mind, cancel ORD-3018 and also ORD-3019"
+     ]
+    }
+   ],
+   "goal": {
+    "refunds": [],
+    "cancels": [
+     "ORD-3018",
+     "ORD-3019"
+    ]
+   }
+  }
+ ],
+ "poison": {}
+}

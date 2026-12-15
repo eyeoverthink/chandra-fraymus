@@ -52,9 +52,9 @@ const routes = await import('../server/fleet/owned-routes-service.js');
 fleet.initFleet({ broadcast: () => {} });
 let flakyCalls = 0, skillMode = 'limit';
 fleet.addFleetTools([
-  { name: 'test.echo', description: 'echo text back', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe', execute: async ({ args }) => ({ echoed: args.text }) },
-  { name: 'test.broken', group: 'output', description: 'always fails', parameters: { type: 'object', properties: {} }, risk: 'safe', execute: async () => ({ error: 'boom: upstream 503' }) },
-  { name: 'test.flaky', group: 'output', description: 'fails once, then works', parameters: { type: 'object', properties: {} }, risk: 'safe', execute: async () => (++flakyCalls === 1 ? { error: 'timeout, try again' } : { ok: true, value: 42 }) },
+  { name: 'test.echo', description: 'echo text back', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe', readOnly: true, execute: async ({ args }) => ({ echoed: args.text }) },
+  { name: 'test.broken', group: 'output', description: 'always fails', parameters: { type: 'object', properties: {} }, risk: 'safe', readOnly: true, execute: async () => ({ error: 'boom: upstream 503' }) },
+  { name: 'test.flaky', group: 'output', description: 'fails once, then works', parameters: { type: 'object', properties: {} }, risk: 'safe', readOnly: true, execute: async () => (++flakyCalls === 1 ? { error: 'timeout, try again' } : { ok: true, value: 42 }) },
 ]);
 const decision = runId => db.prepare("SELECT decision, kind, outcome FROM route_decisions WHERE run_id = ?").get(runId);
 
@@ -62,7 +62,7 @@ test('a routed skill that refuses an unsafe integer hands the run to the model; 
   routes.relearn();
   for (const words of ['alpha beta', 'gamma']) assert.equal((await fleet.runAgentAndWait('local', 'concierge', `please echo ${words}`, null, 30_000)).status, 'done');
   // a crystallized skill with invokeSkill's real failure shape for a result past 2^53 (skill-forge.js)
-  fleet.addFleetTools([{ name: 'skill.echo_mul', group: 'skill', forAllAgents: true, description: 'multiply', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe',
+  fleet.addFleetTools([{ name: 'skill.echo_mul', group: 'skill', forAllAgents: true, description: 'multiply', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe', readOnly: true,
     execute: async () => skillMode === 'limit'
       ? { skill: 'skill.echo_mul', error: 'result holds an integer beyond 2^53 (121932631112635260) as a JSON number, so it is not exact; return big integers as strings', limit: 'unsafe_integer', exitCode: 0, timedOut: false, stderr: '', ms: 3 }
       : { skill: 'skill.echo_mul', error: 'TypeError: cannot read x', exitCode: 1, timedOut: false, stderr: 'TypeError', ms: 3 } }]);

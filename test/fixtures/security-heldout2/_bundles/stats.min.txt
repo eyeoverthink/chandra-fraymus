@@ -1,0 +1,1 @@
+!function(){"use strict";var e=document.getElementById("q"),t=new URLSearchParams(location.search).get("q")||"";function n(){e.innerHTML="Results for "+t}window.addEventListener("load",n);var o=[1,2,3].map(function(e){return 2*e});window.__s=o}();

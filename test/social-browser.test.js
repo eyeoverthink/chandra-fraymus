@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { loggedInFrom, SITES, chromePath, explainExit, profileLockPresent, openSocial, socialStatus, closeSocial, __testHooks } from '../server/browser/social.js';
 import { createSocialTools } from '../server/browser/social-routes.js';
 import { needsApproval } from '../server/fleet/tool-select.js';
+import { declareReadOnly } from '../server/fleet/read-only-tools.js';
 
 test('logged in is read from each site\'s own session cookie, unexpired; sites with no telling cookie say null', () => {
   const x = SITES.find(s => s.id === 'x'), bsky = SITES.find(s => s.id === 'bluesky');
@@ -19,8 +20,9 @@ test('logged in is read from each site\'s own session cookie, unexpired; sites w
 });
 
 test('agents may look and read; clicking and typing on the accounts ask a person first', () => {
-  const tools = Object.fromEntries(createSocialTools().map(t => [t.name, t]));
-  for (const n of ['social.status', 'social.open', 'social.read']) assert.equal(needsApproval(tools[n], {}), false, n);
+  const tools = Object.fromEntries(declareReadOnly(createSocialTools()).map(t => [t.name, t]));
+  for (const n of ['social.status', 'social.read']) assert.equal(needsApproval(tools[n], {}), false, n);
+  assert.equal(needsApproval(tools['social.open'], {}), true, 'round 11: opening a site in the logged-in browser is not a read');
   for (const n of ['social.click', 'social.type']) assert.equal(needsApproval(tools[n], {}), true, n);
   assert.equal(typeof chromePath({}), 'string' === typeof chromePath({}) ? 'string' : 'object');
 });

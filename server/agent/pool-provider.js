@@ -11,6 +11,7 @@
 // Prompt size: before each call the prompt is fitted (fleet/prompt-budget.js fitPrompt) to the largest context window
 // among the machines that could take it right now (promptContext), leaving room for this call's reply. A prompt that
 // still does not fit fails 'budget_context' instead of being cut from the front by Ollama.
+import { ollamaSafeTools } from '../intelligence/tool-schema.js';
 import { AgentError, fail } from './schema.js';
 import { assertLocalModel } from './provider.js';
 import { fitPrompt, promptBudget } from '../fleet/prompt-budget.js';
@@ -67,7 +68,7 @@ export function createPoolProvider({ runOnPool, promptContext, learnSpeed, fetch
       const checked = beforeRequest?.({ inputTokens: estimatedInputTokens ?? Buffer.byteLength(JSON.stringify(sendMessages)) + Buffer.byteLength(JSON.stringify(sendTools)) + 512, maxOutputTokens: perCall, reservedCostUsd: 0, estimated: true });
       if (checked && typeof checked.then === 'function') await checked;
       signal?.throwIfAborted();
-      const body = { messages: sendMessages, ...(sendTools.length ? { tools: sendTools } : {}), ...(format ? { format } : {}), stream: false, options: { num_predict: perCall, temperature: 0.2 } };
+      const body = { messages: sendMessages, ...(sendTools.length ? { tools: ollamaSafeTools(sendTools) } : {}), ...(format ? { format } : {}), stream: false, options: { num_predict: perCall, temperature: 0.2 } };
       const promptChars = JSON.stringify(sendMessages).length + (sendTools.length ? JSON.stringify(sendTools).length : 0);
       let answered;
       try {

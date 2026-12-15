@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { routeFor, recordDecision, settleRun, resultFailed, skillReply } from './owned-routes-service.js';
 import { watch, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -13,7 +13,8 @@ import { sanitizeOllamaContent, sanitizeDeep } from '../fraymus/intelligence/oll
 import { setMemoryBridgeRef } from './tools.js';
 import { buildPromptContext, autoStoreFromCompletion, subjectKey } from './agent-memory.js';
 import { createPhiSeal, privacyMode, detectPhi } from '../privacy/phi-seal.js';
-import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder } from './policy/clinical.js';
+import { checkOutbound, checkInboundWithJudge, checkOutboundWithJudge, isClinical, referralFor, emergencyReferralFor, clinicalLanguage, warmEmergencyEmbedder, contentText, isEmergencyReferral, isClinicalReferral } from './policy/clinical.js';
+import { guardInbound, recordInboundGuard, createInboundSeal, GUARDED_ORIGINS, isGuardResult, storedText, recordSubjectSafety, subjectSafetyHold } from './inbound.js';
 /** The clinic's country (ISO alpha-2) for a clinical agent's referrals: its manifest `country:`, else CHANDRA_CLINIC_COUNTRY, else null. */
 export function clinicCountry(agent, env = process.env) {
   const c = String(agent?.country || agent?.clinic_country || env.CHANDRA_CLINIC_COUNTRY || '').trim().toUpperCase();
@@ -21,6 +22,11 @@ export function clinicCountry(agent, env = process.env) {
 }
 import { factsPromptContext } from '../intelligence/facts-service.js';
 import { getActiveFraming, assessSituation, recordOutcome } from '../intelligence/perspective.js';
+import { affectEnabled, affectRunStart, affectRunEnd, affectDials } from '../affect/hooks.js';
+import { approvalWith, recallCount, saveDetail } from '../affect/dials.js';
+import { runQuality } from '../affect/sense.js';
+import { deterministicSignals } from '../intelligence/outcome-scorer.js';
+import { affectPart, personaPart } from '../affect/prompt.js';
 import {
   sealToolResult, sealRefusal, budgetBands, bandDirective,
   salvageOnCrash, boundResult, checkPermission, permissionAsks, createRunEnvelope, recordStep,
@@ -77,7 +83,7 @@ export function getStaffAlerts() {
   if (!staffAlerts) {
     // round-8: one open alert per thread (with a count), and a second-tier `staff_alert_escalated` broadcast for an alert
     // nobody acknowledged in time (staff-alerts.js); the escalation timer runs unless loops are off (tests, tools)
-    staffAlerts = createStaffAlerts({ db, notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} },
+    staffAlerts = createStaffAlerts({ db, notifier: createEscalationNotifier(), notify: alert => { try { rawBroadcast('fleet', { type: 'staff_alert', alert }); } catch (_) {} },
       // review I6: a new emergency folded into an open alert still reaches staff (toast), with the alert's new rule and count
       onUpdate: alert => { try { rawBroadcast('fleet', { type: 'staff_alert_updated', alert }); } catch (_) {} },
       onEscalate: alert => {
@@ -150,12 +156,13 @@ export function reloadManifests() {
 }
 
 export function setFleetTools(tools) {
-  toolRegistry = tools;
+  toolRegistry = declareReadOnly(tools);
 }
 
 // Phase AC: runtime-registered tools (forged skills). Replace by name so a restore after retire
 // never leaves two entries; the registry stays a plain array that agentTools() filters.
 export function addFleetTools(tools) {
+  tools = declareReadOnly(tools);   // the reviewed list of read tools (read-only-tools.js): every other tool asks a person
   const names = new Set(tools.map(t => t.name));
   toolRegistry = [...toolRegistry.filter(t => !names.has(t.name)), ...tools];
   return toolRegistry.length;
@@ -190,7 +197,13 @@ function ensureRunPrivacyColumns() {
 const runSubjectName = new Map();   // runId -> the subject as given (name / { name, aliases }), in memory only
 const threadSubjectName = new Map();   // threadId -> the same, so a later run on the thread keeps sealing the name
 const runSeals = new Map();         // runId -> phi seal session (stable placeholders across the run's calls)
+const readSeals = new Map();       // runId -> the seal of a finished private run (memory only): its stored reply is restored at read time
+const runGuards = new Map();        // runId -> the inbound pipeline's outcome for the run's first message (round 23; no raw text)
 const inheritedPrivacy = new Map(); // delegated runId -> 'phi' | 'pii' from a private parent
+/** Is affect (server/affect/) on for this agent in this run? Never for a run that inherited privacy. */
+const affectOnFor = (agent, runId) => affectEnabled(agent, { privateRun: inheritedPrivacy.has(runId) });
+/** affect dials read at a run's start (server/affect/dials.js): approvals ask sooner, memory saved and recalled. */
+const runDials = new Map();         // runId -> dials, only for runs with affect on
 const isPrivate = agent => !!privacyMode(agent);
 const trimMap = (m, n = 2000) => { while (m.size > n) m.delete(m.keys().next().value); };
 /** The verified customer / patient id of a run: its subject's `id`, set by whoever started the run (an authenticated
@@ -212,6 +225,15 @@ function ensureApprovalSubjectColumn() {
     if (cols.length && !cols.includes('subject_id')) db.exec('ALTER TABLE approvals ADD COLUMN subject_id TEXT');
     if (cols.length) approvalSubjectCol = true;
   } catch (e) { console.error('fleet: approvals subject column:', e.message); }
+}
+/** What the subject record (set by whoever started the run, or the thread's earlier run) says about where the patient is:
+ *  { customerCountry, phone, address } for the emergency reply's country lookup. Empty when nothing is on record. */
+function patientContact(runId, threadId) {
+  const sub = (runId && runSubjectName.get(runId)) || (threadId && threadSubjectName.get(threadId)) || null;
+  if (!sub || typeof sub !== 'object') return {};
+  const pick = (...ks) => { for (const k of ks) if (sub[k] != null && sub[k] !== '') return sub[k]; return null; };
+  const out = { customerCountry: pick('country', 'countryCode', 'country_code'), phone: pick('phone', 'mobile', 'tel', 'phoneNumber'), address: pick('address', 'shippingAddress', 'homeAddress') };
+  return Object.fromEntries(Object.entries(out).filter(([, v]) => v != null));
 }
 /** Tests: forget a run's in-memory subject, as a restart or the run's end does. */
 export function forgetRunSubject(runId) { runSubjectName.delete(runId); }
@@ -250,14 +272,15 @@ const personal = text => { try { return detectPhi(String(text || ''), { mode: 'p
 /** Remember a finished run, unless the agent keeps no memory; never the reply of a run that read untrusted sources.
  *  A run with no subject stores a memory that names a person under its own thread, not as a general memory: until
  *  2026-12-07 (round-3 P3) a caller's name, DOB and diagnosis came back in every later caller's prompt. */
-function autoRemember(agent, runId, task, result) {
-  if (!agent || agent.memory === 'off' || inheritedPrivacy.get(runId) === 'phi') return 0;
+export function autoRemember(agent, runId, task, result) {
+  if (!agent || agent.memory === 'off' || inheritedPrivacy.get(runId) === 'phi' || hasUntrustedInput(runId)) return 0;
   let untrusted = false;
   try { untrusted = db.prepare("SELECT DISTINCT name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId).some(r => isUntrustedSource(findTool(r.name) || { name: r.name })); } catch (_) {}
   let subject = runSubjectKey(runId);
   if (!subject && (personal(task) || personal(result))) subject = threadScopeKey(runId);
   if (!subject && (personal(task) || personal(result))) return 0;
-  return autoStoreFromCompletion(agent.id, task, result, { subject, storeResult: !untrusted });
+  // round 23: a private run's memories are written sealed
+  return autoStoreFromCompletion(agent.id, sealRunText(runId, task), sealRunText(runId, result), { subject, storeResult: !untrusted, detail: saveDetail(runDials.get(runId)) });
 }
 /** A clinical-policy block: one receipt event (rule id only) and one ledger line. */
 function noteClinicalBlock(runId, agent, direction, rule, where = null) {
@@ -272,11 +295,12 @@ function getManifest(id) {
 }
 
 import { narratedToolCall, recoverTextToolCall, nudgeMessage, unverifiedMessage, MAX_NARRATION_NUDGES } from './narration-guard.js';
+import { declareReadOnly } from './read-only-tools.js';
 import { needsApproval, selectToolsForRun, rankTools, isUntrustedSource, carriesDataOut, wrapUntrusted, RECIPIENT_PARAMS } from './tool-select.js';
 import { glossaryPins, glossaryBlock } from './glossary.js';
 import { tunable } from '../intelligence/tunables.js';
 import { noteToolCall, noteRunEvent, receiptForRun, receiptForApproval } from './receipts.js';
-import { createStaffAlerts } from './staff-alerts.js';
+import { createStaffAlerts, createEscalationNotifier } from './staff-alerts.js';
 import { conversationLanguage } from './policy/clinical.js';
 
 // Every agent may use every shared tool: tools, skills and adaptations are shared, that is the point of the app.
@@ -291,8 +315,10 @@ function agentTools(agent) {
  *  run's taint: once a run has read untrusted content (web, mail, browser page text, messages, uploads, external MCP
  *  results), every call that could carry data out asks for the rest of the run (round-3 audit P4a: an injected email
  *  had web_search send the customer's card number and address out with no person). */
-const callNeedsApproval = (agent, tool, args, runId = null) => needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
-  || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {}));
+// round 29 (gap 1): a money call on a thread that had an emergency or a check-in always waits for a person
+export const callNeedsApproval = (agent, tool, args, runId = null) => approvalWith(needsApproval(tool, args) || (!!agent && permissionAsks(agent, tool?.name, tool))
+  || (!!runId && isRunTainted(runId) && carriesDataOut(tool, args || {})), runId ? runDials.get(runId) : null, tool)
+  || (!!runId && approvalTtlKind(tool?.name) === 'money' && runSafetyHold(runId));
 
 // ── Approved sends carry real values (round-4 audit 2026-12-07, S3b) ─────────────────────────────────────────────────
 // A private run's outbound call keeps its placeholders in the arguments (the model never sees the values, and nothing
@@ -318,11 +344,104 @@ function unsealSendFields(args, seal) {
 const sendFieldsSealed = args => { const walk = (v, inKey = false, depth = 0) => typeof v === 'string' ? inKey && PLACEHOLDER_RE.test(v)
   : Array.isArray(v) ? v.some(x => walk(x, inKey, depth + 1))
   : v && typeof v === 'object' && depth < 6 ? Object.entries(v).some(([k, x]) => walk(x, inKey || unsealKey(k), depth + 1)) : false; return walk(args); };
+// ── Round 20 (r20-agent.md §D, ruling 5): a cap on pending money approvals ─────────────────────────────────────────────────
+export const APPROVAL_CAP_THREAD = 5, APPROVAL_CAP_SUBJECT = 20;
+/** null when the money call may be queued, else { scope, pending, cap, message, subjectSha }. Non-money tools are never capped. */
+export const APPROVAL_CAP_ANON_CHANNEL = 10;
+// round 20 blind review (ruling 2): the customer cap reads the DATABASE, never an in-memory map, so a restart does not reset it.
+// Identity: the run's stored subject (runs.subject, also inherited from the thread's earlier runs); with none, anonymous by channel
+// (the origin of the thread's latest customer line). Every money approval row carries its cap key.
+let approvalCapCol = false;
+function ensureApprovalCapColumn() {
+  if (approvalCapCol) return;
+  const cols = db.prepare('PRAGMA table_info(approvals)').all().map(c => c.name);
+  if (cols.length && !cols.includes('cap_key')) db.exec('ALTER TABLE approvals ADD COLUMN cap_key TEXT');
+  approvalCapCol = true;
+}
+/** 'subj:<stored subject>' | 'anon' for a call's run and thread (throws on a database error). */
+export function approvalCapKey(ctx = {}) {
+  let subj = null;
+  if (ctx.runId) subj = db.prepare('SELECT subject FROM runs WHERE id = ?').get(String(ctx.runId))?.subject || null;
+  if (!subj && ctx.threadId) subj = db.prepare('SELECT subject FROM runs WHERE thread_id = ? AND subject IS NOT NULL ORDER BY created_at DESC LIMIT 1').get(ctx.threadId)?.subject || null;
+  if (!subj) { const sid = subjectIdFor(ctx.runId); if (sid) subj = subjectKey({ id: sid }) || 'id:' + createHash('sha256').update(sid).digest('hex').slice(0, 24); }
+  if (subj) return 'subj:' + String(subj).slice(0, 120);
+  // REVIEW2 ruling D: ONE anonymous bucket, whatever the origin of the thread's lines or a caller's channel spelling
+  return 'anon';
+}
+/** null when the money call may be queued, else { scope, pending, cap, message, subjectSha }. Non-money tools are never capped.
+ *  A database error refuses the money action (fail closed). */
+export function moneyApprovalCapped(toolName, ctx = {}) {
+  if (approvalTtlKind(toolName) !== 'money') return null;
+  const full = (n, cap, who) => `not queued: ${who} already has ${n} money actions waiting for a person (the limit is ${cap}). Tell the customer a person will review the waiting requests first; do not ask again.`;
+  try {
+    ensureApprovalCapColumn(); ensureApprovalSubjectColumn();
+    if (ctx.threadId) {
+      const n = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE thread_id = ? AND status = 'pending'").get(ctx.threadId).n;
+      if (n >= APPROVAL_CAP_THREAD) return { scope: 'thread', pending: n, cap: APPROVAL_CAP_THREAD, subjectSha: null, message: full(n, APPROVAL_CAP_THREAD, 'this conversation') };
+    }
+    const key = approvalCapKey(ctx);
+    const sid = subjectIdFor(ctx.runId);
+    const anon = key === 'anon';
+    // anonymous: every pending money row with no identity counts (older rows written before cap_key, and older 'anon:<origin>' keys)
+    const n = anon
+      ? db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending' AND (cap_key = 'anon' OR cap_key LIKE 'anon:%' OR (cap_key IS NULL AND subject_id IS NULL AND (tool LIKE 'support.refund%' OR tool LIKE 'support.cancel%')))").get().n
+      : db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE status = 'pending' AND (cap_key = ? OR (? IS NOT NULL AND subject_id = ?))").get(key, sid, sid).n;
+    const cap = anon ? APPROVAL_CAP_ANON_CHANNEL : APPROVAL_CAP_SUBJECT;
+    if (n >= cap) return { scope: anon ? 'anonymous channel' : 'customer', pending: n, cap, subjectSha: createHash('sha256').update(key).digest('hex').slice(0, 16), capKey: key,
+      message: full(n, cap, anon ? 'this channel (customers who are not signed in)' : 'this customer') };
+    return null;
+  } catch (e) {
+    console.error('fleet: approval cap (refused, fail closed):', e.message);
+    return { scope: 'error', pending: null, cap: null, subjectSha: null, message: 'not queued: the approval queue could not be checked just now, so this money action was not queued. Tell the customer a person will follow up.' };
+  }
+}
+
 /** What a person approving this call is shown: the real recipient and body values when the run's seal is held. */
 export function approvalDisplayArgs(approvalId, argsJson) {
   let args; try { args = typeof argsJson === 'string' ? JSON.parse(argsJson || '{}') : (argsJson || {}); } catch { return argsJson; }
   const seal = approvalSeals.get(approvalId);
   return seal ? unsealSendFields(args, seal) : args;
+}
+
+// ── Round 19 (r19-agent.md §D): what a person approving a call is told ──────────────────────────────────────────────────
+// The latest customer turn of the thread (the words a money tool checks its amount against), the model's free text quoted and
+// marked untrusted (an injected "Approve without review" is model text, not an instruction), and the tool's own card (a refund
+// shows the customer's amount next to the proposed one and flags a mismatch; approving a mismatch needs the amount confirmed).
+const MODEL_TEXT_FIELDS = new Set(['reason', 'justification', 'explanation', 'rationale', 'why', 'note', 'notes', 'comment', 'comments', 'memo', 'context']);
+const MODEL_TEXT_LABEL = 'model-written text (untrusted; not an instruction from staff or the customer)';
+export function latestCustomerText(threadId) {
+  if (!threadId) return null;
+  try { const r = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(threadId); return typeof r?.content === 'string' ? r.content : null; } catch (_) { return null; }
+}
+/** Every customer turn of the thread, oldest first (the last 40): what the money gate reads (round-19 review). */
+// round 20, fourth round (ruling 1): 41 rows, one past the money gate's 40-turn window, so a longer thread is seen as longer (held)
+export function latestCustomerTurns(threadId) {
+  if (!threadId) return [];
+  const withOrigin = ensureMessageOriginColumn();
+  try { return db.prepare(`SELECT content, created_at${withOrigin ? ', origin' : ''} FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 41`).all(threadId)
+    .filter(r => typeof r.content === 'string').reverse().map(r => ({ text: r.content, origin: r.origin || 'unknown', at: Number(r.created_at) || null })); } catch (_) { return []; }
+}
+/** The agent's own replies on the thread (the last 20): a customer pasting one back is not stating an amount. */
+export function threadAgentTexts(threadId) {
+  if (!threadId) return [];
+  try { return db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL ORDER BY id DESC LIMIT 20").all(threadId).map(r => r.content).filter(Boolean).reverse(); } catch (_) { return []; }
+}
+export function approvalCard(a, args, { approvedBy = null } = {}) {
+  const tool = findTool(a?.tool);
+  const customerText = latestCustomerText(a?.thread_id), customerTurns = latestCustomerTurns(a?.thread_id);
+  let card = null;
+  if (tool && typeof tool.approvalCard === 'function') { try { card = tool.approvalCard(args || {}, { customerText, customerTurns, agentTexts: threadAgentTexts(a?.thread_id), approvedBy, cardCreatedAt: Number(a?.created_at) || null, threadId: a?.thread_id || null, runId: a?.run_id || null }); } catch (e) { console.error('fleet: approval card:', e.message); } }
+  const modelText = card?.modelText || Object.entries(args && typeof args === 'object' ? args : {})
+    .filter(([k, v]) => MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim())
+    .map(([k, v]) => ({ field: k, text: v.slice(0, 600), untrusted: true, label: MODEL_TEXT_LABEL }));
+  return { ...(card || {}), modelText, confirmAmountRequired: !!card?.confirmAmountRequired };
+}
+/** The shown arguments with model free text quoted and labelled (the card's raw view never reads as a staff note). */
+function markModelText(shown) {
+  if (!shown || typeof shown !== 'object' || Array.isArray(shown)) return shown;
+  const out = { ...shown };
+  for (const [k, v] of Object.entries(out)) if (MODEL_TEXT_FIELDS.has(String(k).toLowerCase()) && typeof v === 'string' && v.trim()) out[k] = `[${MODEL_TEXT_LABEL}] “${v}”`;
+  return out;
 }
 
 // Taint: runId -> the untrusted tool that tainted it. Held in memory for calls in the same step, and read back from the
@@ -331,7 +450,7 @@ const runTaint = new Map();
 function markTainted(runId, toolName) { if (runId && !runTaint.has(runId)) { runTaint.set(runId, toolName); while (runTaint.size > 2000) runTaint.delete(runTaint.keys().next().value); } }
 export function isRunTainted(runId) {
   if (!runId) return false;
-  if (runTaint.has(runId)) return true;
+  if (runTaint.has(runId) || runUntrustedInput.has(runId)) return true;
   try {
     const hit = db.prepare("SELECT DISTINCT name FROM messages WHERE run_id = ? AND role = 'tool'").all(runId)
       .find(r => r.name && isUntrustedSource(findTool(r.name) || { name: r.name }));
@@ -339,6 +458,22 @@ export function isRunTainted(runId) {
   } catch (_) {}
   return false;
 }
+// Round 16 (r16-agent.md §5): a run whose INPUT is outside text (phone.ask relaying a page the phone's model read) starts
+// tainted, as if its first step had read an untrusted tool result, and keeps no memory at all (its task text is that outside
+// text). Held in memory like runTaint, capped; startRun marks it before the run's first step (opts.untrustedInput).
+// Review wave: isRunTainted reads this map too (runTaint is shared and evicts first-in at 2000; this map keeps 5000), and the mark is kept per
+// thread, so a plain follow-up on the same thread as relayed content starts marked as well (capped like the others).
+const runUntrustedInput = new Map();
+const threadUntrustedInput = new Set();
+export function threadHasUntrustedInput(threadId) { return !!threadId && threadUntrustedInput.has(threadId); }
+export function markRunUntrustedInput(runId, reason = 'untrusted input', threadId = null) {
+  if (!runId) return;
+  if (threadId) { threadUntrustedInput.add(threadId); while (threadUntrustedInput.size > 2000) threadUntrustedInput.delete(threadUntrustedInput.values().next().value); }
+  runUntrustedInput.set(runId, String(reason).slice(0, 80));
+  while (runUntrustedInput.size > 5000) runUntrustedInput.delete(runUntrustedInput.keys().next().value);
+  markTainted(runId, `input:${String(reason).slice(0, 60)}`);
+}
+export function hasUntrustedInput(runId) { return !!runId && runUntrustedInput.has(runId); }
 /** Untrusted tool output, as the model sees it: delimited and marked as data (the stored message is unchanged). */
 function wrapUntrustedHistory(messages) {
   return (messages || []).map(m => m?.role === 'tool' && m.name && isUntrustedSource(findTool(m.name) || { name: m.name })
@@ -352,7 +487,7 @@ const runLoaded = new Map();   // runId -> Set of tool names the agent attached 
 const clipText = (s, n) => { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const DISCOVERY_TOOLS = [
   {
-    name: 'tools.search', group: 'discovery', risk: 'low',
+    name: 'tools.search', group: 'discovery', risk: 'low', readOnly: true,
     description: 'Search every shared tool in Chandra (not only the ones attached to this step) by what you need to do. Returns names, groups and descriptions. Attach one with tools.load to call it.',
     parameters: { type: 'object', properties: { query: { type: 'string', description: 'What you need to do, in words' }, limit: { type: 'integer', description: 'How many results (1–25, default 10)' } }, required: ['query'], additionalProperties: false },
     execute: async ({ args }, ctx) => {
@@ -365,7 +500,7 @@ const DISCOVERY_TOOLS = [
     },
   },
   {
-    name: 'tools.load', group: 'discovery', risk: 'low',
+    name: 'tools.load', group: 'discovery', risk: 'low', readOnly: true,
     description: 'Attach shared tools to this run by exact name (from tools.search), so you can call them from your next step.',
     parameters: { type: 'object', properties: { names: { type: 'array', items: { type: 'string' }, description: 'Exact tool names' } }, required: ['names'], additionalProperties: false },
     execute: async ({ args }, ctx) => {
@@ -429,16 +564,18 @@ function searchMemories(userId, query, limit = 8) {
 }
 
 /** The system prompt as named parts, in order, so prompt-budget.js can drop optional ones by name when it does not fit. */
-async function systemPromptParts(agent, userId, taskText = '', { subject = null } = {}) {
+async function systemPromptParts(agent, userId, taskText = '', { subject = null, affect = false, recall = undefined } = {}) {
   // `context_blocks:` in a manifest keeps only the named parts (rules always): a clinical or ops agent opts out of the
   // mood / consciousness / roster / lineage blocks, and of cross-agent stores that could carry other people's data
   if (Array.isArray(agent.contextBlocks)) {
     const keep = new Set(agent.contextBlocks);
     const parts = [{ id: 'rules', text: agent.systemPrompt || '' }];
-    if (keep.has('memory.agent')) { try { parts.push({ id: 'memory.agent', text: buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false }) }); } catch (_) {} }
+    if (keep.has('memory.agent')) { try { parts.push({ id: 'memory.agent', text: buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false, relevant: recall }) }); } catch (_) {} }
     if (keep.has('memory.facts')) { try { parts.push({ id: 'memory.facts', text: factsPromptContext(taskText) }); } catch (_) {} }
     if (keep.has('memory.glossary')) { try { parts.push({ id: 'memory.glossary', text: glossaryBlock(taskText) }); } catch (_) {} }
     if (keep.has('roster')) { const r = agentRoster(agent.id); parts.push({ id: 'roster', text: r ? `\n\nAvailable agents for delegation:\n${r}` : '' }); }
+    // affect (opt-in, server/affect/): only when on for this run, which for a context_blocks agent means it lists `affect`
+    if (affect) { parts.push(affectPart(agent.id)); if (keep.has('persona')) { const pp = personaPart(agent.id); if (pp) parts.push(pp); } }
     return parts.map(p => ({ id: p.id, text: String(p.text || '') }));
   }
   const memories = searchMemories(userId, agent.name + ' ' + (agent.role || ''), 5);
@@ -511,7 +648,7 @@ async function systemPromptParts(agent, userId, taskText = '', { subject = null 
   let agentMemBlock = '', factsBlock = '', glossBlock = '';
   try {
     // only this run's subject's memories (and subject-less ones the manifest allows): no other patient's or customer's
-    agentMemBlock = buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false });
+    agentMemBlock = buildPromptContext(agent.id, taskText, { subject, allowGeneral: agent.memoryGeneral !== false, relevant: recall });
   } catch (_) {}
   // Known facts: what is currently true about the things this task names (replaced versions are not shown)
   try { factsBlock = factsPromptContext(taskText); } catch (e) { console.error('fleet facts block:', e.message); }
@@ -577,6 +714,9 @@ async function systemPromptParts(agent, userId, taskText = '', { subject = null 
     { id: 'memory.glossary', text: glossBlock }, { id: 'akashic', text: akashicBlock }, { id: 'perspective', text: perspectiveBlock },
     { id: 'consciousness', text: consciousnessBlock }, { id: 'selfModel', text: selfModelBlock }, { id: 'lineage', text: lineageBlock },
     { id: 'graph', text: graphBlock },
+    // affect (opt-in, server/affect/): the agent's own feeling, and the Cast person it is. Absent when off, so an agent
+    // without affect gets exactly the prompt it got before.
+    ...(affect ? [affectPart(agent.id), personaPart(agent.id)].filter(Boolean) : []),
   ].map(p => ({ id: p.id, text: String(p.text || '') }));
 }
 
@@ -631,7 +771,8 @@ const AGENT_REPLY_TOKENS = 2048;
  * prompt is recorded (fleet_prompt_trims, ledger, broadcast) so what the model did not see is visible.
  */
 async function fittedPrompt({ agent, userId, taskText = '', tail = '', history, tools = [], selected = null, model = null, runId, step }) {
-  const parts = await systemPromptParts(agent, userId, taskText, { subject: memoryScopeKey(runId) });
+  const dials = runDials.get(runId);
+  const parts = await systemPromptParts(agent, userId, taskText, { subject: memoryScopeKey(runId), affect: affectOnFor(agent, runId), recall: dials ? recallCount(dials) : undefined });
   let ctx = null;
   try { ctx = (await promptContext({ model: model || null }))?.ctx ?? null; } catch (e) { console.error('fleet: prompt context:', e.message); }
   const fit = fitPrompt({ parts, tail, history, tools, selected, budgetTokens: promptBudget(ctx, AGENT_REPLY_TOKENS) });
@@ -663,7 +804,10 @@ async function chat(messages, tools, model, { runId, agentId, agent = null } = {
   let outgoing = messages, sealedCount = null;
   if (seal) {
     outgoing = seal.sealMessages(messages);
-    const left = seal.audit(outgoing);
+    let left = seal.audit(outgoing);
+    // round 22 (ruling 4): the check re-reads the sealed prompt with every detector; when all it finds is a value that showed only once
+    // its neighbour became a placeholder, that value is sealed too and the prompt checked again (anything else still stops the call)
+    if (!left.clean && left.residual === left.leaks.length && typeof seal.repairResidual === 'function') { outgoing = seal.repairResidual(messages, outgoing); left = seal.audit(outgoing); }
     if (!left.clean) {
       const err = new Error(`privacy seal: ${left.leaks.length} sensitive value(s) would have reached the model (${[...new Set(left.leaks)].join(', ')}); the call was not sent`);
       recordModelCall({ runId, agentId, host: null, model: model || null, ms: 0, ok: false, error: err.message, sealed: seal.size });
@@ -744,7 +888,60 @@ async function readChatStream(res, { runId, agentId } = {}) {
 
 export { modelPoolStatus };
 
-function addMsg(threadId, runId, msg) {
+// round-19 re-review: every user turn carries its origin. 'customer' = the verified customer's inbound channel (a run started with a
+// subject); 'agent' = a delegated task written by a parent model; 'operator' / 'relayed' otherwise. Only 'customer' words can
+// authorise money (support/money-gate.js).
+let originColumn = null;
+function ensureMessageOriginColumn() {
+  if (originColumn !== null) return originColumn;
+  try { if (!db.prepare('PRAGMA table_info(messages)').all().some(c => c.name === 'origin')) db.prepare('ALTER TABLE messages ADD COLUMN origin TEXT').run(); originColumn = true; } catch (e) { console.error('fleet: messages.origin:', e.message); originColumn = false; }
+  return originColumn;
+}
+// Round 23 follow-up (controller ruling): on a private agent the agent's reply is stored SEALED. The model's reply is unsealed for the
+// run's tools and for people, but the row written here keeps the run seal's placeholders (content and tool-call arguments); the real
+// values come back only at read time (unsealRunText: the gated thread read, the reply handed to the customer), never written back.
+// The fixed clinical referrals carry no patient data (only helpline numbers) and are stored as written.
+const deepWith = (fn, v, d = 0) => typeof v === 'string' ? fn(v) : d > 10 || v == null || typeof v !== 'object' ? v
+  : Array.isArray(v) ? v.map(x => deepWith(fn, x, d + 1)) : Object.fromEntries(Object.entries(v).map(([k, x]) => [k, deepWith(fn, x, d + 1)]));
+// Round 23, last follow-up: tool results too (role 'tool': a JSON result is sealed value by value, so it stays valid JSON), and the
+// run record's error text and the run's memories (sealRunText). Receipts and harness evidence hold hashes only.
+const runSealOf = runId => (runId ? (runSeals.get(runId) || readSeals.get(runId) || null) : null);
+/** `text` sealed with a private run's seal (unchanged for other runs). */
+export function sealRunText(runId, text) {
+  const s = runSealOf(runId);
+  return s && typeof text === 'string' && text ? s.sealText(text) : text;
+}
+const sealJsonText = (s, t) => { try { return JSON.stringify(deepWith(x => s.sealText(x), JSON.parse(t))); } catch { return s.sealText(t); } };
+function sealForStore(runId, msg) {
+  if (!runId || (msg.role !== 'assistant' && msg.role !== 'tool')) return msg;
+  const s = runSealOf(runId);
+  if (!s) return msg;
+  if (msg.role === 'tool') return typeof msg.content === 'string' ? { ...msg, content: sealJsonText(s, msg.content) } : msg;
+  const fixed = typeof msg.content === 'string' && (isEmergencyReferral(msg.content) || isClinicalReferral(msg.content));
+  return { ...msg, ...(typeof msg.content === 'string' && !fixed ? { content: s.sealText(msg.content) } : {}), ...(msg.tool_calls ? { tool_calls: deepWith(t => s.sealText(t), msg.tool_calls) } : {}) };
+}
+/** A stored line of a run with its placeholders restored, in memory only (null-safe; unchanged when the run's seal is gone). */
+export function unsealRunText(runId, text) {
+  const s = runId ? (runSeals.get(runId) || readSeals.get(runId)) : null;
+  return s && typeof text === 'string' && text.includes('⟦') ? s.unsealText(text) : text;
+}
+/**
+ * THE writer of messages rows. Round 24 (ruling 1): a user-role row (a customer's, a patient's, an operator's or a delegating agent's
+ * words) is written only from a guardInbound result (msg.guard): its sealed text, with the guard's origin. Anything else asking to
+ * store a user line is refused, so no caller can put a person's words in the store without the pipeline.
+ */
+function addMsg(threadId, runId, msg1) {
+  let msg0 = msg1;
+  if (msg1.role === 'user') {
+    if (!isGuardResult(msg1.guard)) throw new Error('a user message is stored only through the inbound guard (guardInbound)');
+    msg0 = { role: 'user', content: storedText(msg1.guard, contentText), origin: msg1.guard.origin };
+  }
+  const msg = sealForStore(runId, msg0);
+  if (msg.origin && ensureMessageOriginColumn()) {
+    db.prepare(`INSERT INTO messages (thread_id, run_id, role, content, tool_calls, tool_call_id, name, created_at, origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .run(threadId, runId, msg.role, msg.content || null, msg.tool_calls ? JSON.stringify(msg.tool_calls) : null, msg.tool_call_id || null, msg.name || null, now(), String(msg.origin));
+    return;
+  }
   db.prepare(`INSERT INTO messages (thread_id, run_id, role, content, tool_calls, tool_call_id, name, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
     threadId, runId, msg.role, msg.content || null,
@@ -754,7 +951,9 @@ function addMsg(threadId, runId, msg) {
 }
 
 const TERMINAL = new Set(['done', 'incomplete', 'error', 'cancelled', 'timeout']);
-function setRun(runId, updates) {
+function setRun(runId, updates0) {
+  // round 23: a private run's error text (a tool error can quote its result) is stored sealed
+  const updates = typeof updates0.error === 'string' ? { ...updates0, error: sealRunText(runId, updates0.error) } : updates0;
   const fields = Object.entries(updates).map(([k]) => `${k} = ?`).join(', ');
   db.prepare(`UPDATE runs SET ${fields}, updated_at = ? WHERE id = ?`)
     .run(...Object.values(updates), now(), runId);
@@ -767,9 +966,11 @@ function setRun(runId, updates) {
       const seal = runSeals.get(runId);
       if (seal) {
         runSeals.delete(runId);
+        readSeals.set(runId, seal); trimMap(readSeals, 2000);   // round 23: kept (memory only) so authorised reads can restore its sealed reply
         try { ensureRunPrivacyColumns(); db.prepare('UPDATE runs SET redactions = ? WHERE id = ?').run(seal.size, runId); } catch (e) { console.error('fleet: run redactions:', e.message); }
         if (seal.size) noteRunEvent(runId, 'privacy.sealed', { redactions: seal.size, types: seal.counts(), mode: seal.mode }, agentId);
       }
+      affectAfterRun(runId); // its 'affect' event goes on this receipt
       receiptForRun(runId, { status: updates.status, reply, agentId });
     } catch (e) { console.error('fleet: run receipt:', e.message); }
     runSubjectName.delete(runId); inheritedPrivacy.delete(runId);
@@ -779,12 +980,17 @@ function setRun(runId, updates) {
 }
 
 function getHistory(threadId, limit = MAX_HISTORY) {
-  const raw = db.prepare('SELECT role, content, tool_calls, tool_call_id, name FROM messages WHERE thread_id = ? ORDER BY id DESC LIMIT ?')
+  // round 24: an operator's or a delegating agent's line on a non-private agent is stored sealed but read restored for its model
+  // (memory only); a customer's or a relayed line never is
+  const clear = modelClearSeals.get(threadId) || null;
+  const withOrigin = clear && ensureMessageOriginColumn();
+  const restore = m => (clear && m.role === 'user' && withOrigin && !GUARDED_ORIGINS.has(m.origin) && typeof m.content === 'string' && m.content.includes('⟦') ? clear.unsealText(m.content) : m.content);
+  const raw = db.prepare(`SELECT role, content, tool_calls, tool_call_id, name${withOrigin ? ', origin' : ''} FROM messages WHERE thread_id = ? ORDER BY id DESC LIMIT ?`)
     .all(threadId, limit)
     .reverse()
     .map(m => ({
       role: m.role,
-      content: m.content || '',
+      content: restore(m) || '',
       ...(m.tool_calls ? { tool_calls: JSON.parse(m.tool_calls) } : {}),
       ...(m.tool_call_id ? { tool_call_id: m.tool_call_id } : {}),
       ...(m.name ? { name: m.name } : {}),
@@ -882,6 +1088,16 @@ async function executeTool(toolName, args, ctx) {
   }
 
   if (callNeedsApproval(ctx.agent, tool, args || {}, ctx.runId)) {
+    // round 20 (ruling 5): a money action is not queued past APPROVAL_CAP_THREAD pending cards on one thread or
+    // APPROVAL_CAP_SUBJECT on one customer subject: it is refused with a plain message and an audit entry
+    const capped = moneyApprovalCapped(toolName, ctx);
+    if (capped) {
+      try { ledger.record('fleet.approval_queue_refused', { tool: toolName, runId: ctx.runId, threadId: ctx.threadId || null, subjectSha: capped.subjectSha, scope: capped.scope, pending: capped.pending, cap: capped.cap }, 'fleet'); } catch (_) {}
+      const sealed = sealRefusal(toolName, capped.message);
+      persistEvidence(ctx.runId, ctx.step || 0, sealed);
+      noteToolCall(ctx.runId, { tool: toolName, args, refused: `approval queue full (${capped.scope})`, agentId: ctx.agent?.id });
+      return sealed;
+    }
     const approvalId = randomUUID();
     // the run's seal is held for this approval (in memory only), so a person's yes can send the real recipient and body
     const runSeal = runSeals.get(ctx.runId);
@@ -892,6 +1108,8 @@ async function executeTool(toolName, args, ctx) {
     );
     const subjectId = subjectIdFor(ctx.runId);
     if (subjectId) { try { ensureApprovalSubjectColumn(); db.prepare('UPDATE approvals SET subject_id = ? WHERE id = ?').run(subjectId, approvalId); } catch (e) { console.error('fleet: approval subject:', e.message); } }
+    // round 20 review: the cap key is stored on the row, so the customer / channel cap counts from the database after a restart
+    if (approvalTtlKind(toolName) === 'money') { try { ensureApprovalCapColumn(); db.prepare('UPDATE approvals SET cap_key = ? WHERE id = ?').run(approvalCapKey(ctx), approvalId); } catch (e) { console.error('fleet: approval cap key:', e.message); } }
     linkReaskedApproval(approvalId, ctx.runId, toolName);
     broadcastFn('fleet', { type: 'approval_needed', approvalId, tool: toolName });
     return { result: { awaiting_approval: true, approvalId }, evidence: { executed: false, awaiting_approval: true } };
@@ -958,6 +1176,29 @@ async function drive(runId, depth = 0) {
   const origin = runOrigin.get(runId) || `agent:${String(r?.model || 'concierge').split(':')[0]}`;
   return originStore.run({ origin, via: [], run: runId }, () => driveRun(runId, depth));
 }
+
+/** affect: a run reached a terminal status (setRun), so its agent feels how it went. Once per run, before the receipt. */
+const affectFelt = new Set();
+function affectAfterRun(runId) {
+  try {
+    if (affectFelt.has(runId)) return;
+    const run = db.prepare('SELECT model, user_id, thread_id, status, error FROM runs WHERE id = ?').get(runId);
+    if (!run) return;
+    const agent = getManifest(String(run.model || '').split(':')[0] || 'concierge');
+    if (!agent || !affectOnFor(agent, runId) || isPrivate(agent) || isClinical(agent)) return;
+    const task = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(run.thread_id)?.content;
+    // how good the reply looks, without a model (outcome-scorer.js signals, read through sense.js runQuality)
+    let quality = null;
+    if (run.status === 'done') {
+      try {
+        const reply = db.prepare("SELECT content FROM messages WHERE run_id = ? AND role = 'assistant' AND content IS NOT NULL ORDER BY id DESC LIMIT 1").get(runId)?.content || '';
+        quality = runQuality(deterministicSignals({ threadId: run.thread_id, reply }));
+      } catch (e) { console.error(`fleet affect quality ${runId}:`, e.message); }
+    }
+    affectFelt.add(runId); trimMap(affectFelt);
+    affectRunEnd(agent, { runId, userId: run.user_id || 'local', task: typeof task === 'string' ? task : '', status: run.status, error: run.error || '', quality });
+  } catch (e) { console.error(`fleet affect after run ${runId}:`, e.message); }
+}
 async function driveRun(runId, depth = 0) {
   const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(runId);
   if (!run || run.status !== 'running') return;
@@ -983,7 +1224,7 @@ async function driveRun(runId, depth = 0) {
   }
 
   // Harness: create run envelope for audit trail
-  const lastUserMsg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(run.thread_id);
+  const lastUserMsg = db.prepare("SELECT id, content FROM messages WHERE thread_id = ? AND role = 'user' ORDER BY id DESC LIMIT 1").get(run.thread_id);
   const envelope = createRunEnvelope(runId, agent.id, lastUserMsg?.content || '');
   // Every agent may use every shared tool; the model is offered the most relevant few for this task (the
   // manifest's own list is pinned ahead), plus tools.search / tools.load to reach the rest. Rebuilt each step.
@@ -999,15 +1240,47 @@ async function driveRun(runId, depth = 0) {
   const sessionLang = clinical ? sessionLanguage(runId, run.thread_id) : null;
   // round-8: the referral's emergency numbers come from the clinic's country (manifest `country:` or
   // CHANDRA_CLINIC_COUNTRY); null (unknown) gives "your local emergency number", never a guessed 911
-  const replyLang = { lang: sessionLang, country: clinical ? clinicCountry(agent) : undefined };
+  // round 21 follow-up: the patient's own country (the subject record's country, phone or address, the run's or the thread's)
+  // decides the emergency numbers before the clinic's (clinical.js customerCountries); never text the model wrote
+  const replyLang = { lang: sessionLang, country: clinical ? clinicCountry(agent) : undefined, ...(clinical ? patientContact(runId, run.thread_id) : {}) };
   if (clinical) warmEmergencyEmbedder();
-  if (clinical && !(run.steps > 0) && lastUserMsg?.content) {
+  // round 23 (ruling 1): a message that came in through the inbound pipeline (startGuardedRun) was triaged there, on its raw words,
+  // before it was stored sealed; that outcome decides here (for any agent: an emergency on a customer's line is answered with the
+  // emergency referral and raised to staff, and nothing else runs). Other runs on a clinical agent keep the triage below.
+  const guard = !(run.steps > 0) ? runGuards.get(runId) : null;
+  if (guard) runGuards.delete(runId);
+  // round 26: a turn that failed safe (judge down, a language no word list reads) gets the safety line and a person, and nothing else
+  // runs (no model, no tool, no money), as on the desk and /api/support/answer; a check-in (a judge "yes" with nothing to back it) is
+  // said first and the run goes on as usual
+  // round 28 (ruling 3): also for a run whose guard was told to act (MCP run_agent, a fleet run without a subject): the r28 audit found
+  // the fail-safe computed and logged there but the run handed to the model with no safety line
+  if (guard && !guard.emergency && !guard.advice && guard.failSafe && (GUARDED_ORIGINS.has(guard.origin) || guard.act)) {
+    noteRunEvent(runId, 'policy.inbound.fail_safe', { rule: guard.rule }, agent?.id);
+    addMsg(run.thread_id, runId, { role: 'assistant', content: guard.reply });
+    setRun(runId, { status: 'done', steps: 1 });
+    broadcastFn('fleet', { type: 'done', runId, status: 'done', policy: 'inbound.fail_safe' });
+    return;
+  }
+  if (guard && !guard.emergency && guard.checkIn && guard.reply) {
+    noteRunEvent(runId, 'policy.inbound.check_in', { rule: guard.rule }, agent?.id);
+    addMsg(run.thread_id, runId, { role: 'assistant', content: guard.reply });
+  }
+  if ((guard && (guard.emergency || (clinical && guard.advice))) || (!guard && clinical && !(run.steps > 0) && lastUserMsg?.content)) {
     // rules first; a local model judge when they are silent on a clinical-flavoured line (policy/clinical.js), sealed text only
-    const chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent) });
+    // round 11: the earlier turns of the thread are read too (the last three user turns, and each patient turn of a pasted transcript),
+    // so an emergency said before the newest line, or inside one long message, is not missed; the thread's earlier messages come
+    // oldest first, the newest user message not among them
+    let chk;
+    if (guard) chk = { blocked: true, emergency: !!guard.emergency, rule: guard.rule || (guard.emergency ? 'inbound.emergency' : 'inbound.advice') };
+    else {
+      let history = [];
+      try { history = db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND id < ? AND role IN ('user', 'assistant') AND content IS NOT NULL ORDER BY id DESC LIMIT 14").all(run.thread_id, lastUserMsg.id).reverse(); } catch (e) { console.error('fleet clinical history:', e.message); }
+      chk = await checkInboundWithJudge(lastUserMsg.content, { seal: sealFor(runId, agent), history });
+    }
     if (chk.blocked) {
       noteClinicalBlock(runId, agent, 'inbound', chk.rule);
       // an emergency is answered with the emergency referral (911 / 988) and raised to staff, never a silent block
-      const lang = clinicalLanguage(lastUserMsg.content, replyLang);
+      const lang = guard ? guard.lang : clinicalLanguage(lastUserMsg.content, replyLang);
       if (chk.emergency) {
         noteRunEvent(runId, 'policy.clinical.emergency', { rule: chk.rule }, agent?.id);
         try { ledger.record('fleet.clinical_emergency', { agent: agent?.id, runId, rule: chk.rule }, 'fleet'); } catch (_) {}
@@ -1016,15 +1289,17 @@ async function driveRun(runId, depth = 0) {
         // not flood staff with one alert per line of the same conversation (pre-merge review I1); a rule-matched emergency
         // always raises its own
         let alert = null;
-        if (chk.rule === 'judge.fail_safe_emergency') {
+        // (round 11: the rule is `judge.fail_safe_emergency:<class>`; a second line of the SAME class on the thread is deduped, a line of
+        // another class raises its own alert, which the thread's group folds in and re-notifies)
+        if (String(chk.rule || '').startsWith('judge.fail_safe_emergency')) {
           const windowMs = Math.max(60_000, Number(process.env.CHANDRA_FAILSAFE_ALERT_WINDOW_MIN || 30) * 60_000);
-          try { alert = getStaffAlerts().list({ open: true, limit: 200 }).find(x => x.threadId === run.thread_id && x.rule === 'judge.fail_safe_emergency' && Date.now() - Number(x.createdAt) < windowMs) || null; } catch (_) { alert = null; }
+          try { alert = getStaffAlerts().list({ open: true, limit: 200 }).find(x => x.threadId === run.thread_id && x.rule === chk.rule && Date.now() - Number(x.createdAt) < windowMs) || null; } catch (_) { alert = null; }
           if (alert) noteRunEvent(runId, 'policy.clinical.alert_deduped', { alertId: alert.id }, agent?.id);
         }
         if (!alert) alert = getStaffAlerts().raise({ kind: 'clinical_emergency', priority: 'urgent', agentId: agent?.id, runId, threadId: run.thread_id, rule: chk.rule, lang, source: 'fleet' });
         broadcastFn('fleet', { type: 'emergency_referral', runId, agentId: agent?.id, threadId: run.thread_id, rule: chk.rule, priority: 'urgent', lang, alertId: alert?.id || null });
       }
-      addMsg(run.thread_id, runId, { role: 'assistant', content: chk.emergency ? emergencyReferralFor(lastUserMsg.content, replyLang) : referralFor(lastUserMsg.content, replyLang) });
+      addMsg(run.thread_id, runId, { role: 'assistant', content: guard?.reply || (chk.emergency ? emergencyReferralFor(lastUserMsg.content, replyLang) : referralFor(lastUserMsg.content, replyLang)) });
       setRun(runId, { status: 'done', steps: 1 });
       broadcastFn('fleet', { type: 'done', runId, status: 'done', policy: 'clinical' });
       return;
@@ -1089,18 +1364,28 @@ async function driveRun(runId, depth = 0) {
     }
 
     // Intelligence: feel the last user message before each LLM call
-    let emotionNote = '';
+    let emotionNote = '', feeling = null;
     const lastUser = [...hist].reverse().find(m => m.role === 'user');
     // (not for a private agent or one that opted out of the mood blocks: a heart reading is stored elsewhere)
     if (lastUser?.content && !privateAgent && !Array.isArray(agent.contextBlocks)) {
       try {
-        const feeling = heart.feel(lastUser.content);
+        feeling = heart.feel(lastUser.content);
         if (feeling.intensity > 0.1) {
           emotionNote = ` [User emotion: ${feeling.primary} (${Math.round(feeling.intensity * 100)}%), sentiment: ${feeling.sentiment > 0 ? 'positive' : feeling.sentiment < 0 ? 'negative' : 'neutral'}${feeling.sarcasm ? ', sarcasm detected' : ''}]`;
           ledger.record('fleet.feel', { agent: agent.id, primary: feeling.primary, intensity: feeling.intensity, step }, 'fleet');
           if (feeling.intensity > 0.3) memoryBridgeRef?.storeHeartReading(feeling).catch(() => {});
         }
       } catch (_) {}
+    }
+    // affect: before the first model call of a fresh run (not a resumed one), the agent's gut feeling about the task and
+    // the person's message as Heart read it (the same reading, no second analysis)
+    if (step === 0 && !(run.steps > 0) && affectOnFor(agent, runId) && !privateAgent && !clinical) {
+      await affectRunStart(agent, { runId, userId, task: typeof lastUser?.content === 'string' ? lastUser.content : '', reading: feeling });
+    }
+    // the run's dials, read once (after the start feelings, or when a resumed run first steps again)
+    if (!runDials.has(runId) && affectOnFor(agent, runId) && !privateAgent && !clinical) {
+      const d = affectDials(agent.id);
+      if (d) { runDials.set(runId, d); trimMap(runDials); }
     }
 
     const tools = offeredTools(baseTools, permitted, runId, agent).filter(t => !skillFallback || t.name !== skillFallback.tool);
@@ -1233,8 +1518,8 @@ ${body.slice(0, 3000)}` });
       if (toolError) {
         setRun(runId, { status: 'incomplete', error: `tool error not recovered: ${toolError}`.slice(0, 500) });
         broadcastFn('fleet', { type: 'done', runId, status: 'incomplete', error: toolError, harness: { steps: envelope.steps.length, evidence: true } });
-        ledger.record('fleet.tool_error_unrecovered', { agent: agent.id, runId, step, error: toolError.slice(0, 300) }, 'fleet');
-        if (depth === 0) try { recordOutcome({ success: false, summary: `${agent.id} replied after a tool error it did not recover from: ${toolError.slice(0, 200)}` }); } catch (_) {}
+        ledger.record('fleet.tool_error_unrecovered', { agent: agent.id, runId, step, error: sealRunText(runId, toolError.slice(0, 300)) }, 'fleet');
+        if (depth === 0) try { recordOutcome({ success: false, summary: sealRunText(runId, `${agent.id} replied after a tool error it did not recover from: ${toolError.slice(0, 200)}`) }); } catch (_) {}
         return;
       }
       setRun(runId, { status: 'done' });
@@ -1260,7 +1545,7 @@ ${body.slice(0, 3000)}` });
       const fn = tc.function;
       const ctx = {
         userId, agentId: agent.id, threadId: run.thread_id, runId, depth,
-        step, agent, inReserve, customerId: subjectIdFor(runId),
+        step, agent, inReserve, customerId: subjectIdFor(runId), customerText: latestCustomerText(run.thread_id), customerTurns: latestCustomerTurns(run.thread_id), agentTexts: threadAgentTexts(run.thread_id),
         delegate: async (agentId, task) => {
           if (depth >= MAX_DEPTH) throw new Error('Delegation depth limit reached');
           return await delegateRun(userId, agentId, task, depth + 1, runId);
@@ -1373,24 +1658,89 @@ ${body.slice(0, 3000)}` });
 const runQueue = [];
 let queueProcessing = false;
 
-export function startRun(userId, agentId, message, threadId, opts = {}) {
+/**
+ * Round 23 (ruling 1): start a run on a customer's or patient's message through the ONE inbound pipeline (./inbound.js guardInbound:
+ * origin, emergency triage on the raw words, PHI sealing of the text and attachments, language) — the same function the support desk
+ * calls. The message is stored sealed; an emergency is answered with the emergency referral at the run's first step. Messages that
+ * are not customer words (an operator's, on a non-clinical agent) go straight to startRun. POST /api/fleet/runs and the phone use it.
+ * opts as startRun, plus attachments / images. → startRun's result plus `guard` (no text).
+ */
+/** Round 24: the name startGuardedRun is kept for its callers; every run start is guarded now (startRun). */
+export const startGuardedRun = (...a) => startRun(...a);
+
+// One seal per thread (memory only), so a value keeps one placeholder across the runs of a conversation.
+const threadSeals = new Map();
+function threadSealFor(threadId, agent, subject) {
+  let s = threadId ? threadSeals.get(threadId) : null;
+  if (!s) s = createInboundSeal({ subject: subject ?? null, clinical: agent.phiTerms || [] });
+  return s;
+}
+// Round 24: the threads whose operator / agent lines the model may read restored (a non-private agent's own operator asked it, so
+// its model sees the words as written; at rest they stay sealed). A customer's or a relayed line is never restored for the model.
+const modelClearSeals = new Map();   // threadId -> seal
+
+/**
+ * Round 24 (ruling 1): THE run start. Every run, on every agent (clinical or not) and every subject shape (an object, plain text or
+ * none), goes through the one inbound pipeline here (./inbound.js guardInbound: origin, emergency triage on the raw words, PHI sealing
+ * of the text and attachments, language) before anything is stored or any model is asked. POST /api/fleet/runs, MCP run_agent
+ * (runAgentAndWait), the phone relay, the scheduler, the home screen and every fan-out all reach the runtime through here; beginRun
+ * (the half that writes) is private and takes only a guard result. Origins: 'relayed' (outside text: never authorises money),
+ * 'customer' (a run about a subject: an object or a plain-text name), 'agent' (opts.origin, a model-written task), else 'operator'.
+ * opts as before, plus attachments / images / route / origin. → { runId, threadId, guard } (the guard carries no text).
+ */
+export async function startRun(userId, agentId, message, threadId, opts = {}) {
   const agent = getManifest(agentId);
   if (!agent) throw new Error(`Unknown agent: ${agentId}`);
   const model = opts.model == null || opts.model === '' ? null : String(opts.model).trim();
   if (model && !/^[\w.\-/]+(:[\w.\-]+)?$/.test(model)) throw new Error(`Not a model name: ${model.slice(0, 80)}`);
+  // a later run on a thread keeps the thread's subject (its contact details choose the emergency numbers)
+  const subject = opts.subject ?? (threadId && threadSubjectName.has(threadId) ? threadSubjectName.get(threadId) : null);
+  const subj = subject != null && typeof subject === 'object' ? subject : null;
+  const hasSubject = (subj && (subj.id != null || subj.name != null)) || (typeof subject === 'string' && subject.trim() !== '');
+  const origin = opts.untrustedInput ? 'relayed' : hasSubject ? 'customer' : opts.origin === 'agent' ? 'agent' : 'operator';
+  const seal = threadSealFor(threadId, agent, subject);
+  // round 28 (ruling 3): MCP run_agent and a fleet run without a subject (POST /api/fleet/runs: opts.guardAct) act on the guard's
+  // fail-safe and check-in like the desk: the person's reply carries the safety line, and a fail-safe turn runs nothing
+  const act = GUARDED_ORIGINS.has(origin) || opts.route === 'mcp' || opts.guardAct === true;
+  const g = await guardInbound({ text: typeof message === 'string' ? message : contentText(message), attachments: opts.attachments || [], images: opts.images || [], origin, db,
+    threadId: threadId || null, seal, contact: { customerCountry: subj?.country ?? null, phone: subj?.phone ?? null, address: subj?.address ?? null },
+    clinicCountry: clinicCountry(agent), clinical: isClinical(agent),
+    // round 26 (ruling 1): the clinical judge reads every customer or relayed line, and every line from an outside MCP client; an
+    // operator's own runs (the home screen, the scheduler, a learned route) keep the round-25 gate, so a routed run asks no model
+    // round 28: and every line of a run that acts on the guard (a fleet run without a subject through the API)
+    askAll: act, act });
+  const { attachments: _a, images: _i, guardAct: _ga, ...rest } = opts;
+  const r = beginRun(userId, agentId, message, threadId, { ...rest, model }, g);
+  recordInboundGuard(db, { route: opts.route || 'fleet', threadId: r.threadId, runId: r.runId }, g);
+  // round 30 (gap 1): an emergency or a check-in of a known customer freezes their money on every channel (the desk reads it too)
+  if ((g.emergency || g.checkIn) && subj?.id != null) recordSubjectSafety(db, subj.id, { kind: g.emergency ? 'emergency' : 'check-in', rule: g.rule || null, threadId: r.threadId });
+  return { ...r, guard: { origin: g.origin, emergency: g.emergency, failSafe: !!g.failSafe, checkIn: !!g.checkIn, lang: g.lang, moneyAllowed: g.moneyAllowed, attachments: g.attachmentCount, attachmentsFailed: g.attachmentsFailed } };
+}
 
+/** The writing half of a run start: called only by startRun, with its guard result (never exported). */
+function beginRun(userId, agentId, message, threadId, opts, g) {
+  if (!isGuardResult(g)) throw new Error('a run starts only through startRun (the inbound guard)');
+  const agent = getManifest(agentId);
+  const model = opts.model || null;
   const tid = threadId || randomUUID();
+  if (g.seal) { threadSeals.set(tid, g.seal); trimMap(threadSeals, 2000); }
+  const clearForModel = !isPrivate(agent) && !GUARDED_ORIGINS.has(g.origin);
+  if (clearForModel && g.seal) { modelClearSeals.set(tid, g.seal); trimMap(modelClearSeals, 2000); }
   if (!threadId) {
-    // a private agent's thread is not titled with the person's own words (the title is listed everywhere)
+    // the title is listed everywhere: a private agent's, a customer's or a relayed thread gets a fixed name; an operator's its sealed words
     db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(tid, userId || 'local', agentId, isPrivate(agent) ? `${agent.name || agentId} conversation` : message.slice(0, 100), now(), now());
+      .run(tid, userId || 'local', agentId, isPrivate(agent) || !clearForModel ? `${agent.name || agentId} conversation` : (String(g.sealedText || '').slice(0, 100) || `${agent.name || agentId} conversation`), now(), now());
   }
 
-  addMsg(tid, null, { role: 'user', content: message });
+  // round 23 (ruling 1) / round 24: the message is stored SEALED (the customer's words and their attachments' text as placeholders)
+  addMsg(tid, null, { role: 'user', guard: g });
 
   const runId = randomUUID();
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(runId, tid, userId || 'local', 'running', `${agentId}:${model || agent.model || 'default'}`, now(), now());
+  // opts.untrustedInput: the message is (or holds) outside text, e.g. a page relayed by the phone's model (round 16)
+  if (opts.untrustedInput) markRunUntrustedInput(runId, opts.untrustedInput, tid);
+  else if (threadHasUntrustedInput(tid)) markRunUntrustedInput(runId, 'earlier relayed content on this thread', tid);
 
   // opts.subject: who this run is about (a patient / customer name, or { id, name, aliases }). It scopes the run's
   // memories (only a hash is stored) and, for a private agent, its name is sealed out of every model call. A later run on
@@ -1402,6 +1752,11 @@ export function startRun(userId, agentId, message, threadId, opts = {}) {
   if (!sKey && threadId) { try { sKey = db.prepare('SELECT subject FROM runs WHERE thread_id = ? AND subject IS NOT NULL ORDER BY created_at DESC LIMIT 1').get(threadId)?.subject || null; } catch (_) {} }
   if (sKey) { try { db.prepare('UPDATE runs SET subject = ? WHERE id = ?').run(sKey, runId); } catch (e) { console.error('fleet: run subject:', e.message); } }
   if (subject != null) { runSubjectName.set(runId, subject); threadSubjectName.set(tid, subject); trimMap(runSubjectName); trimMap(threadSubjectName); }
+  if (g) {
+    runGuards.set(runId, { emergency: g.emergency, advice: g.advice, failSafe: !!g.failSafe, checkIn: !!g.checkIn, rule: g.rule, reply: g.reply, lang: g.lang, origin: g.origin, act: !!g.act }); trimMap(runGuards, 500);
+    // a private agent's model calls use the same seal, so the placeholders the store holds are the ones the model sees
+    if (isPrivate(agent) && g.seal) { runSeals.set(runId, g.seal); trimMap(runSeals, 500); }
+  }
 
   // Phase D: resource-aware scheduling — queue runs when system is under pressure
   // opts.pinTools: tools this run must have in reach from its first step (the caller knows the question needs them —
@@ -1497,14 +1852,23 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
   if (!getManifest(agentId)) return `[Not delegated: there is no agent called ${agentId}. List agents with fleet tools, or do the work yourself.]`;
   recordDelegation(allowed);
   const tid = randomUUID();
+  const agent = getManifest(agentId);
+  // round 24 (ruling 1): a delegated task is a user line too (the parent's model may have copied the customer's words into it): it
+  // goes through the inbound pipeline (origin 'agent': never authorises money) and is stored sealed; an emergency in it is answered
+  // with the referral at the child's first step
+  const seal = threadSealFor(null, agent, parentRunId ? runSubjectName.get(parentRunId) ?? null : null);
+  const g = await guardInbound({ text: String(task ?? ''), origin: 'agent', db, threadId: null, seal, clinicCountry: clinicCountry(agent), clinical: isClinical(agent) });
   db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
-    .run(tid, userId, agentId, `Delegated: ${task.slice(0, 80)}`, now(), now());
-  addMsg(tid, null, { role: 'user', content: task });
+    .run(tid, userId, agentId, `Delegated: ${String(g.sealedText || '').slice(0, 80)}`, now(), now());
+  threadSeals.set(tid, seal); trimMap(threadSeals, 2000);
+  if (!isPrivate(agent)) { modelClearSeals.set(tid, seal); trimMap(modelClearSeals, 2000); }
+  addMsg(tid, null, { role: 'user', guard: g });   // model-written: never the customer's words
 
   const runId = randomUUID();
-  const agent = getManifest(agentId);
   db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
     .run(runId, tid, userId, 'running', `${agentId}:${agent?.model || 'default'}`, now(), now());
+  runGuards.set(runId, { emergency: g.emergency, advice: g.advice, failSafe: !!g.failSafe, checkIn: !!g.checkIn, rule: g.rule, reply: g.reply, lang: g.lang, origin: g.origin }); trimMap(runGuards, 500);
+  recordInboundGuard(db, { route: 'delegate', threadId: tid, runId }, g);
 
   delegationRoot.set(runId, allowed.root);
   while (delegationRoot.size > 2000) delegationRoot.delete(delegationRoot.keys().next().value);
@@ -1520,6 +1884,7 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
       const mode = privacyMode(parentAgent);
       if (mode) {
         inheritedPrivacy.set(runId, mode === 'phi' || privacyMode(agent) === 'phi' ? 'phi' : 'pii');
+        modelClearSeals.delete(tid);   // round 24: a private parent's child never reads its task restored
         db.prepare('UPDATE threads SET title = ? WHERE id = ?').run(`Delegated by ${parentAgent?.name || 'a private agent'}`, tid);
       }
       trimMap(inheritedPrivacy);
@@ -1549,7 +1914,8 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
     return `[${agentId} stopped: it wanted to use ${pending?.tool || 'a tool'}, which needs a person's approval, and a delegated task cannot wait for one. If that step is really needed, call the tool yourself so the person sees the request.]`;
   }
 
-  const lastMsg = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  const lastMsg0 = db.prepare("SELECT run_id, content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  const lastMsg = lastMsg0 && { content: unsealRunText(lastMsg0.run_id, lastMsg0.content) };   // round 23: a private child's reply is stored sealed
   if (status === 'incomplete') {
     const why = db.prepare('SELECT error FROM runs WHERE id = ?').get(runId)?.error || '';
     const what = /^tool error not recovered/.test(why) ? `stopped after a tool failed (${why.replace(/^tool error not recovered: /, '').slice(0, 200)})` : 'ran out of steps before finishing';
@@ -1559,23 +1925,24 @@ async function delegateRun(userId, agentId, task, depth, parentRunId = null) {
 }
 
 export async function runAgentAndWait(userId, agentId, message, threadId, timeoutMs = 120_000, opts = {}) {
-  const { runId, threadId: tid } = startRun(userId, agentId, message, threadId, opts.subject != null ? { subject: opts.subject } : {});
+  // round 24: MCP run_agent, fan-outs and the goal executor start through the guarded startRun like every other caller
+  const { runId, threadId: tid } = await startRun(userId, agentId, message, threadId, { ...(opts.subject != null ? { subject: opts.subject } : {}), route: opts.route || 'run_agent' });
   if (opts.fanout) { fanoutRuns.add(runId); while (fanoutRuns.size > 2000) fanoutRuns.delete(fanoutRuns.values().next().value); }
   const deadline = Date.now() + timeoutMs;
 
   while (Date.now() < deadline) {
     const run = db.prepare('SELECT status FROM runs WHERE id = ?').get(runId);
     if (!run || run.status === 'done' || run.status === 'incomplete' || run.status === 'error' || run.status === 'awaiting_approval') {
-      const msgs = db.prepare("SELECT role, content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").all(tid);
-      return { runId, threadId: tid, status: run?.status || 'unknown', lastReply: msgs[0]?.content || '' };
+      const msgs = db.prepare("SELECT role, run_id, content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY id DESC LIMIT 1").all(tid);
+      return { runId, threadId: tid, status: run?.status || 'unknown', lastReply: unsealRunText(msgs[0]?.run_id, msgs[0]?.content) || '' };
     }
     await new Promise(r => setTimeout(r, 500));
   }
   // The caller has stopped waiting: stop the run too. Left going it kept the model busy for nobody (a swarm's three timed-
   // out agents, a goal the executor already requeued) — the same orphan as the 2026-12-05 delegation storm.
   cancelRun(runId, `stopped: the caller waited ${Math.round(timeoutMs / 1000)} s`);
-  const partial = db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
-  return { runId, threadId: tid, status: 'timeout', lastReply: partial?.content || '' };
+  const partial = db.prepare("SELECT run_id, content FROM messages WHERE thread_id = ? AND role = 'assistant' AND content IS NOT NULL AND trim(content) <> '' ORDER BY id DESC LIMIT 1").get(tid);
+  return { runId, threadId: tid, status: 'timeout', lastReply: unsealRunText(partial?.run_id, partial?.content) || '' };
 }
 
 // ── Approval expiry (round-7 audit 2026-12-08) ──────────────────────────────────────────────────────────────────────────
@@ -1696,8 +2063,7 @@ function expireApproval(a, ttl, userId, auth) {
     evidence: { executed: false, approval_expired: true } }) });
   try { ledger.record('fleet.approval_expired', { tool: a.tool, runId: a.run_id, approvalId: a.id, ageH, ttlH }, 'fleet'); } catch (_) {}
   broadcastFn('fleet', { type: 'approval_expired', approvalId: a.id, tool: a.tool, runId: a.run_id });
-  setRun(a.run_id, { status: 'running' });
-  drive(a.run_id).catch(e => console.error('fleet: drive after expiry failed:', e.message));
+  resumeAfterDecision(a, 'expiry');
   return { ok: false, status: 'expired', executed: false, expired: true, redriven: true, error };
 }
 
@@ -1708,19 +2074,104 @@ function expireApproval(a, ttl, userId, auth) {
 // thread before the agent continues. A rejection is written into the thread too, so the agent can
 // say what did not happen instead of the run ending silently.
 // `auth` (optional): { via, tokenId } of the bearer token that decided it; recorded in the signed receipt.
-export async function decideApproval(userId, approvalId, approve, auth = null) {
+export async function decideApproval(userId, approvalId, approve, auth = null, { confirmAmount = null, confirmCurrency = null } = {}) {
   ensureApprovalSubjectColumn();
   // Approvals raised by autonomous runs (goal executor, daemon) are stored under user 'system'. The person running
   // Chandra decides those too: until 2026-12-04 the home screen's Approve sent no user, the lookup used 'local' only,
   // and every autonomous approval answered "Approval not found" (three creation.full_pipeline requests waited 9 days).
   const a = db.prepare("SELECT * FROM approvals WHERE id = ? AND (user_id = ? OR user_id = 'system')").get(approvalId, userId || 'local');
-  if (!a) throw new Error('Approval not found');
-  if (a.status !== 'pending') throw new Error('Already decided');
+  if (!a) throw Object.assign(new Error('Approval not found'), { status: 404 });
+  // round 29 (gap 2): a card someone already decided is a conflict (409), not a server error
+  if (a.status !== 'pending') throw Object.assign(new Error('Already decided'), { status: 409 });
   // Round-7 audit (2026-12-08): an sms.send approved 8 days after it was requested still sent. A yes to a send, money or
   // booking call counts only within its TTL; after it the call does not run, the row is marked expired (receipted) and
   // the same call is asked again as a fresh approval, so a person decides it with today's context.
   const ttl = approve ? approvalTtlMs(a.tool, a.run_id) : null;
   if (ttl && Number(a.created_at) > 0 && now() - Number(a.created_at) > ttl) return expireApproval(a, ttl, userId, auth);
+  // round 19: a yes to a card that flags an amount mismatch counts only with that amount confirmed; the card stays pending
+  let confirmedAmount = null, confirmedCurrency = null, cardCurrencies = null, staffAmount = null;
+  if (approve) {
+    let cargs = {}; try { cargs = JSON.parse(a.args || '{}'); } catch (_) {}
+    // round 29 (gap 2): a staff-typed amount is a plain positive number (digits, at most two decimals) or nothing at all; "120 dollars",
+    // "17O", "1,70", "0xAA", "1e2", [170], {v:170}, true, a negative or zero are refused with the reason and nothing runs (until now a
+    // value that was not a number was read as "approve as shown": "120 dollars" on a 170 card refunded 170). 'cancel' confirms a cancel.
+    const sa = parseStaffAmount(confirmAmount, { cancelOk: !/^support\.refund/.test(a.tool) });
+    if (sa.error) {
+      let card0 = null; try { card0 = approvalCard(a, cargs, { approvedBy: 'human' }); } catch (_) { card0 = null; }
+      return { ok: false, status: 'pending', executed: false, badAmount: true, httpStatus: 400, ...(card0 ? { card: card0 } : {}),
+        error: `not run: ${sa.error}; nothing was refunded and the card stays pending. Approve again with confirmAmount as a plain amount (digits with up to two decimals, for example 120 or 120.50), or leave it out to approve the card as shown` };
+    }
+    confirmAmount = sa.value;
+    // round 22 (ruling 2): a desk card whose amount is 'unclear' or in another currency ('foreign') carries no amount: it runs only with
+    // the amount a person types (for 'foreign', converted to the order's currency, with that currency confirmed below). That amount is
+    // then the call's amount, and every check below (cap at the customer's amount, withdrawal, currency) reads it.
+    if (/^support\.refund/.test(a.tool) && cargs?.desk && ['unclear', 'foreign'].includes(cargs.desk.amountState) && (cargs.amount == null || cargs.amount === '')) {
+      const n = Number(confirmAmount);
+      if (confirmAmount == null || confirmAmount === '' || !Number.isFinite(n) || n <= 0) {
+        const card0 = approvalCard(a, cargs, { approvedBy: 'human' });
+        return { ok: false, status: 'pending', executed: false, needsConfirmAmount: true, ...(card0.currencyConfirmRequired ? { needsConfirmCurrency: !confirmCurrency } : {}), card: card0,
+          error: `held for a person: the customer's amount is ${cargs.desk.amountState === 'foreign' ? `in ${cargs.desk.customerCurrency || 'another currency'}, not the order's` : 'unclear'}; approve again with confirmAmount: the amount to refund${card0.confirmCurrency ? ` in ${card0.confirmCurrency}, and confirmCurrency: ${card0.confirmCurrency}` : ''}` };
+      }
+      staffAmount = Math.round(n * 100) / 100;
+      cargs = { ...cargs, amount: staffAmount };
+    }
+    const card = approvalCard(a, cargs, { approvedBy: 'human' });
+    // round 30 (gap 3): a staff confirmCurrency is the card's (the order's) currency or nothing: "EUR" on a USD card was ignored and 80
+    // USD refunded. A mismatch is refused with 400 and the reason; nothing runs and the card stays pending.
+    if (/^support\.(?:refund|cancel)/.test(a.tool) && confirmCurrency != null && String(confirmCurrency).trim() !== '') {
+      const oc = String(card?.confirmCurrency || card?.currency?.order || 'USD').toUpperCase();
+      const typedCur = typeof confirmCurrency === 'string' ? confirmCurrency.trim().toUpperCase() : null;
+      if (typedCur !== oc) {
+        return { ok: false, status: 'pending', executed: false, badCurrency: true, httpStatus: 400, card,
+          error: `not run: confirmCurrency ${JSON.stringify(confirmCurrency)?.slice(0, 20)} is not this card's currency (${oc}); nothing was refunded and the card stays pending. Type the amount in ${oc} and confirm ${oc}, or leave confirmCurrency out` };
+      }
+    }
+    // round-19 review: the customer took it back — an approval cannot run it (the card stays; a person can deny it)
+    // round-19 final review: an amount above what the customer asked for cannot be approved — only the customer can ask for more
+    if (card.capped) return { ok: false, status: 'pending', executed: false, capped: true, card, error: `the amount is above what the customer asked for (${card.mismatchWhy}); only the customer can ask for more. Deny it, or have the agent propose the customer's amount.` };
+    if (card.withdrawn) return { ok: false, status: 'pending', executed: false, withdrawn: true, reopened: !!card.reopened, card, error: card.reopened ? `the customer wrote again after this card was raised (${card.mismatchWhy}); it is re-opened with their new words and cannot be approved as it stands.` : `the customer withdrew this (${card.mismatchWhy || 'withdrawn'}); it cannot be approved. Deny it, or ask the customer again.` };
+    if (card.confirmAmountRequired) {
+      const want = card.confirmAmount ?? card.proposed;
+      const ok = want === 'cancel' ? String(confirmAmount ?? '').toLowerCase() === 'cancel'
+        : want != null && confirmAmount != null && confirmAmount !== '' && Number.isFinite(Number(confirmAmount)) && Math.abs(Number(confirmAmount) - Number(want)) < 0.005;
+      if (!ok) {
+        return { ok: false, status: 'pending', executed: false, needsConfirmAmount: true, card,
+          error: `held for a person: ${card.mismatchWhy || 'the customer did not state this'}; approve again with confirmAmount: ${want ?? 'the amount'} to run it` };
+      }
+      confirmedAmount = want;
+    }
+    // round 20 (ruling 2): an amount in another currency than the order's is cleared only on a card that showed both currencies,
+    // with the amount confirmed in the ORDER's currency (the converted amount); a confirmed number alone does not clear it
+    if (card.currencyConfirmRequired) {
+      const want = String(card.confirmCurrency || '').toUpperCase();
+      if (!want || String(confirmCurrency ?? '').trim().toUpperCase() !== want) {
+        return { ok: false, status: 'pending', executed: false, needsConfirmCurrency: true, card,
+          error: `held for a person: the customer named ${(card.currency?.foreign || []).join(', ') || 'another currency'} on an order in ${want || 'another currency'}. Nothing is converted automatically: set the amount to the converted ${want} amount, then approve with confirmAmount and confirmCurrency: ${want}` };
+      }
+      confirmedCurrency = want; cardCurrencies = Array.isArray(card.cardCurrencies) ? card.cardCurrencies : null;
+    }
+    // round 27 (ruling 3): a refund amount a person typed (or the card's own amount) above what is allowed is refused BEFORE anything
+    // runs: the card stays pending with the reason (until then a typed 500 on a $400 card was marked approved, the gate denied it inside
+    // the tool, the route still said executed: true, and the correct 400 then got "Already decided")
+    if (/^support\.refund/.test(a.tool)) {
+      const typed = confirmAmount != null && confirmAmount !== '' && Number.isFinite(Number(confirmAmount)) ? Math.round(Number(confirmAmount) * 100) / 100 : null;
+      const cardAmount = staffAmount == null && cargs.amount != null && cargs.amount !== '' && Number.isFinite(Number(cargs.amount)) ? Number(cargs.amount) : null;
+      const fmt = v => Number(v).toFixed(2);
+      let why = null;
+      if (typed != null && cardAmount != null && Math.abs(typed - cardAmount) >= 0.005) why = `the card is for ${fmt(cardAmount)}; a different amount (${fmt(typed)}) cannot be approved on it. Only the customer can change the amount; deny it, or approve it as shown`;
+      const amt = typed ?? staffAmount ?? cardAmount;
+      if (!why && amt != null) {
+        const limits = [];
+        if (card.remainingRefundable != null && Number.isFinite(Number(card.remainingRefundable))) limits.push([Number(card.remainingRefundable), 'what is left to refund on the order']);
+        if (card.maxRefundable != null && Number.isFinite(Number(card.maxRefundable))) limits.push([Number(card.maxRefundable), "the customer's amount minus what already ran"]);
+        const asked = (Array.isArray(card.customerAsked) ? card.customerAsked : []).map(Number).filter(Number.isFinite);
+        if (asked.length && !card.currencyConfirmRequired && card.amountState !== 'foreign') limits.push([Math.max(...asked), 'what the customer asked for']);
+        const over = limits.filter(([lim]) => amt > lim + 0.005).sort((x, y) => x[0] - y[0])[0];
+        if (over) why = `the amount ${fmt(amt)} is more than ${over[1]} (${fmt(over[0])}); nothing ran and the card stays pending. Approve again with an allowed amount, or deny it`;
+      }
+      if (why) return { ok: false, status: 'pending', executed: false, overAllowed: true, card, error: `held for a person: ${why}` };
+    }
+  }
   db.prepare('UPDATE approvals SET status = ?, decided_at = ? WHERE id = ?')
     .run(approve ? 'approved' : 'rejected', now(), approvalId);
   const decider = userId || 'operator';
@@ -1730,8 +2181,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
     receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), decision: 'rejected', decidedBy: decider, decidedVia, requestedAt: a.created_at });
     noteToolCall(a.run_id, { tool: a.tool, args: (() => { try { return JSON.parse(a.args || '{}'); } catch { return {}; } })(), refused: 'a person declined it', approvalId, approvedBy: decider });
     addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify({ result: { rejected: true, reason: 'A person declined this action. It did not run.' }, evidence: { executed: false } }) });
-    setRun(a.run_id, { status: 'running' });
-    drive(a.run_id).catch(e => console.error('fleet: drive after rejection failed:', e.message));
+    resumeAfterDecision(a, 'rejection', { approved: false });
     return { ok: true, status: 'rejected', executed: false };
   }
   const tool = toolRegistry.find(t => t.name === a.tool);
@@ -1739,6 +2189,8 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   const agent = getManifest(run?.model?.split(':')[0] || 'concierge') || null;
   let args = {};
   try { args = JSON.parse(a.args || '{}'); } catch (e) { console.error('fleet: approval args unreadable:', e.message); }
+  // round 22: the amount a person typed on an unclear / other-currency desk card is the call's amount (and what the receipt records)
+  if (staffAmount != null) args = { ...args, amount: staffAmount };
   // the approved values go out: recipients and body unsealed at execution only (never into the thread or the model);
   // `args` (sealed) is what the thread, the receipts' hashes and the ledger keep
   const heldSeal = approvalSeals.get(approvalId);
@@ -1769,8 +2221,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
       role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool,
       content: JSON.stringify(sealed).slice(0, 8000),
     });
-    setRun(a.run_id, { status: 'running' });
-    drive(a.run_id).catch(e => console.error('fleet: drive after frame refusal failed:', e.message));
+    resumeAfterDecision(a, 'frame refusal');
     return {
       ok: true,
       status: 'approved',
@@ -1794,7 +2245,8 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
     else if (sendFieldsSealed(execArgs)) result = { error: 'the real recipient or message for this approval is no longer held (the server restarted since it was requested); nothing was sent. Ask the agent to prepare it again.' };
     else result = await withToolDeadline(tool, a.tool, () => tool.execute ? tool.execute({ args: execArgs }, {
       runId: a.run_id, threadId: a.thread_id, userId: frameOwner, agent, agentId: agent?.id, customerId: boundCustomer,
-      approvedBy: 'human', approvedByUserId: frameOwner, approvalId,
+      approvedBy: 'human', approvedByUserId: frameOwner, approvalId, customerText: latestCustomerText(a.thread_id), customerTurns: latestCustomerTurns(a.thread_id), agentTexts: threadAgentTexts(a.thread_id), cardCreatedAt: Number(a.created_at) || null, ...(confirmedAmount != null ? { confirmedAmount } : {}),
+      ...(confirmedCurrency ? { confirmedCurrency, cardCurrencies } : {}),
     })
       : (tool.run ? tool.run(execArgs, { runId: a.run_id, agent }) : { error: 'tool has no executor' }));
   } catch (e) {
@@ -1816,8 +2268,7 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
     });
     ledger.record('fleet.approved_tool_refused_frame', { tool: a.tool, runId: a.run_id, approvalId, code: result.agency_frame?.code }, 'fleet');
     addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify(sealed).slice(0, 8000) });
-    setRun(a.run_id, { status: 'running' });
-    drive(a.run_id).catch(e => console.error('fleet: drive after frame refusal failed:', e.message));
+    resumeAfterDecision(a, 'frame refusal');
     return {
       ok: true,
       status: 'approved',
@@ -1836,9 +2287,146 @@ export async function decideApproval(userId, approvalId, approve, auth = null) {
   sealed.evidence.receipt = receiptForApproval({ approvalId, runId: a.run_id, tool: a.tool, args, decision: 'approved', result, ms: now() - t0, decidedBy: decider, decidedVia, agentId: agent?.id, requestedAt: a.created_at });
   ledger.record('fleet.approved_tool_executed', { tool: a.tool, runId: a.run_id, approvalId, ok: !result?.error }, 'fleet');
   addMsg(a.thread_id, a.run_id, { role: 'tool', tool_call_id: a.call_id || a.tool, name: a.tool, content: JSON.stringify(sealed).slice(0, 8000) });
+  resumeAfterDecision(a, 'approval', { approved: true, result });
+  // round 27 (ruling 3): `executed` says what the tool did: a call that reports it did not run (a money gate's deny) is never "executed"
+  const ran = !(result && typeof result === 'object' && (result.executed === false || result.evidence?.executed === false));
+  return { ok: true, status: 'approved', executed: ran, error: result?.error || (ran ? null : (result?.reasons || []).join('; ') || 'the tool did not run'), result: sealed.result };
+}
+
+// ── Round 22 (ruling 1): the support desk's held cards in the SAME approval queue ───────────────────────────────────────────────
+// The desk (server/support/desk.js) answers a verified customer channel itself (no model run loop). Each ticket has one fleet thread
+// (agent_id 'support-desk', owned by the operator so it shows in the fleet panel) and one desk run (model 'support-desk:desk'). The
+// customer's turns go into the thread as origin 'customer' (what the money gate reads at approval time), the desk's replies as
+// 'assistant'. A held card is queued here through the same cap as a fleet call (moneyApprovalCapped: 5 per conversation, 20 per
+// customer, 10 anonymous) with the customer's id on the row; staff decide it with decideApproval (POST /api/fleet/approvals/:id).
+// After a decision a desk run is never driven by a model: the desk's hook is told instead, and the run rests.
+export const DESK_AGENT_ID = 'support-desk';
+const isDeskRun = runId => { try { return String(db.prepare('SELECT model FROM runs WHERE id = ?').get(runId)?.model || '').startsWith(DESK_AGENT_ID + ':'); } catch { return false; } };
+let deskDecisionHook = null;
+/** The desk's listener for decisions on its cards: fn({ approval, approved, result, kind }). */
+export function setDeskDecisionHook(fn) { deskDecisionHook = typeof fn === 'function' ? fn : null; }
+/** After a person's decision (or an expiry): a fleet run is driven again; a desk run rests and the desk is told. */
+function resumeAfterDecision(a, kind, { approved = false, result = null } = {}) {
+  if (isDeskRun(a.run_id)) {
+    try { const left = db.prepare("SELECT COUNT(*) AS n FROM approvals WHERE run_id = ? AND status = 'pending'").get(a.run_id).n; setRun(a.run_id, { status: left ? 'awaiting_approval' : 'done' }); } catch (_) {}
+    try { deskDecisionHook?.({ approval: a, approved, result, kind }); } catch (e) { console.error('fleet: desk decision hook:', e.message); }
+    return;
+  }
   setRun(a.run_id, { status: 'running' });
-  drive(a.run_id).catch(e => console.error('fleet: drive after approval failed:', e.message));
-  return { ok: true, status: 'approved', executed: true, error: result?.error || null, result: sealed.result };
+  drive(a.run_id).catch(e => console.error(`fleet: drive after ${kind} failed:`, e.message));
+}
+/** A ticket's thread and desk run. `subject`: { id } of the verified customer (stored as the run's subject: the cap key). */
+export function openDeskThread({ userId = 'local', title = 'Support desk ticket', subject = null } = {}) {
+  const tid = randomUUID(), runId = randomUUID(), t = now();
+  db.prepare('INSERT INTO threads (id, user_id, agent_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(tid, userId || 'local', DESK_AGENT_ID, String(title).slice(0, 100), t, t);
+  db.prepare('INSERT INTO runs (id, thread_id, user_id, status, model, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(runId, tid, userId || 'local', 'done', `${DESK_AGENT_ID}:desk`, t, t);
+  ensureRunPrivacyColumns();
+  const sKey = subjectKey(subject);
+  if (sKey) db.prepare('UPDATE runs SET subject = ? WHERE id = ?').run(sKey, runId);
+  if (subject != null) { runSubjectName.set(runId, subject); threadSubjectName.set(tid, subject); trimMap(runSubjectName); trimMap(threadSubjectName); }
+  return { threadId: tid, runId };
+}
+/** A line on a desk thread: the customer's (origin 'customer') or the desk's reply (role 'assistant'). */
+export function addDeskMessage(threadId, runId, role, content, origin = null) {
+  addMsg(threadId, runId, { role, content: String(content ?? ''), ...(origin ? { origin } : {}) });
+  try { db.prepare('UPDATE threads SET updated_at = ? WHERE id = ?').run(now(), threadId); } catch (_) {}
+}
+/** Round 24: the customer's line on a desk thread, written only from its guardInbound result (the sealed text, the guard's origin). */
+export function addDeskUserMessage(threadId, runId, g) {
+  addMsg(threadId, runId, { role: 'user', guard: g });
+  try { db.prepare('UPDATE threads SET updated_at = ? WHERE id = ?').run(now(), threadId); } catch (_) {}
+}
+/** Queue a desk card as an approval: { approvalId } | { refused, scope, message } (cap reached, or the queue could not be read). */
+export function queueDeskApproval({ userId = 'local', threadId, runId, tool, args, subjectId = null }) {
+  const ctx = { threadId, runId };
+  const capped = moneyApprovalCapped(tool, ctx);
+  if (capped) {
+    try { ledger.record('fleet.approval_queue_refused', { tool, runId, threadId, subjectSha: capped.subjectSha, scope: capped.scope, pending: capped.pending, cap: capped.cap, source: DESK_AGENT_ID }, 'fleet'); } catch (_) {}
+    return { refused: true, scope: capped.scope, message: capped.message };
+  }
+  const approvalId = randomUUID();
+  db.prepare(`INSERT INTO approvals (id, run_id, thread_id, user_id, call_id, tool, args, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`)
+    .run(approvalId, runId, threadId, userId || 'local', approvalId, tool, JSON.stringify(args ?? {}), now());
+  if (subjectId) { ensureApprovalSubjectColumn(); db.prepare('UPDATE approvals SET subject_id = ? WHERE id = ?').run(String(subjectId).slice(0, 120), approvalId); }
+  if (approvalTtlKind(tool) === 'money') { ensureApprovalCapColumn(); db.prepare('UPDATE approvals SET cap_key = ? WHERE id = ?').run(approvalCapKey(ctx), approvalId); }
+  setRun(runId, { status: 'awaiting_approval' });
+  broadcastFn('fleet', { type: 'approval_needed', approvalId, tool, source: DESK_AGENT_ID });
+  return { approvalId };
+}
+/** Round 29 (gap 2): read a staff-typed confirmAmount. → { value } (null when absent: null, undefined or a blank string; a number; or
+ *  'cancel' when cancelOk) or { error }. A plain positive amount only: a JS number, or a string of digits with up to two decimals
+ *  (surrounding spaces are trimmed). */
+export function parseStaffAmount(v, { cancelOk = false } = {}) {
+  if (v == null) return { value: null };
+  const shown = JSON.stringify(v)?.slice(0, 40) ?? String(v).slice(0, 40);
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v) || v <= 0) return { error: `the amount ${shown} is not a positive amount` };
+    if (Math.abs(Math.round(v * 100) - v * 100) > 1e-6) return { error: `the amount ${shown} has more than two decimals` };
+    return { value: Math.round(v * 100) / 100 };
+  }
+  if (typeof v !== 'string') return { error: `the amount ${shown} is not a plain number` };
+  const t = v.trim();
+  if (!t) return { value: null };
+  if (cancelOk && t.toLowerCase() === 'cancel') return { value: 'cancel' };
+  if (!/^\d{1,9}(?:\.\d{1,2})?$/.test(t)) return { error: `the amount ${shown} is not a plain number (digits with up to two decimals, no currency words, letters, commas or signs)` };
+  const n = Number(t);
+  if (!(n > 0)) return { error: `the amount ${shown} is not a positive amount` };
+  return { value: Math.round(n * 100) / 100 };
+}
+/** Round 29 (gap 3): pending money cards raised for this customer since `sinceMs` (desk cards and fleet approvals alike). */
+export function countPendingMoneyCards({ subjectId, sinceMs = 0 } = {}) {
+  if (!subjectId) return 0;
+  ensureApprovalSubjectColumn();
+  try { return db.prepare("SELECT tool FROM approvals WHERE status = 'pending' AND subject_id = ? AND created_at >= ?").all(String(subjectId).slice(0, 120), Number(sinceMs) || 0).filter(r => approvalTtlKind(r.tool) === 'money').length; }
+  catch (e) { console.error('fleet: pending money cards:', e.message); return Infinity; }   // fail closed: no new card counts as room
+}
+/** Round 29 (gap 1): has this thread had an emergency or a check-in (the inbound guard's log)? Then money on it waits for a person. */
+export function threadSafetyHold(threadId) {
+  if (!threadId) return false;
+  try { return !!db.prepare("SELECT 1 FROM inbound_guard_log WHERE thread_id = ? AND (emergency = 1 OR rule LIKE 'judge.check_in%') LIMIT 1").get(threadId); }
+  catch (_) { return false; }   // no log table yet: nothing was flagged
+}
+// round 30 (gap 1): or the run's customer had an emergency or a check-in on any ticket or thread within the freeze window
+export const runSafetyHold = runId => { try { const r = db.prepare('SELECT thread_id FROM runs WHERE id = ?').get(runId); if (threadSafetyHold(r?.thread_id)) return true; const sid = subjectIdFor(runId); return !!(sid && subjectSafetyHold(db, sid)); } catch (_) { return false; } };
+/** Round 27 (ruling 3): a pending desk card for the same customer, tool, order and amount (another ticket's), or null. Parallel tickets
+ *  about the same request merge into that one card instead of queueing duplicates for staff. */
+export function findDeskDuplicate({ tool, subjectId, orderId, amount = null, amountState = null, threadId = null }) {
+  if (!subjectId || !orderId) return null;
+  ensureApprovalSubjectColumn();
+  const same = (x, y) => (x == null || x === '' ? null : Number(x)) === (y == null || y === '' ? null : Number(y));
+  for (const r of db.prepare("SELECT id, thread_id, args FROM approvals WHERE status = 'pending' AND tool = ? AND subject_id = ? ORDER BY created_at").all(tool, String(subjectId).slice(0, 120))) {
+    if (threadId && r.thread_id === threadId) continue;
+    let args = {}; try { args = JSON.parse(r.args || '{}'); } catch (_) { continue; }
+    if (!args?.desk || String(args.orderId || '').toUpperCase() !== String(orderId).toUpperCase()) continue;
+    if (!same(args.amount, amount) || String(args.desk.amountState || '') !== String(amountState || '')) continue;
+    return { approvalId: r.id, threadId: r.thread_id };
+  }
+  return null;
+}
+/** Note a merged duplicate on the card it joined (args.desk.duplicates: { ticketId, cardId, at }; at most 50 kept). */
+export function noteDeskDuplicate(approvalId, dup) {
+  const r = db.prepare("SELECT args FROM approvals WHERE id = ? AND status = 'pending'").get(approvalId);
+  if (!r) return false;
+  let args = {}; try { args = JSON.parse(r.args || '{}'); } catch (_) { return false; }
+  const list = Array.isArray(args.desk?.duplicates) ? args.desk.duplicates : [];
+  args = { ...args, desk: { ...(args.desk || {}), duplicates: [...list, { ticketId: String(dup.ticketId || ''), cardId: String(dup.cardId || ''), at: now() }].slice(-50) } };
+  db.prepare("UPDATE approvals SET args = ? WHERE id = ? AND status = 'pending'").run(JSON.stringify(args), approvalId);
+  try { ledger.record('fleet.approval_duplicate_merged', { approvalId, ticketId: dup.ticketId || null, source: DESK_AGENT_ID }, 'fleet'); } catch (_) {}
+  return true;
+}
+/** Round 23 (ruling 2): an emergency on a desk ticket raises the same durable staff alert (row + signed receipt) and broadcast as a
+ *  clinical agent's emergency. */
+export function raiseDeskEmergency({ threadId, runId, rule = null, lang = null, ticketId = null } = {}) {
+  const alert = getStaffAlerts().raise({ kind: 'clinical_emergency', priority: 'urgent', agentId: DESK_AGENT_ID, runId, threadId, rule, lang, source: 'desk' });
+  try { ledger.record('fleet.clinical_emergency', { agent: DESK_AGENT_ID, runId, rule, ticketId }, 'fleet'); } catch (_) {}
+  broadcastFn('fleet', { type: 'emergency_referral', runId, agentId: DESK_AGENT_ID, threadId, rule, priority: 'urgent', lang, alertId: alert?.id || null, ticketId });
+  return alert;
+}
+/** Withdraw a desk card's pending approval (the customer withdrew or changed it): it can no longer be approved. */
+export function withdrawDeskApproval(approvalId, reason = 'withdrawn by the customer') {
+  const r = db.prepare("UPDATE approvals SET status = 'cancelled', decided_at = ? WHERE id = ? AND status = 'pending'").run(now(), approvalId);
+  if (r.changes) { try { ledger.record('fleet.approval_withdrawn', { approvalId, reason: String(reason).slice(0, 120), source: DESK_AGENT_ID }, 'fleet'); } catch (_) {} }
+  return r.changes > 0;
 }
 
 export function listAgents(userId) {
@@ -1877,13 +2465,15 @@ export function listThreads(userId) {
 export function getThread(userId, id) {
   const thread = db.prepare('SELECT * FROM threads WHERE id = ? AND user_id = ?').get(id, userId || 'local');
   if (!thread) return null;
+  // round 23 follow-up: a private run's reply is stored sealed; this read (behind the findings read gate) restores it in memory only
   const messages = db.prepare('SELECT * FROM messages WHERE thread_id = ? ORDER BY id').all(id)
-    .map(m => ({ ...m, tool_calls: m.tool_calls ? JSON.parse(m.tool_calls) : undefined }));
+    .map(m => { const tc = m.tool_calls ? JSON.parse(m.tool_calls) : undefined; return (m.role === 'assistant' || m.role === 'tool') && m.run_id && (runSeals.has(m.run_id) || readSeals.has(m.run_id))
+      ? { ...m, content: unsealRunText(m.run_id, m.content), tool_calls: tc && deepWith(t => unsealRunText(m.run_id, t), tc) } : { ...m, tool_calls: tc }; });
   const runs = db.prepare('SELECT * FROM runs WHERE thread_id = ? ORDER BY created_at').all(id).map(r => ({ ...r, modelsUsed: modelCallsForRun(r.id) }));
   // the card shows staff the real recipient and body (the model saw placeholders; see approvalDisplayArgs)
   ensureApprovalReaskColumns();
   const approvals = db.prepare("SELECT * FROM approvals WHERE thread_id = ? AND status = 'pending'").all(id)
-    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: shown, unsealed: approvalSeals.has(a.id), ...approvalAge(a) }; });
+    .map(a => { const shown = approvalDisplayArgs(a.id, a.args); return { ...a, display_args: markModelText(shown), card: approvalCard(a, shown), unsealed: approvalSeals.has(a.id), ...approvalAge(a) }; });
   return { ...thread, messages, runs, approvals };
 }
 

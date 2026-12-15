@@ -61,7 +61,7 @@ export function createEmailTools() {
       // a person is asked only about a send that can happen: a draft that exists, is unsent and matches the repeated
       // recipients and subject. Anything else goes straight to execute, which refuses and sends nothing — so no approval
       // card ever names a draft that does not exist (an agent invented "draft_12345" before its draft was saved, 2026-12-05)
-      approvalWhen: args => sendable(args), description: 'Send a saved draft. Asks a person first. Give the draft id and repeat its recipients and subject exactly — the approval shows them, and a mismatch is refused.',
+      callGated: true, approvalWhen: args => sendable(args), description: 'Send a saved draft. Asks a person first. Give the draft id and repeat its recipients and subject exactly — the approval shows them, and a mismatch is refused.',
       parameters: { type: 'object', properties: { draftId: str(60, 'The draft id from email.draft'), to: list('The draft\'s recipients, exactly'), subject: str(300, 'The draft\'s subject, exactly') }, required: ['draftId', 'to', 'subject'], additionalProperties: false },
       execute: async ({ args }) => getMail().sendDraft(args.draftId, { expectTo: args.to, expectSubject: args.subject }) },
   ];

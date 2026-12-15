@@ -1,0 +1,6 @@
+fastapi==0.115.0
+sqlalchemy==2.0.35
+flask==3.0.3
+flask-login==0.6.3
+django==5.1.2
+pyjwt==2.9.0

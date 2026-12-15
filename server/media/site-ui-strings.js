@@ -121,3 +121,455 @@ Object.assign(SAMPLE_EXTRA, {
 });
 Object.assign(DATE_LETTERS_EXTRA, { is: ['dd', 'mm', 'áááá'], ms: ['hh', 'bb', 'tttt'], id: ['hh', 'bb', 'tttt'] });
 Object.assign(LOCALE_INFO_EXTRA, { is: ['Íslenska', 'is_IS'], ms: ['Bahasa Melayu', 'ms_MY'], id: ['Bahasa Indonesia', 'id_ID'] });
+
+// Round 11 (2026-12-09): Thai, Polish, Ukrainian and Hindi. The R11 audit's Bangkok clinics (th/en), Kraków medical
+// centre (pl/en/uk) and Kerala retreat (en/hi) showed English menus, buttons and form labels in th, pl, uk and hi
+// (27 [EN] runs per page, "uiNeedsTranslation"). Written by hand for websites like the tables above (th: polite
+// register without sentence-final particles, "คุณ"; pl: second person singular as polish clinic and hotel sites use
+// it, imperative "Wybierz"; uk: "ви" form; hi: "आप" form, with the Latin initialisms CMS and PIN-style words left as
+// Hindi websites write them). UNCERTAIN, have a native speaker read before a client launch:
+//   - th: "นัดหมาย" (appointment) vs "จองคิว"; roomType / fProvider ("แพทย์หรือผู้ให้บริการ"); the zipSameArea sentence;
+//   - pl: "placówka" for clinic (a neutral word; "poradnia" or "przychodnia" read more local to some clinics);
+//     "Poproś o termin wizyty" for "Request an appointment"; "Twój / Ty" versus the more formal "Państwo";
+//   - uk: "Заїзд / Виїзд" for arrival / departure; "Запросити запис на прийом"; "Підвал сторінки" for the footer label;
+//   - hi: "अपॉइंटमेंट" (transliterated, as Indian clinic sites write it) vs "मुलाक़ात"; "पिन कोड" for the postal code;
+//     "क्लिनिक" kept as a loanword; the zipSameArea sentence.
+// Everything is a sample until a person confirms it: the preview notes (SAMPLE_EXTRA) say so in the page's language.
+Object.assign(UI_EXTRA, {
+  th: { skip: 'ข้ามไปยังเนื้อหา', menu: 'เมนู', mainNav: 'การนำทางหลัก', langNav: 'ภาษา', footerNav: 'ส่วนท้ายเว็บไซต์', breadcrumb: 'เส้นทางนำทาง', home: 'หน้าแรก', book: 'จองที่พัก', arrival: 'วันเช็กอิน', departure: 'วันเช็กเอาต์', adults: 'ผู้ใหญ่', children: 'เด็ก', rooms: 'ห้องพัก', roomType: 'ห้องพักหรือห้องสวีต', anyRoom: 'ห้องพักหรือห้องสวีตใดก็ได้', promo: 'รหัสโปรโมชัน (ไม่บังคับ)', search: 'ตรวจสอบห้องว่าง', guests: 'ผู้เข้าพัก', stay: 'การเข้าพักของคุณ', errDates: 'วันเช็กเอาต์ต้องอยู่หลังวันเช็กอิน', errRequired: 'กรุณาเลือกวันเช็กอินและวันเช็กเอาต์', bookingNote: 'คุณจะถูกพาไปยังพันธมิตรการจองที่ปลอดภัยของเราเพื่อเลือกอัตราค่าห้องและยืนยันการจอง หน้านี้ไม่มีการเรียกเก็บเงิน', from: 'เริ่มต้น', perNight: 'ต่อคืน', directions: 'ดูเส้นทาง', openMap: 'เปิดแผนที่', notFound: 'ไม่พบหน้านี้', notFoundText: 'หน้าที่คุณกำลังมองหาถูกย้ายหรือไม่มีอยู่แล้ว', backHome: 'กลับไปหน้าแรก', address: 'ที่อยู่', contact: 'ติดต่อ', follow: 'ติดตามเรา', rights: 'สงวนลิขสิทธิ์', phone: 'โทรศัพท์', email: 'อีเมล', dateHint: 'รูปแบบ: {format}', sleeps: 'รองรับ', size: 'ขนาด',
+    request: 'ขอนัดหมาย', finderFilter: 'กรองคลินิก', byService: 'บริการ', byCity: 'เมือง', allServices: 'ทุกบริการ', allCities: 'ทุกเมือง', finderCount: 'แสดง {n} จาก {total} แห่ง', finderNone: 'ไม่มีคลินิกที่ตรงกับตัวกรองนี้ เลือก “ทั้งหมด” เพื่อดูทุกคลินิก', hours: 'เวลาทำการ', services: 'บริการ', specialties: 'สาขาเฉพาะทาง', languages: 'ภาษา', clinic: 'คลินิก', acceptingNew: 'รับผู้ป่วยรายใหม่', yourDetails: 'ข้อมูลของคุณ', yourVisit: 'การเข้ารับบริการของคุณ', fName: 'ชื่อ-นามสกุล', fEmail: 'อีเมล', fPhone: 'หมายเลขโทรศัพท์', fContactMethod: 'ให้เราติดต่อคุณทางช่องทางใด', contactPhone: 'โทรศัพท์', contactEmail: 'อีเมล', fClinic: 'คลินิก', anyClinic: 'คลินิกใดก็ได้', fProvider: 'แพทย์หรือผู้ให้บริการ', anyProvider: 'ไม่ระบุ', fVisitType: 'ประเภทการเข้ารับบริการ', visitNew: 'ผู้ป่วยใหม่', visitReturning: 'ผู้ป่วยเดิม', fPreferredDate: 'วันที่ต้องการ', fPreferredTime: 'ช่วงเวลาที่ต้องการ', timeAny: 'เวลาใดก็ได้', timeMorning: 'ช่วงเช้า', timeAfternoon: 'ช่วงบ่าย', fReason: 'เหตุผลที่มาพบ (ไม่บังคับ)', reasonHint: 'แจ้งเฉพาะสิ่งที่คุณสะดวกใจที่จะบอก', optional: '(ไม่บังคับ)', noticeTitle: 'ก่อนส่ง', submitRequest: 'ส่งคำขอ', requestNote: 'เราจะติดต่อกลับเพื่อยืนยันเวลา การส่งแบบฟอร์มนี้ไม่ใช่การจองนัดหมาย', privacy: 'ประกาศความเป็นส่วนตัว',
+    property: 'โรงแรม', chooseProperty: 'เลือกโรงแรม', errProperty: 'กรุณาเลือกโรงแรม', zipLabel: 'รหัสไปรษณีย์', zipSort: 'เรียงตามระยะทาง', zipSorted: 'เรียงตามระยะทางจาก {zip} ระยะทางเป็นค่าโดยประมาณ', zipSameArea: 'เรียงตามระยะทางจาก {zip} ระยะทางเป็นค่าโดยประมาณ คลินิกในพื้นที่ไปรษณีย์เดียวกันแยกกันไม่ได้ จึงเรียงตามชื่อ โดยคลินิกที่มีรหัสนี้ตรงทุกหลักอยู่ก่อน', zipUnknown: 'เราไม่รู้จักรหัส {zip} คลินิกแสดงตามลำดับปกติ', distanceAway: 'ห่างประมาณ {d}' },
+  pl: { skip: 'Przejdź do treści', menu: 'Menu', mainNav: 'Nawigacja główna', langNav: 'Język', footerNav: 'Stopka', breadcrumb: 'Ścieżka nawigacji', home: 'Strona główna', book: 'Zarezerwuj pobyt', arrival: 'Przyjazd', departure: 'Wyjazd', adults: 'Dorośli', children: 'Dzieci', rooms: 'Pokoje', roomType: 'Pokój lub apartament', anyRoom: 'Dowolny pokój lub apartament', promo: 'Kod promocyjny (opcjonalnie)', search: 'Sprawdź dostępność', guests: 'Goście', stay: 'Twój pobyt', errDates: 'Data wyjazdu musi być późniejsza niż data przyjazdu.', errRequired: 'Wybierz datę przyjazdu i datę wyjazdu.', bookingNote: 'Przejdziesz do naszego bezpiecznego partnera rezerwacyjnego, aby wybrać stawkę i potwierdzić rezerwację. Na tej stronie nie pobieramy żadnych opłat.', from: 'Od', perNight: 'za noc', directions: 'Wyznacz trasę', openMap: 'Otwórz mapę', notFound: 'Nie znaleziono strony', notFoundText: 'Strona, której szukasz, została przeniesiona lub już nie istnieje.', backHome: 'Wróć na stronę główną', address: 'Adres', contact: 'Kontakt', follow: 'Obserwuj nas', rights: 'Wszelkie prawa zastrzeżone.', phone: 'Telefon', email: 'E-mail', dateHint: 'Format: {format}', sleeps: 'Liczba osób', size: 'Powierzchnia',
+    request: 'Poproś o termin wizyty', finderFilter: 'Filtruj placówki', byService: 'Usługa', byCity: 'Miasto', allServices: 'Wszystkie usługi', allCities: 'Wszystkie miasta', finderCount: 'Wyświetlono {n} z {total}', finderNone: 'Żadna placówka nie pasuje do tych filtrów. Wybierz „Wszystkie”, aby zobaczyć każdą placówkę.', hours: 'Godziny otwarcia', services: 'Usługi', specialties: 'Specjalizacje', languages: 'Języki', clinic: 'Placówka', acceptingNew: 'Przyjmuje nowych pacjentów', yourDetails: 'Twoje dane', yourVisit: 'Twoja wizyta', fName: 'Imię i nazwisko', fEmail: 'E-mail', fPhone: 'Numer telefonu', fContactMethod: 'Jak mamy się z Tobą skontaktować?', contactPhone: 'Telefon', contactEmail: 'E-mail', fClinic: 'Placówka', anyClinic: 'Dowolna placówka', fProvider: 'Lekarz lub specjalista', anyProvider: 'Bez preferencji', fVisitType: 'Rodzaj wizyty', visitNew: 'Nowy pacjent', visitReturning: 'Pacjent powracający', fPreferredDate: 'Preferowana data', fPreferredTime: 'Preferowana pora dnia', timeAny: 'Dowolna pora', timeMorning: 'Rano', timeAfternoon: 'Po południu', fReason: 'Powód wizyty (opcjonalnie)', reasonHint: 'Podaj tylko to, czym chcesz się podzielić.', optional: '(opcjonalnie)', noticeTitle: 'Zanim wyślesz', submitRequest: 'Wyślij zapytanie', requestNote: 'Skontaktujemy się z Tobą, aby potwierdzić termin. Wysłanie tego formularza nie rezerwuje wizyty.', privacy: 'Informacja o prywatności',
+    property: 'Hotel', chooseProperty: 'Wybierz hotel', errProperty: 'Wybierz hotel.', zipLabel: 'Kod pocztowy', zipSort: 'Sortuj według odległości', zipSorted: 'Posortowano według odległości od kodu {zip}. Odległości są przybliżone.', zipSameArea: 'Posortowano według odległości od kodu {zip}. Odległości są przybliżone. Placówek z tego samego rejonu pocztowego nie da się rozróżnić, dlatego są wymienione według nazwy, a placówka z dokładnie tym kodem jest pierwsza.', zipUnknown: 'Nie rozpoznajemy kodu {zip}. Placówki są wyświetlane w zwykłej kolejności.', distanceAway: 'Około {d} stąd' },
+  uk: { skip: 'Перейти до вмісту', menu: 'Меню', mainNav: 'Головна навігація', langNav: 'Мова', footerNav: 'Підвал сторінки', breadcrumb: 'Навігаційний ланцюжок', home: 'Головна', book: 'Забронювати проживання', arrival: 'Заїзд', departure: 'Виїзд', adults: 'Дорослі', children: 'Діти', rooms: 'Номери', roomType: 'Номер або люкс', anyRoom: 'Будь-який номер або люкс', promo: 'Промокод (необов’язково)', search: 'Перевірити наявність', guests: 'Гості', stay: 'Ваше проживання', errDates: 'Дата виїзду має бути пізнішою за дату заїзду.', errRequired: 'Виберіть дату заїзду та дату виїзду.', bookingNote: 'Ви перейдете до нашого захищеного партнера з бронювання, щоб вибрати тариф і підтвердити замовлення. На цій сторінці оплата не стягується.', from: 'Від', perNight: 'за ніч', directions: 'Прокласти маршрут', openMap: 'Відкрити карту', notFound: 'Сторінку не знайдено', notFoundText: 'Сторінку, яку ви шукали, переміщено, або її більше не існує.', backHome: 'Повернутися на головну', address: 'Адреса', contact: 'Контакти', follow: 'Стежте за нами', rights: 'Усі права захищено.', phone: 'Телефон', email: 'Електронна пошта', dateHint: 'Формат: {format}', sleeps: 'Місць', size: 'Площа',
+    request: 'Запросити запис на прийом', finderFilter: 'Фільтрувати клініки', byService: 'Послуга', byCity: 'Місто', allServices: 'Усі послуги', allCities: 'Усі міста', finderCount: 'Показано {n} із {total}', finderNone: 'Жодна клініка не відповідає цим фільтрам. Виберіть «Усі», щоб побачити всі клініки.', hours: 'Години роботи', services: 'Послуги', specialties: 'Спеціальності', languages: 'Мови', clinic: 'Клініка', acceptingNew: 'Приймає нових пацієнтів', yourDetails: 'Ваші дані', yourVisit: 'Ваш візит', fName: 'Повне ім’я', fEmail: 'Електронна пошта', fPhone: 'Номер телефону', fContactMethod: 'Як нам з вами зв’язатися?', contactPhone: 'Телефонний дзвінок', contactEmail: 'Електронна пошта', fClinic: 'Клініка', anyClinic: 'Будь-яка клініка', fProvider: 'Лікар', anyProvider: 'Без різниці', fVisitType: 'Тип візиту', visitNew: 'Новий пацієнт', visitReturning: 'Повторний пацієнт', fPreferredDate: 'Бажана дата', fPreferredTime: 'Бажана пора дня', timeAny: 'Будь-який час', timeMorning: 'Вранці', timeAfternoon: 'Після обіду', fReason: 'Причина візиту (необов’язково)', reasonHint: 'Вказуйте лише те, чим ви готові поділитися.', optional: '(необов’язково)', noticeTitle: 'Перш ніж надіслати', submitRequest: 'Надіслати запит', requestNote: 'Ми зв’яжемося з вами, щоб підтвердити час. Надсилання цієї форми не означає запису на прийом.', privacy: 'Повідомлення про конфіденційність',
+    property: 'Готель', chooseProperty: 'Виберіть готель', errProperty: 'Виберіть готель.', zipLabel: 'Поштовий індекс', zipSort: 'Сортувати за відстанню', zipSorted: 'Відсортовано за відстанню від {zip}. Відстані приблизні.', zipSameArea: 'Відсортовано за відстанню від {zip}. Відстані приблизні. Клініки в одному поштовому районі неможливо розрізнити, тому їх подано за назвою, а клініка з точно таким індексом — першою.', zipUnknown: 'Ми не розпізнаємо індекс {zip}. Клініки показано у звичайному порядку.', distanceAway: 'Приблизно {d} звідси' },
+  hi: { skip: 'सामग्री पर जाएँ', menu: 'मेनू', mainNav: 'मुख्य नेविगेशन', langNav: 'भाषा', footerNav: 'पृष्ठ का निचला भाग', breadcrumb: 'नेविगेशन पथ', home: 'होम', book: 'ठहरने की बुकिंग करें', arrival: 'आगमन', departure: 'प्रस्थान', adults: 'वयस्क', children: 'बच्चे', rooms: 'कमरे', roomType: 'कमरा या सुइट', anyRoom: 'कोई भी कमरा या सुइट', promo: 'प्रोमो कोड (वैकल्पिक)', search: 'उपलब्धता जाँचें', guests: 'मेहमान', stay: 'आपका प्रवास', errDates: 'प्रस्थान की तारीख आगमन की तारीख के बाद की होनी चाहिए।', errRequired: 'कृपया आगमन और प्रस्थान की तारीख चुनें।', bookingNote: 'दर चुनने और पुष्टि करने के लिए आप हमारे सुरक्षित बुकिंग साझेदार के पास जाएँगे। इस पृष्ठ पर कोई भुगतान नहीं लिया जाता।', from: 'शुरुआती दर', perNight: 'प्रति रात', directions: 'रास्ता देखें', openMap: 'मानचित्र खोलें', notFound: 'पृष्ठ नहीं मिला', notFoundText: 'आप जिस पृष्ठ को ढूँढ रहे थे वह हटा दिया गया है या अब मौजूद नहीं है।', backHome: 'होम पृष्ठ पर लौटें', address: 'पता', contact: 'संपर्क', follow: 'हमें फ़ॉलो करें', rights: 'सर्वाधिकार सुरक्षित।', phone: 'फ़ोन', email: 'ईमेल', dateHint: 'प्रारूप: {format}', sleeps: 'क्षमता', size: 'आकार',
+    request: 'अपॉइंटमेंट का अनुरोध करें', finderFilter: 'क्लिनिक फ़िल्टर करें', byService: 'सेवा', byCity: 'शहर', allServices: 'सभी सेवाएँ', allCities: 'सभी शहर', finderCount: '{total} में से {n} दिखाए गए', finderNone: 'इन फ़िल्टर से कोई क्लिनिक मेल नहीं खाता। सभी क्लिनिक देखने के लिए “सभी” चुनें।', hours: 'खुलने का समय', services: 'सेवाएँ', specialties: 'विशेषज्ञता', languages: 'भाषाएँ', clinic: 'क्लिनिक', acceptingNew: 'नए मरीज़ स्वीकार कर रहे हैं', yourDetails: 'आपकी जानकारी', yourVisit: 'आपकी विज़िट', fName: 'पूरा नाम', fEmail: 'ईमेल', fPhone: 'फ़ोन नंबर', fContactMethod: 'हम आपसे कैसे संपर्क करें?', contactPhone: 'फ़ोन कॉल', contactEmail: 'ईमेल', fClinic: 'क्लिनिक', anyClinic: 'कोई भी क्लिनिक', fProvider: 'डॉक्टर या चिकित्सक', anyProvider: 'कोई पसंद नहीं', fVisitType: 'विज़िट का प्रकार', visitNew: 'नए मरीज़', visitReturning: 'पुराने मरीज़', fPreferredDate: 'पसंदीदा तारीख', fPreferredTime: 'दिन का पसंदीदा समय', timeAny: 'कोई भी समय', timeMorning: 'सुबह', timeAfternoon: 'दोपहर', fReason: 'विज़िट का कारण (वैकल्पिक)', reasonHint: 'केवल वही बताएँ जो आप साझा करने में सहज हों।', optional: '(वैकल्पिक)', noticeTitle: 'भेजने से पहले', submitRequest: 'अनुरोध भेजें', requestNote: 'समय की पुष्टि के लिए हम आपसे संपर्क करेंगे। यह फ़ॉर्म भेजने से अपॉइंटमेंट बुक नहीं होता।', privacy: 'गोपनीयता सूचना',
+    property: 'होटल', chooseProperty: 'होटल चुनें', errProperty: 'कृपया एक होटल चुनें।', zipLabel: 'पिन कोड', zipSort: 'दूरी के अनुसार क्रमबद्ध करें', zipSorted: '{zip} से दूरी के अनुसार क्रमबद्ध। दूरियाँ अनुमानित हैं।', zipSameArea: '{zip} से दूरी के अनुसार क्रमबद्ध। दूरियाँ अनुमानित हैं। एक ही डाक क्षेत्र के क्लिनिकों में अंतर नहीं किया जा सकता, इसलिए उन्हें नाम से सूचीबद्ध किया गया है, और ठीक इसी कोड वाला क्लिनिक सबसे पहले है।', zipUnknown: 'हम कोड {zip} को नहीं पहचानते। क्लिनिक सामान्य क्रम में दिखाए गए हैं।', distanceAway: 'लगभग {d} दूर' },
+});
+Object.assign(SAMPLE_EXTRA, {
+  th: { badge: 'ตัวอย่าง', note: 'ไม่ได้มาจากบรีฟของคุณ แสดงเป็นตัวอย่าง: {list} แก้ไขหรือยืนยันแต่ละรายการใน CMS ของเว็บไซต์ก่อนเผยแพร่', page: 'ตัวอย่างก่อนเผยแพร่: ข้อความ {n} รายการในหน้านี้แสดงเป็นภาษา{from} เพราะยังไม่มีข้อความภาษา{lang} โปรดแปลใน CMS ก่อนเผยแพร่', chrome: 'ตัวอย่างก่อนเผยแพร่: เมนู ปุ่ม และป้ายกำกับแบบฟอร์มแสดงเป็นภาษาอังกฤษ จนกว่าจะเพิ่มข้อความส่วนติดต่อผู้ใช้ภาษา{lang}' },
+  pl: { badge: 'Przykład', note: 'Nie pochodzi z Twojego briefu, pokazano jako przykład: {list}. Przed publikacją edytuj lub potwierdź każdy element w CMS witryny.', page: 'Podgląd: liczba tekstów na tej stronie pokazanych w wersji „{from}”: {n}, bo brak jeszcze tekstu w wersji „{lang}”. Przetłumacz je w CMS przed publikacją.', chrome: 'Podgląd: menu, przyciski i etykiety formularzy są po angielsku, dopóki nie zostaną dodane teksty interfejsu w wersji „{lang}”.' },
+  uk: { badge: 'Приклад', note: 'Немає у вашому брифі, показано як приклад: {list}. Перед публікацією відредагуйте або підтвердьте кожен пункт у CMS сайту.', page: 'Попередній перегляд: кількість текстів на цій сторінці, показаних мовою «{from}»: {n}, бо тексту мовою «{lang}» ще немає. Перекладіть їх у CMS перед публікацією.', chrome: 'Попередній перегляд: меню, кнопки й підписи форм показано англійською, доки не додано тексти інтерфейсу мовою «{lang}».' },
+  hi: { badge: 'उदाहरण', note: 'आपके ब्रीफ़ में नहीं है, उदाहरण के रूप में दिखाया गया: {list}। प्रकाशित करने से पहले साइट CMS में हर एक को संपादित या पुष्टि करें।', page: 'पूर्वावलोकन: इस पृष्ठ के {n} पाठ {from} में दिखाए गए हैं क्योंकि {lang} में पाठ अभी उपलब्ध नहीं है। प्रकाशित करने से पहले साइट CMS में उनका अनुवाद करें।', chrome: 'पूर्वावलोकन: {lang} इंटरफ़ेस पाठ जोड़े जाने तक मेनू, बटन और फ़ॉर्म लेबल अंग्रेज़ी में दिखाए जाते हैं।' },
+});
+Object.assign(DATE_LETTERS_EXTRA, { th: ['วว', 'ดด', 'ปปปป'], pl: ['dd', 'mm', 'rrrr'], uk: ['дд', 'мм', 'рррр'], hi: ['दिन', 'माह', 'वर्ष'] });
+Object.assign(LOCALE_INFO_EXTRA, { th: ['ไทย', 'th_TH'], pl: ['Polski', 'pl_PL'], uk: ['Українська', 'uk_UA'], hi: ['हिन्दी', 'hi_IN'] });
+
+// Round 11 (2026-12-09): the short starter labels that sit in every page's header, footer and breadcrumb ("Clinics",
+// "Rooms", "Explore" …) and the two sentences of the consent line and the booking note. The starters in site-spec.js ship
+// in en / fr / es; with no model the other languages showed "[EN] Clinics" in the menu even after their interface table
+// existed (the R11 audit's /vi/ menu: "[EN] Hotel", "[EN] Rooms"). phrase() in site-spec.js now falls back to this table,
+// keyed by the English text of the starter, for th, pl, uk, hi and vi; {vars} are filled as in the starter itself.
+// A language or a string missing here still gets "[EN] …" (never a wrong translation). Body copy is not here: it needs
+// the model or the brief. UNCERTAIN, native-speaker check before a client launch: th "ทีมแพทย์" / "สำรวจ"; pl "Placówki",
+// "Atrakcje"; uk "Дозвілля"; hi "जानें", "चिकित्सक", "अनुभव"; the consent and booking sentences in all four.
+export const LABELS_EXTRA = {
+  'Clinics': { th: 'คลินิก', pl: 'Placówki', uk: 'Клініки', hi: 'क्लिनिक', vi: 'Phòng khám' },
+  'Clinicians': { th: 'ทีมแพทย์', pl: 'Lekarze', uk: 'Лікарі', hi: 'चिकित्सक', vi: 'Bác sĩ' },
+  'Find a clinic': { th: 'ค้นหาคลินิก', pl: 'Znajdź placówkę', uk: 'Знайти клініку', hi: 'क्लिनिक खोजें', vi: 'Tìm phòng khám' },
+  'Our clinicians': { th: 'ทีมแพทย์ของเรา', pl: 'Nasi lekarze', uk: 'Наші лікарі', hi: 'हमारे चिकित्सक', vi: 'Đội ngũ bác sĩ' },
+  'Request an appointment': { th: 'ขอนัดหมาย', pl: 'Poproś o termin wizyty', uk: 'Запросити запис на прийом', hi: 'अपॉइंटमेंट का अनुरोध करें', vi: 'Yêu cầu đặt hẹn' },
+  'Privacy notice': { th: 'ประกาศความเป็นส่วนตัว', pl: 'Informacja o prywatności', uk: 'Повідомлення про конфіденційність', hi: 'गोपनीयता सूचना', vi: 'Thông báo về quyền riêng tư' },
+  'Explore': { th: 'สำรวจ', pl: 'Odkrywaj', uk: 'Дізнайтеся більше', hi: 'जानें', vi: 'Khám phá' },
+  'Care close to home, in {cityList}.': { th: 'การดูแลใกล้บ้านคุณ ที่ {cityList}', pl: 'Opieka blisko domu: {cityList}.', uk: 'Турбота поруч із домом: {cityList}.', hi: 'आपके घर के पास देखभाल: {cityList}।', vi: 'Chăm sóc sức khỏe gần nhà bạn, tại {cityList}.' },
+  'I agree that {brand} may contact me about this request.': { th: 'ฉันยินยอมให้ {brand} ติดต่อฉันเกี่ยวกับคำขอนี้', pl: 'Wyrażam zgodę na kontakt ze strony {brand} w sprawie tego zapytania.', uk: 'Я погоджуюся, що {brand} може зв’язатися зі мною щодо цього запиту.', hi: 'मैं सहमत हूँ कि {brand} इस अनुरोध के बारे में मुझसे संपर्क कर सकता है।', vi: 'Tôi đồng ý để {brand} liên hệ với tôi về yêu cầu này.' },
+  'Hotel': { th: 'โรงแรม', pl: 'Hotel', uk: 'Готель', hi: 'होटल', vi: 'Khách sạn' },
+  'Rooms': { th: 'ห้องพัก', pl: 'Pokoje', uk: 'Номери', hi: 'कमरे', vi: 'Phòng' },
+  'Rooms and suites': { th: 'ห้องพักและห้องสวีต', pl: 'Pokoje i apartamenty', uk: 'Номери та люкси', hi: 'कमरे और सुइट', vi: 'Phòng và suite' },
+  'Experiences': { th: 'ประสบการณ์', pl: 'Atrakcje', uk: 'Дозвілля', hi: 'अनुभव', vi: 'Trải nghiệm' },
+  'Contact': { th: 'ติดต่อ', pl: 'Kontakt', uk: 'Контакти', hi: 'संपर्क', vi: 'Liên hệ' },
+  'Book': { th: 'จอง', pl: 'Rezerwuj', uk: 'Забронювати', hi: 'बुक करें', vi: 'Đặt phòng' },
+  'You will continue to our reservations partner to choose a rate. Nothing is charged on this page.': { th: 'คุณจะไปยังพันธมิตรการจองของเราเพื่อเลือกอัตราค่าห้อง หน้านี้ไม่มีการเรียกเก็บเงิน', pl: 'Przejdziesz do naszego partnera rezerwacyjnego, aby wybrać stawkę. Na tej stronie nic nie jest pobierane.', uk: 'Ви перейдете до нашого партнера з бронювання, щоб вибрати тариф. На цій сторінці нічого не стягується.', hi: 'दर चुनने के लिए आप हमारे बुकिंग साझेदार के पास जाएँगे। इस पृष्ठ पर कुछ भी नहीं लिया जाता।', vi: 'Bạn sẽ được chuyển đến đối tác đặt phòng của chúng tôi để chọn mức giá. Trang này không thu bất kỳ khoản tiền nào.' },
+};
+// the service names of the clinic starter (the finder's service filter and each clinic's service list)
+Object.assign(LABELS_EXTRA, {
+  'Family medicine': { th: 'เวชศาสตร์ครอบครัว', pl: 'Medycyna rodzinna', uk: 'Сімейна медицина', hi: 'पारिवारिक चिकित्सा', vi: 'Y học gia đình' },
+  'Pediatrics': { th: 'กุมารเวชศาสตร์', pl: 'Pediatria', uk: 'Педіатрія', hi: 'बाल रोग', vi: 'Nhi khoa' },
+  'Women’s health': { th: 'สุขภาพสตรี', pl: 'Zdrowie kobiet', uk: 'Жіноче здоров’я', hi: 'महिला स्वास्थ्य', vi: 'Sức khỏe phụ nữ' },
+  'Behavioral health': { th: 'สุขภาพจิตและพฤติกรรม', pl: 'Zdrowie psychiczne', uk: 'Психічне здоров’я', hi: 'मानसिक स्वास्थ्य', vi: 'Sức khỏe tâm thần' },
+  'Vaccinations': { th: 'การฉีดวัคซีน', pl: 'Szczepienia', uk: 'Вакцинація', hi: 'टीकाकरण', vi: 'Tiêm chủng' },
+  'Lab tests': { th: 'การตรวจทางห้องปฏิบัติการ', pl: 'Badania laboratoryjne', uk: 'Лабораторні аналізи', hi: 'प्रयोगशाला जाँच', vi: 'Xét nghiệm' },
+  'Dental care': { th: 'ทันตกรรม', pl: 'Stomatologia', uk: 'Стоматологія', hi: 'दंत चिकित्सा', vi: 'Nha khoa' },
+  'Dermatology': { th: 'โรคผิวหนัง', pl: 'Dermatologia', uk: 'Дерматологія', hi: 'त्वचा रोग', vi: 'Da liễu' },
+});
+
+// Round 17 (2026-12-11): region variants. Every lookup used to cut a tag to its base language ("zh-TW" → "zh"), so the
+// R17 audit's Okinawa zh-TW pages showed Simplified Chinese (跳到主要内容, 预订住宿, 菜单) with nothing flagged. A table is
+// now looked up along localeChain(code): the full tag, then the script or regional table, then the base language — except
+// that a Traditional Chinese request (zh-TW, zh-HK, zh-MO, zh-Hant…) never falls back to zh (Simplified): with no zh-Hant
+// entry the string counts as missing, so the preview marks it and publishing waits. pt-BR reads pt-BR, then pt.
+const TRAD_REGIONS = new Set(['tw', 'hk', 'mo']);
+/** The table keys to try for a locale code, most specific first. */
+export function localeChain(code) {
+  const raw = String(code || ''), parts = raw.split(/[-_]/).filter(Boolean), base = (parts[0] || '').toLowerCase(), sub = parts.slice(1).map(s => s.toLowerCase());
+  const keys = [raw, raw.toLowerCase()];
+  if (base === 'zh') {
+    const hant = isTraditionalChinese(raw);
+    keys.push(hant ? 'zh-Hant' : 'zh-Hans');
+    if (!hant) keys.push('zh');
+  } else if (base === 'pt') keys.push(sub.includes('br') ? 'pt-BR' : 'pt-PT', 'pt');
+  // round 18: Filipino (fil) is the standard form of Tagalog (tl); the tables are written under fil, and either code
+  // reads the other's line (R18: a fil site found no tl table and printed a bare "☎ 117")
+  else if (base === 'fil' || base === 'tl') keys.push(base, base === 'fil' ? 'tl' : 'fil');
+  else keys.push(base);
+  return [...new Set(keys)];
+}
+/** True for a Chinese tag written in Traditional characters (zh-TW, zh-HK, zh-MO, zh-Hant, zh-Hant-*). */
+export function isTraditionalChinese(code) {
+  const parts = String(code || '').toLowerCase().split(/[-_]/).filter(Boolean);
+  if (parts[0] !== 'zh') return false;
+  if (parts.includes('hant')) return true;
+  if (parts.includes('hans')) return false;
+  return parts.slice(1).some(s => TRAD_REGIONS.has(s));
+}
+/** table[key] for the first key of localeChain(code) that has a value, else undefined. */
+export function pickLocale(table, code) {
+  if (!table) return undefined;
+  for (const k of localeChain(code)) if (table[k] != null) return table[k];
+  return undefined;
+}
+// Traditional Chinese (Taiwan usage: 飯店, 預訂, 選單, 郵遞區號, 看診). UNCERTAIN, have a native reader check before a client
+// launch: "專科護理師" for nurse practitioner; HK readers may prefer 酒店 to 飯店.
+Object.assign(UI_EXTRA, {
+  'zh-Hant': { skip: '跳到主要內容', menu: '選單', mainNav: '主要導覽', langNav: '語言', footerNav: '頁尾', breadcrumb: '導覽路徑', home: '首頁', book: '預訂住宿', arrival: '入住日期', departure: '退房日期', adults: '成人', children: '兒童', rooms: '房間數', roomType: '客房或套房', anyRoom: '任何客房或套房', promo: '優惠碼（選填）', search: '查詢空房', guests: '住客', stay: '您的住宿', errDates: '退房日期必須晚於入住日期。', errRequired: '請選擇入住日期和退房日期。', bookingNote: '您將前往我們安全的訂房合作夥伴頁面選擇房價並確認。本頁面不會收取任何費用。', from: '起價', perNight: '每晚', directions: '規劃路線', openMap: '開啟地圖', notFound: '找不到網頁', notFoundText: '您要找的網頁已移動或不存在。', backHome: '返回首頁', address: '地址', contact: '聯絡方式', follow: '追蹤我們', rights: '版權所有。', phone: '電話', email: '電子郵件', dateHint: '格式：{format}', sleeps: '可住人數', size: '面積',
+    request: '預約看診', finderFilter: '篩選診所', byService: '服務', byCity: '城市', allServices: '全部服務', allCities: '全部城市', finderCount: '顯示 {n} 家，共 {total} 家', finderNone: '沒有符合篩選條件的診所。請選擇「全部」查看所有診所。', hours: '營業時間', services: '服務項目', specialties: '專科', languages: '語言', clinic: '診所', acceptingNew: '接受新病患', yourDetails: '您的資料', yourVisit: '您的看診', fName: '姓名', fEmail: '電子郵件', fPhone: '電話號碼', fContactMethod: '您希望我們如何聯絡您？', contactPhone: '電話', contactEmail: '電子郵件', fClinic: '診所', anyClinic: '任何診所', fProvider: '醫護人員', anyProvider: '不指定', fVisitType: '看診類型', visitNew: '初診', visitReturning: '複診', fPreferredDate: '希望日期', fPreferredTime: '希望時段', timeAny: '任何時間', timeMorning: '上午', timeAfternoon: '下午', fReason: '看診原因（選填）', reasonHint: '只需填寫您願意分享的內容。', optional: '（選填）', noticeTitle: '送出前請注意', submitRequest: '送出申請', requestNote: '我們會與您聯絡確認時間。送出此表單並不代表預約成功。', privacy: '隱私權聲明',
+    property: '飯店', chooseProperty: '選擇飯店', errProperty: '請選擇一家飯店。', zipLabel: '郵遞區號', zipSort: '依距離排序', zipSorted: '已依與 {zip} 的距離排序。距離為估計值。', zipSameArea: '已依與 {zip} 的距離排序。距離為估計值。 同一郵遞區內的診所無法區分，因此依名稱排列，郵遞區號完全相同的診所排在最前。', zipUnknown: '無法識別郵遞區號 {zip}。診所依預設順序顯示。', distanceAway: '約 {d}' },
+});
+// Brazilian Portuguese: only the keys whose European wording a Brazilian reader would not use (utente, contactos);
+// every other key reads pt through localeChain.
+Object.assign(UI_EXTRA, {
+  'pt-BR': { contact: 'Contato', acceptingNew: 'Aceita novos pacientes', visitNew: 'Paciente novo', visitReturning: 'Paciente de retorno', requestNote: 'Vamos entrar em contato para confirmar o horário. O envio deste formulário não agenda uma consulta.' },
+});
+Object.assign(SAMPLE_EXTRA, {
+  'zh-Hant': { badge: '範例', note: '並非來自您的簡報，僅作範例：{list}。發布前請在 CMS 中編輯或確認每一項。', page: '預覽：此頁面有 {n} 處文字因尚無{lang}版本而以{from}顯示。發布前請在 CMS 中翻譯。', chrome: '預覽：在加入{lang}介面文字之前，選單、按鈕和表單以英文顯示。' },
+});
+
+// Round 17 review: the distance-sort status when the visitor picked a clinic area ({zip} is the area's name, not a code),
+// so it never speaks of postal codes or postal areas. A locale missing here (a custom spec.ui one) uses zipSorted.
+export const AREA_UI = {
+  en: { areaSorted: 'Sorted by distance from {zip}. Distances are approximate.', areaSame: 'Sorted by distance from {zip}. Distances are approximate. Clinics about the same distance away are listed by name.' },
+  fr: { areaSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', areaSame: 'Triés par distance depuis {zip}. Les distances sont approximatives. Les centres à une distance à peu près égale sont classés par nom.' },
+  es: { areaSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', areaSame: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas. Las clínicas a una distancia parecida se listan por nombre.' },
+  de: { areaSorted: 'Nach Entfernung von {zip} sortiert. Die Entfernungen sind ungefähr.', areaSame: 'Nach Entfernung von {zip} sortiert. Die Entfernungen sind ungefähr. Standorte in etwa gleicher Entfernung stehen nach Namen geordnet.' },
+  it: { areaSorted: 'Ordinati per distanza da {zip}. Le distanze sono approssimative.', areaSame: 'Ordinati per distanza da {zip}. Le distanze sono approssimative. Gli ambulatori a distanza simile sono elencati per nome.' },
+  pt: { areaSorted: 'Ordenadas por distância a partir de {zip}. As distâncias são aproximadas.', areaSame: 'Ordenadas por distância a partir de {zip}. As distâncias são aproximadas. As clínicas a uma distância semelhante aparecem por nome.' },
+  nl: { areaSorted: 'Gesorteerd op afstand vanaf {zip}. Afstanden zijn bij benadering.', areaSame: 'Gesorteerd op afstand vanaf {zip}. Afstanden zijn bij benadering. Locaties op ongeveer dezelfde afstand staan op naam.' },
+  da: { areaSorted: 'Sorteret efter afstand fra {zip}. Afstandene er omtrentlige.', areaSame: 'Sorteret efter afstand fra {zip}. Afstandene er omtrentlige. Klinikker i omtrent samme afstand står efter navn.' },
+  af: { areaSorted: 'Gesorteer volgens afstand vanaf {zip}. Afstande is benaderd.', areaSame: 'Gesorteer volgens afstand vanaf {zip}. Afstande is benaderd. Klinieke op omtrent dieselfde afstand word volgens naam gelys.' },
+  el: { areaSorted: 'Ταξινόμηση κατά απόσταση από {zip}. Οι αποστάσεις είναι κατά προσέγγιση.', areaSame: 'Ταξινόμηση κατά απόσταση από {zip}. Οι αποστάσεις είναι κατά προσέγγιση. Όσα απέχουν περίπου το ίδιο εμφανίζονται κατά όνομα.' },
+  ht: { areaSorted: 'Klase dapre distans depi {zip}. Distans yo apwoksimatif.', areaSame: 'Klase dapre distans depi {zip}. Distans yo apwoksimatif. Klinik ki prèske menm distans yo parèt dapre non.' },
+  vi: { areaSorted: 'Đã sắp xếp theo khoảng cách từ {zip}. Khoảng cách chỉ là ước tính.', areaSame: 'Đã sắp xếp theo khoảng cách từ {zip}. Khoảng cách chỉ là ước tính. Các phòng khám có khoảng cách gần như nhau được xếp theo tên.' },
+  ko: { areaSorted: '{zip}에서 가까운 순으로 정렬했습니다. 거리는 대략적인 값입니다.', areaSame: '{zip}에서 가까운 순으로 정렬했습니다. 거리는 대략적인 값입니다. 거리가 거의 같은 곳은 이름순으로 표시됩니다.' },
+  ja: { areaSorted: '{zip}からの距離順に並べ替えました。距離は概算です。', areaSame: '{zip}からの距離順に並べ替えました。距離は概算です。 ほぼ同じ距離のクリニックは名前順に表示しています。' },
+  zh: { areaSorted: '已按与 {zip} 的距离排序。距离为估算值。', areaSame: '已按与 {zip} 的距离排序。距离为估算值。 距离相近的诊所按名称排列。' },
+  'zh-Hant': { areaSorted: '已依與 {zip} 的距離排序。距離為估計值。', areaSame: '已依與 {zip} 的距離排序。距離為估計值。 距離相近的診所依名稱排列。' },
+  ar: { areaSorted: 'مرتّبة حسب المسافة من {zip}. المسافات تقريبية.', areaSame: 'مرتّبة حسب المسافة من {zip}. المسافات تقريبية. تُعرض العيادات المتقاربة في المسافة حسب الاسم.' },
+  sw: { areaSorted: 'Zimepangwa kwa umbali kutoka {zip}. Umbali ni wa kukadiria.', areaSame: 'Zimepangwa kwa umbali kutoka {zip}. Umbali ni wa kukadiria. Kliniki zilizo umbali karibu sawa zimepangwa kwa jina.' },
+  tr: { areaSorted: '{zip} konumuna uzaklığa göre sıralandı. Mesafeler yaklaşıktır.', areaSame: '{zip} konumuna uzaklığa göre sıralandı. Mesafeler yaklaşıktır. Yaklaşık aynı uzaklıktaki klinikler ada göre sıralanır.' },
+  is: { areaSorted: 'Raðað eftir fjarlægð frá {zip}. Fjarlægðir eru áætlaðar.', areaSame: 'Raðað eftir fjarlægð frá {zip}. Fjarlægðir eru áætlaðar. Stofur í svipaðri fjarlægð eru í stafrófsröð.' },
+  ms: { areaSorted: 'Disusun mengikut jarak dari {zip}. Jarak adalah anggaran.', areaSame: 'Disusun mengikut jarak dari {zip}. Jarak adalah anggaran. Klinik pada jarak yang hampir sama disenaraikan mengikut nama.' },
+  id: { areaSorted: 'Diurutkan menurut jarak dari {zip}. Jarak bersifat perkiraan.', areaSame: 'Diurutkan menurut jarak dari {zip}. Jarak bersifat perkiraan. Klinik dengan jarak yang hampir sama diurutkan menurut nama.' },
+  th: { areaSorted: 'เรียงตามระยะทางจาก {zip} ระยะทางเป็นค่าโดยประมาณ', areaSame: 'เรียงตามระยะทางจาก {zip} ระยะทางเป็นค่าโดยประมาณ คลินิกที่อยู่ห่างใกล้เคียงกันเรียงตามชื่อ' },
+  pl: { areaSorted: 'Posortowano według odległości od: {zip}. Odległości są przybliżone.', areaSame: 'Posortowano według odległości od: {zip}. Odległości są przybliżone. Placówki w podobnej odległości są wymienione według nazwy.' },
+  uk: { areaSorted: 'Відсортовано за відстанню від: {zip}. Відстані приблизні.', areaSame: 'Відсортовано за відстанню від: {zip}. Відстані приблизні. Клініки на приблизно однаковій відстані подано за назвою.' },
+  hi: { areaSorted: '{zip} से दूरी के अनुसार क्रमबद्ध। दूरियाँ अनुमानित हैं।', areaSame: '{zip} से दूरी के अनुसार क्रमबद्ध। दूरियाँ अनुमानित हैं। लगभग समान दूरी वाले क्लिनिक नाम से सूचीबद्ध हैं।' },
+};
+
+// Round 18 (2026-12-11): Georgian, Russian and Filipino. The R18 audit's Tbilisi hotels (ka/ru/en) and Manila clinics
+// (fil/en) showed English menus, buttons and form labels in ka, ru and fil (no table; fil did not read tl either).
+// Written by hand for websites like the tables above (ru: the polite вы-form; fil: po-less but polite second person,
+// keeping the English loanwords Philippine sites use: booking, check-in, appointment, ZIP code). UNCERTAIN, have a
+// native speaker read before a client launch: all of ka and fil.
+Object.assign(UI_EXTRA, {
+  ka: { skip: 'შინაარსზე გადასვლა', menu: 'მენიუ', mainNav: 'მთავარი ნავიგაცია', langNav: 'ენა', footerNav: 'ქვედა კოლონტიტული', breadcrumb: 'ნავიგაციის გზა', home: 'მთავარი', book: 'დაჯავშნა', arrival: 'ჩამოსვლა', departure: 'გამგზავრება', adults: 'მოზრდილები', children: 'ბავშვები', rooms: 'ნომრები', roomType: 'ნომერი ან ლუქსი', anyRoom: 'ნებისმიერი ნომერი ან ლუქსი', promo: 'პრომოკოდი (არასავალდებულო)', search: 'თავისუფალი ნომრების ნახვა', guests: 'სტუმრები', stay: 'თქვენი დასვენება', errDates: 'გამგზავრების თარიღი ჩამოსვლის თარიღის შემდეგ უნდა იყოს.', errRequired: 'გთხოვთ, აირჩიოთ ჩამოსვლისა და გამგზავრების თარიღები.', bookingNote: 'ტარიფის ასარჩევად და დასადასტურებლად გადახვალთ ჩვენი დაცული დაჯავშნის პარტნიორის გვერდზე. ამ გვერდზე თანხა არ ჩამოგეჭრებათ.', from: 'ფასი', perNight: 'ღამეში', directions: 'მარშრუტი', openMap: 'რუკის გახსნა', notFound: 'გვერდი ვერ მოიძებნა', notFoundText: 'გვერდი, რომელსაც ეძებდით, გადატანილია ან აღარ არსებობს.', backHome: 'მთავარ გვერდზე დაბრუნება', address: 'მისამართი', contact: 'კონტაქტი', follow: 'გამოგვყევით', rights: 'ყველა უფლება დაცულია.', phone: 'ტელეფონი', email: 'ელფოსტა', dateHint: 'ფორმატი: {format}', sleeps: 'ადგილები', size: 'ფართობი',
+    request: 'ვიზიტის მოთხოვნა', finderFilter: 'კლინიკების ფილტრი', byService: 'სერვისი', byCity: 'ქალაქი', allServices: 'ყველა სერვისი', allCities: 'ყველა ქალაქი', finderCount: 'ნაჩვენებია: {n} / {total}', finderNone: 'ამ ფილტრებს არცერთი კლინიკა არ შეესაბამება. ყველა კლინიკის სანახავად აირჩიეთ „ყველა“.', hours: 'სამუშაო საათები', services: 'სერვისები', specialties: 'სპეციალობები', languages: 'ენები', clinic: 'კლინიკა', acceptingNew: 'ახალ პაციენტებს იღებს', yourDetails: 'თქვენი მონაცემები', yourVisit: 'თქვენი ვიზიტი', fName: 'სახელი და გვარი', fEmail: 'ელფოსტა', fPhone: 'ტელეფონის ნომერი', fContactMethod: 'როგორ დაგიკავშირდეთ?', contactPhone: 'სატელეფონო ზარი', contactEmail: 'ელფოსტა', fClinic: 'კლინიკა', anyClinic: 'ნებისმიერი კლინიკა', fProvider: 'სპეციალისტი', anyProvider: 'არ აქვს მნიშვნელობა', fVisitType: 'ვიზიტის ტიპი', visitNew: 'ახალი პაციენტი', visitReturning: 'არსებული პაციენტი', fPreferredDate: 'სასურველი თარიღი', fPreferredTime: 'სასურველი დრო', timeAny: 'ნებისმიერ დროს', timeMorning: 'დილით', timeAfternoon: 'ნაშუადღევს', fReason: 'ვიზიტის მიზეზი (არასავალდებულო)', reasonHint: 'დაწერეთ მხოლოდ ის, რისი გაზიარებაც გსურთ.', optional: '(არასავალდებულო)', noticeTitle: 'გაგზავნამდე', submitRequest: 'მოთხოვნის გაგზავნა', requestNote: 'დროის დასადასტურებლად დაგიკავშირდებით. ფორმის გაგზავნა ვიზიტს არ ჯავშნის.', privacy: 'კონფიდენციალურობის შეტყობინება',
+    property: 'სასტუმრო', chooseProperty: 'აირჩიეთ სასტუმრო', errProperty: 'გთხოვთ, აირჩიოთ სასტუმრო.', zipLabel: 'საფოსტო ინდექსი', zipSort: 'მანძილით დალაგება', zipSorted: 'დალაგებულია მანძილით: {zip}. მანძილები მიახლოებითია.', zipSameArea: 'დალაგებულია მანძილით: {zip}. მანძილები მიახლოებითია. ერთი საფოსტო ზონის კლინიკები ერთმანეთისგან ვერ გაირჩევა, ამიტომ სახელით არის დალაგებული, ზუსტად ამ ინდექსის კლინიკა პირველია.', zipUnknown: 'ინდექსი {zip} ჩვენთვის უცნობია. კლინიკები ჩვეულებრივი თანმიმდევრობით არის ნაჩვენები.', distanceAway: 'დაახლოებით {d}' },
+  ru: { skip: 'Перейти к содержимому', menu: 'Меню', mainNav: 'Основное меню', langNav: 'Язык', footerNav: 'Нижний колонтитул', breadcrumb: 'Навигационная цепочка', home: 'Главная', book: 'Забронировать', arrival: 'Заезд', departure: 'Выезд', adults: 'Взрослые', children: 'Дети', rooms: 'Номера', roomType: 'Номер или люкс', anyRoom: 'Любой номер или люкс', promo: 'Промокод (необязательно)', search: 'Проверить наличие', guests: 'Гости', stay: 'Ваше пребывание', errDates: 'Дата выезда должна быть позже даты заезда.', errRequired: 'Выберите даты заезда и выезда.', bookingNote: 'Вы перейдёте к нашему надёжному партнёру по бронированию, чтобы выбрать и подтвердить тариф. На этой странице оплата не взимается.', from: 'От', perNight: 'за ночь', directions: 'Проложить маршрут', openMap: 'Открыть карту', notFound: 'Страница не найдена', notFoundText: 'Страница, которую вы искали, перемещена или больше не существует.', backHome: 'Вернуться на главную', address: 'Адрес', contact: 'Контакты', follow: 'Мы в соцсетях', rights: 'Все права защищены.', phone: 'Телефон', email: 'Эл. почта', dateHint: 'Формат: {format}', sleeps: 'Мест', size: 'Площадь',
+    request: 'Записаться на приём', finderFilter: 'Фильтр клиник', byService: 'Услуга', byCity: 'Город', allServices: 'Все услуги', allCities: 'Все города', finderCount: 'Показано: {n} из {total}', finderNone: 'Ни одна клиника не подходит под эти фильтры. Выберите «Все», чтобы увидеть все клиники.', hours: 'Часы работы', services: 'Услуги', specialties: 'Специализации', languages: 'Языки', clinic: 'Клиника', acceptingNew: 'Принимает новых пациентов', yourDetails: 'Ваши данные', yourVisit: 'Ваш визит', fName: 'Имя и фамилия', fEmail: 'Эл. почта', fPhone: 'Номер телефона', fContactMethod: 'Как с вами связаться?', contactPhone: 'Звонок', contactEmail: 'Эл. почта', fClinic: 'Клиника', anyClinic: 'Любая клиника', fProvider: 'Специалист', anyProvider: 'Без предпочтений', fVisitType: 'Тип визита', visitNew: 'Новый пациент', visitReturning: 'Повторный визит', fPreferredDate: 'Желаемая дата', fPreferredTime: 'Желаемое время', timeAny: 'Любое время', timeMorning: 'Утро', timeAfternoon: 'День', fReason: 'Причина визита (необязательно)', reasonHint: 'Укажите только то, чем готовы поделиться.', optional: '(необязательно)', noticeTitle: 'Перед отправкой', submitRequest: 'Отправить запрос', requestNote: 'Мы свяжемся с вами, чтобы подтвердить время. Отправка формы не означает запись на приём.', privacy: 'Уведомление о конфиденциальности',
+    property: 'Отель', chooseProperty: 'Выберите отель', errProperty: 'Выберите отель.', zipLabel: 'Почтовый индекс', zipSort: 'Сортировать по расстоянию', zipSorted: 'Отсортировано по расстоянию от {zip}. Расстояния приблизительные.', zipSameArea: 'Отсортировано по расстоянию от {zip}. Расстояния приблизительные. Клиники в одной почтовой зоне неразличимы, поэтому они идут по названию, клиника именно с этим индексом — первой.', zipUnknown: 'Индекс {zip} нам неизвестен. Клиники показаны в обычном порядке.', distanceAway: 'Примерно {d}' },
+  fil: { skip: 'Lumaktaw sa nilalaman', menu: 'Menu', mainNav: 'Pangunahing nabigasyon', langNav: 'Wika', footerNav: 'Footer', breadcrumb: 'Breadcrumb', home: 'Home', book: 'Mag-book ng pananatili', arrival: 'Pagdating', departure: 'Pag-alis', adults: 'Matanda', children: 'Bata', rooms: 'Mga kuwarto', roomType: 'Kuwarto o suite', anyRoom: 'Kahit anong kuwarto o suite', promo: 'Promo code (opsyonal)', search: 'Tingnan ang availability', guests: 'Mga bisita', stay: 'Ang iyong pananatili', errDates: 'Dapat ay pagkatapos ng petsa ng pagdating ang petsa ng pag-alis.', errRequired: 'Pumili ng petsa ng pagdating at ng pag-alis.', bookingNote: 'Ililipat ka sa aming secure na reservations partner para pumili at kumpirmahin ang presyo. Walang bayad na kinukuha sa pahinang ito.', from: 'Mula', perNight: 'bawat gabi', directions: 'Kumuha ng direksyon', openMap: 'Buksan ang mapa', notFound: 'Hindi makita ang pahina', notFoundText: 'Nailipat na o wala na ang pahinang hinahanap mo.', backHome: 'Bumalik sa home page', address: 'Address', contact: 'Makipag-ugnayan', follow: 'Sundan kami', rights: 'Nakalaan ang lahat ng karapatan.', phone: 'Telepono', email: 'Email', dateHint: 'Format: {format}', sleeps: 'Kasya', size: 'Laki',
+    request: 'Humiling ng appointment', finderFilter: 'I-filter ang mga klinika', byService: 'Serbisyo', byCity: 'Lungsod', allServices: 'Lahat ng serbisyo', allCities: 'Lahat ng lungsod', finderCount: 'Ipinapakita ang {n} sa {total}', finderNone: 'Walang klinikang tugma sa mga filter na ito. Piliin ang “Lahat” para makita ang bawat klinika.', hours: 'Oras ng bukas', services: 'Mga serbisyo', specialties: 'Mga espesyalidad', languages: 'Mga wika', clinic: 'Klinika', acceptingNew: 'Tumatanggap ng bagong pasyente', yourDetails: 'Ang iyong detalye', yourVisit: 'Ang iyong pagbisita', fName: 'Buong pangalan', fEmail: 'Email', fPhone: 'Numero ng telepono', fContactMethod: 'Paano ka namin kokontakin?', contactPhone: 'Tawag sa telepono', contactEmail: 'Email', fClinic: 'Klinika', anyClinic: 'Kahit anong klinika', fProvider: 'Clinician', anyProvider: 'Walang kagustuhan', fVisitType: 'Uri ng pagbisita', visitNew: 'Bagong pasyente', visitReturning: 'Dating pasyente', fPreferredDate: 'Gustong petsa', fPreferredTime: 'Gustong oras', timeAny: 'Kahit anong oras', timeMorning: 'Umaga', timeAfternoon: 'Hapon', fReason: 'Dahilan ng pagbisita (opsyonal)', reasonHint: 'Ibahagi lamang ang komportable kang ibahagi.', optional: '(opsyonal)', noticeTitle: 'Bago ka magpadala', submitRequest: 'Ipadala ang kahilingan', requestNote: 'Kokontakin ka namin para kumpirmahin ang oras. Hindi pa ito booking ng appointment.', privacy: 'Abiso sa privacy',
+    property: 'Hotel', chooseProperty: 'Pumili ng hotel', errProperty: 'Pumili ng hotel.', zipLabel: 'ZIP o postal code', zipSort: 'Ayusin ayon sa layo', zipSorted: 'Inayos ayon sa layo mula sa {zip}. Tinatayang layo lamang.', zipSameArea: 'Inayos ayon sa layo mula sa {zip}. Hindi mapag-iiba ang mga klinika sa iisang postal area, kaya nakaayos sila ayon sa pangalan, una ang klinikang may eksaktong code na ito. Tinatayang layo lamang.', zipUnknown: 'Hindi namin kilala ang code na {zip}. Nakaayos ang mga klinika sa karaniwang pagkakasunod.', distanceAway: 'Mga {d} ang layo' },
+});
+Object.assign(SAMPLE_EXTRA, {
+  ka: { badge: 'ნიმუში', note: 'თქვენს ბრიფში არ არის, ნაჩვენებია ნიმუშად: {list}. გამოქვეყნებამდე თითოეული შეცვალეთ ან დაადასტურეთ საიტის CMS-ში.', page: 'წინასწარი ნახვა: ამ გვერდზე {n} ტექსტი ნაჩვენებია ენაზე „{from}“, რადგან ტექსტი ენაზე „{lang}“ ჯერ არ არის. გამოქვეყნებამდე თარგმნეთ ისინი CMS-ში.', chrome: 'წინასწარი ნახვა: მენიუ, ღილაკები და ფორმის წარწერები ინგლისურად ჩანს, სანამ ინტერფეისის ტექსტები ენაზე „{lang}“ არ დაემატება.' },
+  ru: { badge: 'Пример', note: 'Нет в вашем брифе, показано как пример: {list}. Перед публикацией отредактируйте или подтвердите каждый пункт в CMS сайта.', page: 'Предпросмотр: текстов на этой странице, показанных на языке «{from}»: {n}, потому что текста на языке «{lang}» ещё нет. Переведите их в CMS перед публикацией.', chrome: 'Предпросмотр: меню, кнопки и подписи форм показаны на английском, пока не добавлены тексты интерфейса на языке «{lang}».' },
+  fil: { badge: 'Halimbawa', note: 'Wala sa iyong brief, ipinapakita bilang halimbawa: {list}. I-edit o kumpirmahin ang bawat isa sa Site CMS bago mag-publish.', page: 'Preview: {n} teksto sa pahinang ito ang ipinapakita sa {from} dahil wala pang tekstong {lang}. Isalin ang mga ito sa Site CMS bago mag-publish.', chrome: 'Preview: nasa Ingles ang menu, mga button at mga label ng form hangga’t hindi naidaragdag ang mga teksto ng interface sa {lang}.' },
+});
+Object.assign(AREA_UI, {
+  ka: { areaSorted: 'დალაგებულია მანძილით: {zip}. მანძილები მიახლოებითია.', areaSame: 'დალაგებულია მანძილით: {zip}. მანძილები მიახლოებითია. დაახლოებით ერთ მანძილზე მდებარე კლინიკები სახელით არის დალაგებული.' },
+  ru: { areaSorted: 'Отсортировано по расстоянию от: {zip}. Расстояния приблизительные.', areaSame: 'Отсортировано по расстоянию от: {zip}. Расстояния приблизительные. Клиники примерно на одном расстоянии идут по названию.' },
+  fil: { areaSorted: 'Inayos ayon sa layo mula sa {zip}. Tinatayang layo lamang.', areaSame: 'Inayos ayon sa layo mula sa {zip}. Tinatayang layo lamang. Nakaayos ayon sa pangalan ang mga klinikang halos magkasinglayo.' },
+});
+Object.assign(DATE_LETTERS_EXTRA, { ka: ['დდ', 'თთ', 'წწწწ'], ru: ['дд', 'мм', 'гггг'], fil: ['dd', 'mm', 'yyyy'] });
+Object.assign(LOCALE_INFO_EXTRA, { ka: ['ქართული', 'ka_GE'], ru: ['Русский', 'ru_RU'], fil: ['Filipino', 'fil_PH'] });
+
+// Round 18: the finder lists a clinic no postal table or coordinates cover after the sortable ones, marked with this
+// (R18: one uncovered clinic in Lviv used to switch distance sort off for the whole network)
+const DISTANCE_UNKNOWN = {
+  de: 'Entfernung unbekannt', it: 'Distanza non disponibile', pt: 'Distância desconhecida', nl: 'Afstand onbekend', da: 'Afstand ukendt', af: 'Afstand onbekend', el: 'Άγνωστη απόσταση', ht: 'Distans pa konnen', vi: 'Không rõ khoảng cách', ko: '거리 정보 없음', ja: '距離不明', zh: '距离未知', 'zh-Hant': '距離未知', ar: 'المسافة غير معروفة', sw: 'Umbali haujulikani', tr: 'Mesafe bilinmiyor', is: 'Fjarlægð óþekkt', ms: 'Jarak tidak diketahui', id: 'Jarak tidak diketahui', th: 'ไม่ทราบระยะทาง', pl: 'Odległość nieznana', uk: 'Відстань невідома', hi: 'दूरी अज्ञात', ka: 'მანძილი უცნობია', ru: 'Расстояние неизвестно', fil: 'Hindi alam ang layo',
+};
+for (const [code, text] of Object.entries(DISTANCE_UNKNOWN)) if (UI_EXTRA[code]) UI_EXTRA[code].distanceUnknown = text;
+
+// ── round 19: Korean particles after a placeholder ───────────────────────────────────────────────────────────────────
+// A Korean particle depends on the word before it: 이/가, 은/는, 을/를, 과/와 follow whether the last syllable ends in a
+// consonant (batchim), and (으)로 takes 으 after any batchim except ㄹ. R19: "Meridian 의원가 … 동의합니다" (the consent
+// label) and "Meridian 의원는", because the starter lines hard-coded 가/는 after {brand}. Korean lines write the
+// conventional pair after a placeholder ("{brand}이(가)", "{brand}은(는)", "{langList}(으)로"), and koParticles picks
+// the right one once the value is filled in. A Latin or digit ending is read the way Korean says it (Meridian → 메리디안,
+// 3 → 삼); an ending it cannot read keeps the written pair, which is itself correct Korean.
+const KO_PAIRS = { '이(가)': ['이', '가'], '가(이)': ['이', '가'], '은(는)': ['은', '는'], '는(은)': ['은', '는'], '을(를)': ['을', '를'], '를(을)': ['을', '를'], '과(와)': ['과', '와'], '와(과)': ['과', '와'], '(으)로': ['으로', '로'], '으로(로)': ['으로', '로'], '이나(나)': ['이나', '나'], '(이)나': ['이나', '나'], '아(야)': ['아', '야'] };
+const KO_PAIR_RE = /([^\s])(이\(가\)|가\(이\)|은\(는\)|는\(은\)|을\(를\)|를\(을\)|과\(와\)|와\(과\)|\(으\)로|으로\(로\)|이나\(나\)|\(이\)나|아\(야\))/gu;
+const KO_DIGIT = { 0: 'ㅇ', 1: 'ㄹ', 2: '', 3: 'ㅁ', 4: '', 5: '', 6: 'ㄱ', 7: 'ㄹ', 8: 'ㄹ', 9: '' };
+const JONG = ['', 'ㄱ', 'ㄲ', 'ㄳ', 'ㄴ', 'ㄵ', 'ㄶ', 'ㄷ', 'ㄹ', 'ㄺ', 'ㄻ', 'ㄼ', 'ㄽ', 'ㄾ', 'ㄿ', 'ㅀ', 'ㅁ', 'ㅂ', 'ㅄ', 'ㅅ', 'ㅆ', 'ㅇ', 'ㅈ', 'ㅊ', 'ㅋ', 'ㅌ', 'ㅍ', 'ㅎ'];
+/** The final consonant (batchim) of the last readable character of s: '' (none), 'ㄹ', 'ㄴ', …, or null (unreadable). */
+export function koFinal(s) {
+  // the last letter or digit run; a Han, Kana, Arabic, Cyrillic … ending is not read (null keeps the written pair)
+  const m = /([\p{L}\p{M}]+|\d+)[^\p{L}\p{M}\d]*$/u.exec(String(s ?? '').normalize('NFC'));
+  if (!m) return null;
+  const x = m[1];
+  if (/^\d+$/.test(x)) {
+    // a number as Korean reads it: 3 → 삼, 10 → 십, 100 → 백, 1000 → 천, 0 → 영
+    if (/^0+$/.test(x)) return 'ㅇ';
+    const zeros = x.length - x.replace(/0+$/, '').length;
+    return zeros === 0 ? KO_DIGIT[x.at(-1)] : zeros === 1 ? 'ㅂ' : zeros === 2 ? 'ㄱ' : 'ㄴ';
+  }
+  const last = x.at(-1);
+  if (/[가-힣]/.test(last)) return JONG[(last.charCodeAt(0) - 0xac00) % 28];
+  const w = x.normalize('NFD').replace(/\p{M}/gu, '');
+  if (!/^[A-Za-z]+$/.test(w)) return null;
+  // an acronym is read letter by letter: only L (엘), M (엠), N (엔) and R (알) end in a consonant
+  if (w.length <= 5 && w === w.toUpperCase() && w.length > 1) return { L: 'ㄹ', R: 'ㄹ', M: 'ㅁ', N: 'ㄴ' }[w.at(-1)] || '';
+  // an English word as Korean writes its final sound: -l → ㄹ (호텔, 몰), -m / -n / -ng → ㅁ ㄴ ㅇ, -p / -b → ㅂ (그룹,
+  // 랩), -k / -ck / -c → ㄱ (클리닉, 파크), -t / -d after one short vowel → ㅅ (넷, 랫); -r after a vowel is silent
+  // (센터), and -s, -x, -z, -ch, -sh, -th, -f, -v, -g, -t after a long vowel or consonant take a vowel (스, 츠, 치, 트)
+  const v = w.toLowerCase();
+  if (/le?$/.test(v)) return 'ㄹ';
+  if (/ng$/.test(v)) return 'ㅇ';
+  if (/m$/.test(v)) return 'ㅁ';
+  if (/n$/.test(v)) return 'ㄴ';
+  if (/(?:p|b)$/.test(v) && !/(?:mb|ph)$/.test(v)) return 'ㅂ';
+  if (/(?:ck|k|c)$/.test(v) && !/(?:ch|sc)$/.test(v)) return 'ㄱ';
+  if (/(?:^|[^aeiou])[aeiou][td]$/.test(v)) return 'ㅅ';
+  return '';
+}
+/** Resolve "이(가)", "은(는)", "을(를)", "과(와)", "(으)로" written after a word into the particle that word takes. */
+export function koParticles(text) {
+  return String(text).replace(KO_PAIR_RE, (all, prev, pair, at, whole) => {
+    const before = whole.slice(0, at + prev.length);
+    const fin = koFinal(before);
+    if (fin == null) return all;
+    const [withBatchim, without] = KO_PAIRS[pair];
+    const has = pair.includes('로') ? fin !== '' && fin !== 'ㄹ' : fin !== '';
+    return prev + (has ? withBatchim : without);
+  });
+}
+
+// ── round 19: the appointment request form's own error messages ──────────────────────────────────────────────────────
+// R19: an empty submit on the Seoul request form showed only the browser's bubble ("Please fill out this field.", in
+// the browser's language), with no aria-invalid and no summary. The page script now writes these, in the page language:
+// errSummary heads the role=alert summary; the others are the per-field messages (tied with aria-describedby).
+// UNCERTAIN, have a native speaker read before a client launch: as for the other round-17/18 tables (sw, th, hi, uk, ka,
+// fil least certain).
+const E = (errSummary, errFieldRequired, errEmail, errPhone, errConsent, errDateMin) => ({ errSummary, errFieldRequired, errEmail, errPhone, errConsent, errDateMin });
+export const FORM_ERRORS = {
+  en: E('Please check these fields:', 'This field is required.', 'Enter an email address like name@example.com.', 'Enter a phone number in digits (spaces, +, ( ) and - are fine).', 'Tick this box to send your request.', 'Choose today or a later date.'),
+  fr: E('Veuillez vérifier ces champs :', 'Ce champ est obligatoire.', 'Saisissez une adresse e-mail du type nom@exemple.fr.', 'Saisissez un numéro de téléphone en chiffres (espaces, +, ( ) et - acceptés).', 'Cochez cette case pour envoyer votre demande.', 'Choisissez la date d’aujourd’hui ou une date ultérieure.'),
+  es: E('Revise estos campos:', 'Este campo es obligatorio.', 'Escriba un correo electrónico como nombre@ejemplo.com.', 'Escriba un número de teléfono con cifras (se admiten espacios, +, ( ) y -).', 'Marque esta casilla para enviar su solicitud.', 'Elija la fecha de hoy o una posterior.'),
+  de: E('Bitte prüfen Sie diese Felder:', 'Dieses Feld ist ein Pflichtfeld.', 'Geben Sie eine E-Mail-Adresse wie name@beispiel.de ein.', 'Geben Sie eine Telefonnummer in Ziffern ein (Leerzeichen, +, ( ) und - sind erlaubt).', 'Setzen Sie dieses Häkchen, um Ihre Anfrage zu senden.', 'Wählen Sie heute oder ein späteres Datum.'),
+  it: E('Controlli questi campi:', 'Questo campo è obbligatorio.', 'Inserisca un indirizzo email come nome@esempio.it.', 'Inserisca un numero di telefono in cifre (sono ammessi spazi, +, ( ) e -).', 'Selezioni questa casella per inviare la richiesta.', 'Scelga la data di oggi o una successiva.'),
+  pt: E('Verifique estes campos:', 'Este campo é obrigatório.', 'Introduza um endereço de email como nome@exemplo.pt.', 'Introduza um número de telefone em algarismos (espaços, +, ( ) e - são aceites).', 'Assinale esta caixa para enviar o seu pedido.', 'Escolha a data de hoje ou uma posterior.'),
+  'pt-BR': E('Verifique estes campos:', 'Este campo é obrigatório.', 'Digite um e-mail como nome@exemplo.com.br.', 'Digite um número de telefone com dígitos (espaços, +, ( ) e - são aceitos).', 'Marque esta caixa para enviar sua solicitação.', 'Escolha a data de hoje ou uma posterior.'),
+  nl: E('Controleer deze velden:', 'Dit veld is verplicht.', 'Vul een e-mailadres in zoals naam@voorbeeld.nl.', 'Vul een telefoonnummer in cijfers in (spaties, +, ( ) en - mogen).', 'Vink dit vakje aan om uw aanvraag te versturen.', 'Kies vandaag of een latere datum.'),
+  da: E('Tjek disse felter:', 'Dette felt skal udfyldes.', 'Skriv en e-mailadresse som navn@eksempel.dk.', 'Skriv et telefonnummer med cifre (mellemrum, +, ( ) og - er tilladt).', 'Sæt kryds i feltet for at sende din forespørgsel.', 'Vælg dags dato eller en senere dato.'),
+  af: E('Gaan asseblief hierdie velde na:', 'Hierdie veld is verpligtend.', 'Tik ’n e-posadres soos naam@voorbeeld.co.za.', 'Tik ’n telefoonnommer in syfers (spasies, +, ( ) en - is reg).', 'Merk hierdie blokkie om jou versoek te stuur.', 'Kies vandag of ’n latere datum.'),
+  el: E('Ελέγξτε αυτά τα πεδία:', 'Αυτό το πεδίο είναι υποχρεωτικό.', 'Πληκτρολογήστε ένα email όπως name@example.gr.', 'Πληκτρολογήστε έναν αριθμό τηλεφώνου με ψηφία (επιτρέπονται κενά, +, ( ) και -).', 'Επιλέξτε αυτό το πλαίσιο για να στείλετε το αίτημά σας.', 'Επιλέξτε τη σημερινή ή μεταγενέστερη ημερομηνία.'),
+  ht: E('Tanpri verifye chan sa yo:', 'Chan sa a obligatwa.', 'Tape yon adrès imèl tankou non@egzanp.com.', 'Tape yon nimewo telefòn ak chif (espas, +, ( ) ak - bon).', 'Make bwat sa a pou voye demann ou.', 'Chwazi jodi a oswa yon dat apre.'),
+  vi: E('Vui lòng kiểm tra các trường sau:', 'Trường này là bắt buộc.', 'Nhập địa chỉ email, ví dụ ten@vidu.vn.', 'Nhập số điện thoại bằng chữ số (có thể dùng dấu cách, +, ( ) và -).', 'Đánh dấu ô này để gửi yêu cầu của bạn.', 'Chọn ngày hôm nay hoặc một ngày sau đó.'),
+  ko: E('다음 항목을 확인해 주세요:', '필수 항목입니다.', 'name@example.com 형식의 이메일 주소를 입력하세요.', '전화번호를 숫자로 입력하세요(공백, +, ( ), -는 사용할 수 있습니다).', '요청을 보내려면 이 확인란을 선택하세요.', '오늘 또는 이후 날짜를 선택하세요.'),
+  ja: E('次の項目をご確認ください：', 'この項目は必須です。', 'name@example.jp のようなメールアドレスを入力してください。', '電話番号を数字で入力してください（スペース、+、( )、- は使えます）。', 'リクエストを送信するには、このチェックボックスをオンにしてください。', '今日以降の日付を選んでください。'),
+  zh: E('请检查以下字段：', '此项为必填项。', '请输入电子邮件地址，例如 name@example.com。', '请用数字输入电话号码（可使用空格、+、( ) 和 -）。', '请勾选此框以提交您的请求。', '请选择今天或之后的日期。'),
+  'zh-Hant': E('請檢查以下欄位：', '此欄位為必填。', '請輸入電子郵件地址，例如 name@example.com。', '請以數字輸入電話號碼（可使用空格、+、( ) 和 -）。', '請勾選此方塊以送出您的請求。', '請選擇今天或之後的日期。'),
+  ar: E('يرجى مراجعة هذه الحقول:', 'هذا الحقل مطلوب.', 'أدخل بريدًا إلكترونيًا مثل name@example.com.', 'أدخل رقم هاتف بالأرقام (يمكن استخدام المسافات و+ و( ) و-).', 'حدّد هذا المربع لإرسال طلبك.', 'اختر تاريخ اليوم أو تاريخًا لاحقًا.'),
+  sw: E('Tafadhali kagua sehemu hizi:', 'Sehemu hii inahitajika.', 'Andika anwani ya barua pepe kama jina@mfano.com.', 'Andika namba ya simu kwa tarakimu (nafasi, +, ( ) na - zinakubalika).', 'Weka alama kwenye kisanduku hiki ili kutuma ombi lako.', 'Chagua leo au tarehe ya baadaye.'),
+  tr: E('Lütfen şu alanları kontrol edin:', 'Bu alan zorunludur.', 'ad@ornek.com gibi bir e-posta adresi girin.', 'Telefon numarasını rakamla girin (boşluk, +, ( ) ve - kullanılabilir).', 'Talebinizi göndermek için bu kutuyu işaretleyin.', 'Bugünü veya daha sonraki bir tarihi seçin.'),
+  is: E('Vinsamlegast athugaðu þessa reiti:', 'Þessi reitur er nauðsynlegur.', 'Sláðu inn netfang, t.d. nafn@daemi.is.', 'Sláðu inn símanúmer með tölustöfum (bil, +, ( ) og - eru leyfð).', 'Hakaðu í þennan reit til að senda beiðnina.', 'Veldu daginn í dag eða síðari dagsetningu.'),
+  ms: E('Sila semak medan berikut:', 'Medan ini wajib diisi.', 'Masukkan alamat e-mel seperti nama@contoh.com.', 'Masukkan nombor telefon dalam digit (ruang, +, ( ) dan - dibenarkan).', 'Tandakan kotak ini untuk menghantar permintaan anda.', 'Pilih tarikh hari ini atau tarikh kemudian.'),
+  id: E('Periksa kolom berikut:', 'Kolom ini wajib diisi.', 'Masukkan alamat email seperti nama@contoh.com.', 'Masukkan nomor telepon dengan angka (spasi, +, ( ) dan - boleh dipakai).', 'Centang kotak ini untuk mengirim permintaan Anda.', 'Pilih tanggal hari ini atau setelahnya.'),
+  th: E('โปรดตรวจสอบช่องต่อไปนี้:', 'ช่องนี้จำเป็นต้องกรอก', 'กรอกอีเมล เช่น name@example.com', 'กรอกหมายเลขโทรศัพท์เป็นตัวเลข (ใช้ช่องว่าง + ( ) และ - ได้)', 'ทำเครื่องหมายในช่องนี้เพื่อส่งคำขอของคุณ', 'เลือกวันนี้หรือวันหลังจากนี้'),
+  pl: E('Sprawdź te pola:', 'To pole jest wymagane.', 'Wpisz adres e-mail, np. imie@przyklad.pl.', 'Wpisz numer telefonu cyframi (dozwolone spacje, +, ( ) i -).', 'Zaznacz to pole, aby wysłać zgłoszenie.', 'Wybierz dzisiejszą lub późniejszą datę.'),
+  uk: E('Перевірте ці поля:', 'Це поле обов’язкове.', 'Введіть адресу електронної пошти, наприклад name@example.com.', 'Введіть номер телефону цифрами (можна використовувати пробіли, +, ( ) і -).', 'Позначте це поле, щоб надіслати запит.', 'Виберіть сьогоднішню або пізнішу дату.'),
+  hi: E('कृपया ये फ़ील्ड जाँचें:', 'यह फ़ील्ड ज़रूरी है।', 'name@example.com जैसा ईमेल पता लिखें।', 'फ़ोन नंबर अंकों में लिखें (स्पेस, +, ( ) और - चल सकते हैं)।', 'अपना अनुरोध भेजने के लिए यह बॉक्स चुनें।', 'आज की या बाद की तारीख चुनें।'),
+  ka: E('გთხოვთ, შეამოწმოთ ეს ველები:', 'ეს ველი სავალდებულოა.', 'შეიყვანეთ ელფოსტა, მაგალითად name@example.com.', 'შეიყვანეთ ტელეფონის ნომერი ციფრებით (შეიძლება ჰარი, +, ( ) და -).', 'მონიშნეთ ეს ველი მოთხოვნის გასაგზავნად.', 'აირჩიეთ დღევანდელი ან უფრო გვიანდელი თარიღი.'),
+  ru: E('Проверьте эти поля:', 'Это поле обязательно.', 'Введите адрес электронной почты, например name@example.com.', 'Введите номер телефона цифрами (можно использовать пробелы, +, ( ) и -).', 'Отметьте это поле, чтобы отправить запрос.', 'Выберите сегодняшнюю или более позднюю дату.'),
+  fil: E('Pakisuri ang mga field na ito:', 'Kailangan ang field na ito.', 'Maglagay ng email address gaya ng pangalan@halimbawa.com.', 'Ilagay ang numero ng telepono gamit ang mga digit (puwede ang espasyo, +, ( ) at -).', 'Lagyan ng tsek ang kahong ito para maipadala ang iyong kahilingan.', 'Pumili ng petsa ngayon o mas huli pa.'),
+};
+for (const [code, v] of Object.entries(FORM_ERRORS)) if (UI_EXTRA[code]) Object.assign(UI_EXTRA[code], v);
+
+// ── round 19 review: a visitor code that fits more than one country of the network ───────────────────────────────────
+// The finder never picks a country silently (R19 review: "75001" in a CH / PL / PT / FR network was read as Polish,
+// "4000" as Basel for a Porto visitor). It keeps the usual order and says which countries the code could belong to, with
+// an example of the code written with its country letters ({example}, e.g. "P-4000"). {countries} is an "or" list.
+export const ZIP_AMBIGUOUS = {
+  en: '{zip} could be a postcode in {countries}. Type the country letters first, for example {example}.',
+  fr: '{zip} peut être un code postal de : {countries}. Tapez d’abord les lettres du pays, par exemple {example}.',
+  es: '{zip} puede ser un código postal de {countries}. Escriba primero las letras del país, por ejemplo {example}.',
+  de: '{zip} kann eine Postleitzahl in {countries} sein. Geben Sie zuerst das Länderkennzeichen ein, zum Beispiel {example}.',
+  it: '{zip} può essere un codice postale di {countries}. Scriva prima la sigla del paese, per esempio {example}.',
+  pt: '{zip} pode ser um código postal de {countries}. Escreva primeiro as letras do país, por exemplo {example}.',
+  'pt-BR': '{zip} pode ser um código postal de {countries}. Digite primeiro as letras do país, por exemplo {example}.',
+  nl: '{zip} kan een postcode zijn in {countries}. Typ eerst de landcode, bijvoorbeeld {example}.',
+  da: '{zip} kan være et postnummer i {countries}. Skriv landebogstaverne først, for eksempel {example}.',
+  af: '{zip} kan ’n poskode in {countries} wees. Tik eers die landletters, byvoorbeeld {example}.',
+  el: 'Ο κωδικός {zip} μπορεί να ανήκει σε: {countries}. Πληκτρολογήστε πρώτα τα γράμματα της χώρας, π.χ. {example}.',
+  ht: '{zip} ka yon kòd postal nan {countries}. Tape lèt peyi a anvan, pa egzanp {example}.',
+  vi: '{zip} có thể là mã bưu chính của {countries}. Hãy nhập ký hiệu quốc gia trước, ví dụ {example}.',
+  ko: '{zip}은(는) {countries}의 우편번호일 수 있습니다. 국가 기호를 앞에 붙여 입력하세요. 예: {example}',
+  ja: '{zip} は {countries} の郵便番号の可能性があります。国の記号を先に入力してください（例：{example}）。',
+  zh: '{zip} 可能是 {countries} 的邮政编码。请先输入国家代码，例如 {example}。',
+  'zh-Hant': '{zip} 可能是 {countries} 的郵遞區號。請先輸入國家代碼，例如 {example}。',
+  ar: 'قد يكون {zip} رمزًا بريديًا في {countries}. اكتب رمز البلد أولًا، مثل {example}.',
+  sw: '{zip} inaweza kuwa msimbo wa posta wa {countries}. Andika kwanza herufi za nchi, kwa mfano {example}.',
+  tr: '{zip}, {countries} posta kodu olabilir. Önce ülke harflerini yazın, örneğin {example}.',
+  is: '{zip} gæti verið póstnúmer í {countries}. Sláðu fyrst inn landsstafina, t.d. {example}.',
+  ms: '{zip} mungkin poskod di {countries}. Taip huruf negara dahulu, contohnya {example}.',
+  id: '{zip} bisa jadi kode pos di {countries}. Ketik huruf negaranya dulu, misalnya {example}.',
+  th: '{zip} อาจเป็นรหัสไปรษณีย์ของ {countries} โปรดพิมพ์อักษรประเทศนำหน้า เช่น {example}',
+  pl: '{zip} może być kodem pocztowym w kraju: {countries}. Wpisz najpierw litery kraju, np. {example}.',
+  uk: '{zip} може бути поштовим індексом у {countries}. Спершу введіть літери країни, наприклад {example}.',
+  hi: '{zip} {countries} का पिन/पोस्टकोड हो सकता है। पहले देश के अक्षर लिखें, जैसे {example}।',
+  ka: '{zip} შეიძლება იყოს საფოსტო კოდი ქვეყანაში: {countries}. ჯერ ჩაწერეთ ქვეყნის ასოები, მაგალითად {example}.',
+  ru: '{zip} может быть почтовым индексом в {countries}. Сначала введите буквы страны, например {example}.',
+  fil: 'Maaaring postcode ang {zip} sa {countries}. I-type muna ang mga titik ng bansa, halimbawa {example}.',
+};
+for (const [code, v] of Object.entries(ZIP_AMBIGUOUS)) { if (UI_EXTRA[code]) UI_EXTRA[code].zipAmbiguous = v; if (FORM_ERRORS[code]) FORM_ERRORS[code].zipAmbiguous = v; }
+
+// ── round 19 re-review: the home market (brief primaryCountry) breaks a tie between countries, and says so ──────────────
+// {country} is the home market, {others} an "or" list of the other countries the code fits, {example} the code with that
+// country's letters (e.g. "P-8001"). zipPrimaryOther is appended only when another country has a table.
+const ZIP_PRIMARY = {
+  en: ['Showing clinics in {country} for {zip}.', 'In {others}? Type {example}.'],
+  fr: ['Cabinets en {country} pour {zip}.', 'En {others} ? Tapez {example}.'],
+  es: ['Se muestran las clínicas de {country} para {zip}.', '¿En {others}? Escriba {example}.'],
+  de: ['Praxen in {country} für {zip}.', 'In {others}? Geben Sie {example} ein.'],
+  it: ['Studi in {country} per {zip}.', 'In {others}? Scriva {example}.'],
+  pt: ['A mostrar clínicas em {country} para {zip}.', 'Em {others}? Escreva {example}.'],
+  'pt-BR': ['Mostrando clínicas em {country} para {zip}.', 'Em {others}? Digite {example}.'],
+  nl: ['Praktijken in {country} voor {zip}.', 'In {others}? Typ {example}.'],
+  da: ['Viser klinikker i {country} for {zip}.', 'I {others}? Skriv {example}.'],
+  af: ['Klinieke in {country} vir {zip}.', 'In {others}? Tik {example}.'],
+  el: ['Ιατρεία σε {country} για τον κωδικό {zip}.', 'Σε {others}; Πληκτρολογήστε {example}.'],
+  ht: ['Klinik nan {country} pou {zip}.', 'Nan {others}? Tape {example}.'],
+  vi: ['Đang hiển thị phòng khám tại {country} cho {zip}.', 'Ở {others}? Hãy nhập {example}.'],
+  ko: ['{zip} 기준으로 {country}의 의원을 표시합니다.', '{others}에 계신가요? {example}을(를) 입력하세요.'],
+  ja: ['{zip} の {country} のクリニックを表示しています。', '{others} の場合は {example} と入力してください。'],
+  zh: ['正在显示 {country} 与 {zip} 对应的诊所。', '在{others}？请输入 {example}。'],
+  'zh-Hant': ['正在顯示 {country} 與 {zip} 對應的診所。', '在{others}？請輸入 {example}。'],
+  ar: ['تُعرض العيادات في {country} للرمز {zip}.', 'في {others}؟ اكتب {example}.'],
+  sw: ['Inaonyesha kliniki za {country} kwa {zip}.', 'Uko {others}? Andika {example}.'],
+  tr: ['{zip} için {country} klinikleri gösteriliyor.', '{others} mi? {example} yazın.'],
+  is: ['Sýni stofur í {country} fyrir {zip}.', 'Í {others}? Sláðu inn {example}.'],
+  ms: ['Memaparkan klinik di {country} untuk {zip}.', 'Di {others}? Taip {example}.'],
+  id: ['Menampilkan klinik di {country} untuk {zip}.', 'Di {others}? Ketik {example}.'],
+  th: ['แสดงคลินิกใน {country} สำหรับ {zip}', 'อยู่ที่ {others} ใช่ไหม พิมพ์ {example}'],
+  pl: ['Przychodnie w kraju {country} dla {zip}.', 'Jesteś w kraju {others}? Wpisz {example}.'],
+  uk: ['Показано клініки в {country} для {zip}.', 'У {others}? Введіть {example}.'],
+  hi: ['{zip} के लिए {country} के क्लिनिक दिखाए जा रहे हैं।', '{others} में हैं? {example} लिखें।'],
+  ka: ['ნაჩვენებია კლინიკები ქვეყანაში {country} კოდისთვის {zip}.', 'ხართ {others}? ჩაწერეთ {example}.'],
+  ru: ['Показаны клиники в {country} для {zip}.', 'В {others}? Введите {example}.'],
+  fil: ['Ipinapakita ang mga klinika sa {country} para sa {zip}.', 'Nasa {others}? I-type ang {example}.'],
+};
+for (const [code, [m, o]] of Object.entries(ZIP_PRIMARY)) for (const t of [UI_EXTRA[code], FORM_ERRORS[code]]) if (t) { t.zipPrimary = m; t.zipPrimaryOther = o; }
+
+// ── round 20: Hebrew, Tamil, isiZulu and Afrikaans ───────────────────────────────────────────────────────────────────
+// The R20 audit's Israel (he/ar/ru/en), India (en/hi/ta) and South Africa (en/af/zu) clinic networks showed 54–536
+// English strings per page language with the model off (Hebrew and isiZulu had no interface table at all, Tamil and
+// Afrikaans no starter copy). These four locales are written by the builder; native review recommended. The owner's
+// review list says so for each of them, and publishing waits until the owner confirms a native speaker has read the
+// pages (publishProblems; nativeReviewConfirmed in the brief, or Confirm in the Site CMS Review list).
+export const BUILDER_WRITTEN_LOCALES = ['he', 'ta', 'zu', 'af'];
+// Interface strings for he (right to left: the builder sets dir="rtl" for he as for ar), ta and zu, written by hand for
+// websites like the tables above (he: neutral "יש ל…" forms so the text picks no gender; ta: the polite நீங்கள் form,
+// with the Latin initialism PIN as Indian sites write it; zu: the polite second person, with the loanwords South African
+// sites use: i-suite, i-imeyili, i-Wi-Fi). af already had its table (round 6). Written by the builder; native review
+// recommended for all four.
+Object.assign(UI_EXTRA, {
+  he: { skip: 'דילוג לתוכן', menu: 'תפריט', mainNav: 'ניווט ראשי', langNav: 'שפה', footerNav: 'כותרת תחתונה', breadcrumb: 'נתיב ניווט', home: 'דף הבית', book: 'הזמנת שהייה', arrival: 'הגעה', departure: 'עזיבה', adults: 'מבוגרים', children: 'ילדים', rooms: 'חדרים', roomType: 'חדר או סוויטה', anyRoom: 'כל חדר או סוויטה', promo: 'קוד הטבה (לא חובה)', search: 'בדיקת זמינות', guests: 'אורחים', stay: 'השהייה שלכם', errDates: 'תאריך העזיבה חייב להיות אחרי תאריך ההגעה.', errRequired: 'יש לבחור תאריך הגעה ותאריך עזיבה.', bookingNote: 'בהמשך תועברו לשותף ההזמנות המאובטח שלנו כדי לבחור תעריף ולאשר. בעמוד הזה לא מתבצע תשלום.', from: 'החל מ־', perNight: 'ללילה', directions: 'הוראות הגעה', openMap: 'פתיחת המפה', notFound: 'הדף לא נמצא', notFoundText: 'הדף שחיפשתם הועבר או שאינו קיים עוד.', backHome: 'חזרה לדף הבית', address: 'כתובת', contact: 'צור קשר', follow: 'עקבו אחרינו', rights: 'כל הזכויות שמורות.', phone: 'טלפון', email: 'דוא״ל', dateHint: 'תבנית: {format}', sleeps: 'מספר אורחים', size: 'גודל',
+    request: 'בקשת תור', finderFilter: 'סינון מרפאות', byService: 'שירות', byCity: 'עיר', allServices: 'כל השירותים', allCities: 'כל הערים', finderCount: 'מוצגות {n} מתוך {total} מרפאות', finderNone: 'אין מרפאה שמתאימה לסינון הזה. כדי לראות את כל המרפאות, יש לבחור "כל השירותים" ו"כל הערים".', hours: 'שעות פעילות', services: 'שירותים', specialties: 'תחומי התמחות', languages: 'שפות', clinic: 'מרפאה', acceptingNew: 'מקבלים מטופלים חדשים', yourDetails: 'הפרטים שלכם', yourVisit: 'הביקור שלכם', fName: 'שם מלא', fEmail: 'דוא״ל', fPhone: 'מספר טלפון', fContactMethod: 'איך נוח לכם שניצור קשר?', contactPhone: 'שיחת טלפון', contactEmail: 'דוא״ל', fClinic: 'מרפאה', anyClinic: 'כל מרפאה', fProvider: 'איש צוות רפואי', anyProvider: 'ללא העדפה', fVisitType: 'סוג הביקור', visitNew: 'מטופל חדש', visitReturning: 'מטופל קיים', fPreferredDate: 'תאריך מועדף', fPreferredTime: 'שעה מועדפת ביום', timeAny: 'כל שעה', timeMorning: 'בוקר', timeAfternoon: 'אחר הצהריים', fReason: 'סיבת הביקור (לא חובה)', reasonHint: 'אפשר לשתף רק את מה שנוח לכם לשתף.', optional: '(לא חובה)', noticeTitle: 'לפני השליחה', submitRequest: 'שליחת הבקשה', requestNote: 'ניצור איתכם קשר כדי לתאם מועד. שליחת הטופס אינה קובעת תור.', privacy: 'הודעת פרטיות',
+    property: 'מלון', chooseProperty: 'בחירת מלון', errProperty: 'יש לבחור מלון.', zipLabel: 'מיקוד', zipSort: 'מיון לפי מרחק', zipSorted: 'ממוין לפי המרחק מ־{zip}. המרחקים משוערים.', zipSameArea: 'ממוין לפי המרחק מ־{zip}. אי אפשר להבחין בין מרפאות באותו אזור מיקוד, ולכן הן מסודרות לפי שם, ומרפאה עם המיקוד הזה בדיוק מופיעה ראשונה. המרחקים משוערים.', zipUnknown: 'המיקוד {zip} אינו מוכר לנו. המרפאות מוצגות בסדר הרגיל.', distanceAway: 'במרחק של כ־{d}', distanceUnknown: 'המרחק אינו ידוע',
+    errSummary: 'יש לבדוק את השדות האלה:', errFieldRequired: 'זהו שדה חובה.', errEmail: 'יש להזין כתובת דוא״ל, למשל name@example.com.', errPhone: 'יש להזין מספר טלפון בספרות (אפשר רווחים, +, ( ) ו־-).', errConsent: 'כדי לשלוח את הבקשה יש לסמן את התיבה הזו.', errDateMin: 'יש לבחור את התאריך של היום או תאריך מאוחר יותר.',
+    zipAmbiguous: '{zip} יכול להיות מיקוד ב־{countries}. יש להקליד קודם את אותיות המדינה, למשל {example}.', zipPrimary: 'מוצגות מרפאות ב־{country} עבור {zip}.', zipPrimaryOther: 'נמצאים ב־{others}? יש להקליד {example}.' },
+  ta: { skip: 'உள்ளடக்கத்துக்குச் செல்லவும்', menu: 'மெனு', mainNav: 'முதன்மை வழிசெலுத்தல்', langNav: 'மொழி', footerNav: 'அடிக்குறிப்பு', breadcrumb: 'வழித்தடம்', home: 'முகப்பு', book: 'தங்குமிடத்தை முன்பதிவு செய்யுங்கள்', arrival: 'வருகை', departure: 'புறப்பாடு', adults: 'பெரியவர்கள்', children: 'குழந்தைகள்', rooms: 'அறைகள்', roomType: 'அறை அல்லது சூட்', anyRoom: 'எந்த அறையும் சூட்டும்', promo: 'சலுகைக் குறியீடு (விருப்பத்தேர்வு)', search: 'கிடைப்பதைச் சரிபார்க்கவும்', guests: 'விருந்தினர்கள்', stay: 'உங்கள் தங்குதல்', errDates: 'புறப்படும் தேதி வருகை தேதிக்குப் பிறகு இருக்க வேண்டும்.', errRequired: 'வருகை, புறப்படும் தேதிகளைத் தேர்ந்தெடுக்கவும்.', bookingNote: 'கட்டணத்தைத் தேர்ந்தெடுத்து உறுதிசெய்ய எங்களின் பாதுகாப்பான முன்பதிவுக் கூட்டாளரின் தளத்துக்குச் செல்வீர்கள். இந்தப் பக்கத்தில் எந்தக் கட்டணமும் வசூலிக்கப்படாது.', from: 'தொடக்க விலை', perNight: 'ஓர் இரவுக்கு', directions: 'வழியைப் பெறுக', openMap: 'வரைபடத்தைத் திறக்கவும்', notFound: 'பக்கம் கிடைக்கவில்லை', notFoundText: 'நீங்கள் தேடிய பக்கம் இடம் மாற்றப்பட்டுள்ளது அல்லது இப்போது இல்லை.', backHome: 'முகப்புப் பக்கத்துக்குத் திரும்பவும்', address: 'முகவரி', contact: 'தொடர்புக்கு', follow: 'எங்களைப் பின்தொடருங்கள்', rights: 'அனைத்து உரிமைகளும் பாதுகாக்கப்பட்டவை.', phone: 'தொலைபேசி', email: 'மின்னஞ்சல்', dateHint: 'வடிவம்: {format}', sleeps: 'தங்குபவர்கள்', size: 'அளவு',
+    request: 'சந்திப்பைக் கோருங்கள்', finderFilter: 'கிளினிக்குகளை வடிகட்டு', byService: 'சேவை', byCity: 'நகரம்', allServices: 'அனைத்துச் சேவைகளும்', allCities: 'அனைத்து நகரங்களும்', finderCount: '{total} இல் {n} காட்டப்படுகின்றன', finderNone: 'இந்த வடிகட்டிகளுக்குப் பொருந்தும் கிளினிக் இல்லை. எல்லாக் கிளினிக்குகளையும் பார்க்க “அனைத்து” என்று தொடங்கும் தேர்வுகளைத் தேர்ந்தெடுக்கவும்.', hours: 'திறந்திருக்கும் நேரம்', services: 'சேவைகள்', specialties: 'சிறப்புத் துறைகள்', languages: 'மொழிகள்', clinic: 'கிளினிக்', acceptingNew: 'புதிய நோயாளிகளை ஏற்கிறது', yourDetails: 'உங்கள் விவரங்கள்', yourVisit: 'உங்கள் வருகை', fName: 'முழுப் பெயர்', fEmail: 'மின்னஞ்சல்', fPhone: 'தொலைபேசி எண்', fContactMethod: 'உங்களை எப்படித் தொடர்புகொள்ள வேண்டும்?', contactPhone: 'தொலைபேசி அழைப்பு', contactEmail: 'மின்னஞ்சல்', fClinic: 'கிளினிக்', anyClinic: 'எந்தக் கிளினிக்கும்', fProvider: 'மருத்துவப் பணியாளர்', anyProvider: 'விருப்பம் இல்லை', fVisitType: 'வருகை வகை', visitNew: 'புதிய நோயாளி', visitReturning: 'ஏற்கெனவே வந்த நோயாளி', fPreferredDate: 'விரும்பும் தேதி', fPreferredTime: 'விரும்பும் நேரம்', timeAny: 'எந்த நேரமும்', timeMorning: 'காலை', timeAfternoon: 'மதியம்', fReason: 'வருகைக்கான காரணம் (விருப்பத்தேர்வு)', reasonHint: 'நீங்கள் பகிர விரும்புவதை மட்டும் பகிருங்கள்.', optional: '(விருப்பத்தேர்வு)', noticeTitle: 'அனுப்பும் முன்', submitRequest: 'கோரிக்கையை அனுப்பு', requestNote: 'நேரத்தை உறுதிசெய்ய உங்களைத் தொடர்புகொள்வோம். இந்தப் படிவத்தை அனுப்புவதால் சந்திப்பு முன்பதிவு ஆகாது.', privacy: 'தனியுரிமை அறிவிப்பு',
+    property: 'ஹோட்டல்', chooseProperty: 'ஹோட்டலைத் தேர்ந்தெடுக்கவும்', errProperty: 'ஒரு ஹோட்டலைத் தேர்ந்தெடுக்கவும்.', zipLabel: 'அஞ்சல் குறியீடு (PIN)', zipSort: 'தூரப்படி வரிசைப்படுத்து', zipSorted: '{zip} இலிருந்து உள்ள தூரப்படி வரிசைப்படுத்தப்பட்டுள்ளது. தூரங்கள் தோராயமானவை.', zipSameArea: '{zip} இலிருந்து உள்ள தூரப்படி வரிசைப்படுத்தப்பட்டுள்ளது. ஒரே அஞ்சல் பகுதியில் உள்ள கிளினிக்குகளை வேறுபடுத்த முடியாது, எனவே அவை பெயர்ப்படி காட்டப்படுகின்றன; இதே குறியீடுள்ள கிளினிக் முதலில் வரும். தூரங்கள் தோராயமானவை.', zipUnknown: '{zip} என்ற குறியீடு எங்களுக்குத் தெரியவில்லை. கிளினிக்குகள் வழக்கமான வரிசையில் காட்டப்படுகின்றன.', distanceAway: 'சுமார் {d} தொலைவில்', distanceUnknown: 'தூரம் தெரியவில்லை',
+    errSummary: 'இந்தப் புலங்களைச் சரிபார்க்கவும்:', errFieldRequired: 'இந்தப் புலம் கட்டாயம்.', errEmail: 'name@example.com போன்ற மின்னஞ்சல் முகவரியை உள்ளிடவும்.', errPhone: 'தொலைபேசி எண்ணை இலக்கங்களில் உள்ளிடவும் (இடைவெளி, +, ( ), - பயன்படுத்தலாம்).', errConsent: 'உங்கள் கோரிக்கையை அனுப்ப இந்தப் பெட்டியைத் தேர்வுசெய்யவும்.', errDateMin: 'இன்றைய தேதியையோ அதற்குப் பிந்தைய தேதியையோ தேர்ந்தெடுக்கவும்.',
+    zipAmbiguous: '{zip} என்பது இந்த நாடுகளில் ஒன்றின் அஞ்சல் குறியீடாக இருக்கலாம்: {countries}. முதலில் நாட்டின் எழுத்துகளைத் தட்டச்சு செய்யவும், எ.கா. {example}.', zipPrimary: '{zip} குறியீட்டுக்கு {country} இல் உள்ள கிளினிக்குகள் காட்டப்படுகின்றன.', zipPrimaryOther: '{others} இல் இருக்கிறீர்களா? {example} எனத் தட்டச்சு செய்யவும்.' },
+  zu: { skip: 'Yeqela kokuqukethwe', menu: 'Imenyu', mainNav: 'Ukuzulazula okuyinhloko', langNav: 'Ulimi', footerNav: 'Ingxenye engezansi', breadcrumb: 'Indlela yokuzulazula', home: 'Ikhaya', book: 'Bhuka indawo yokuhlala', arrival: 'Ukufika', departure: 'Ukuhamba', adults: 'Abantu abadala', children: 'Izingane', rooms: 'Amakamelo', roomType: 'Ikamelo noma i-suite', anyRoom: 'Noma yiliphi ikamelo noma i-suite', promo: 'Ikhodi yesaphulelo (akuphoqelekile)', search: 'Hlola ukutholakala', guests: 'Izivakashi', stay: 'Ukuhlala kwakho', errDates: 'Usuku lokuhamba kufanele lube ngemuva kosuku lokufika.', errRequired: 'Sicela ukhethe usuku lokufika nosuku lokuhamba.', bookingNote: 'Uzoqhubekela kumlingani wethu wokubhuka ovikelekile ukuze ukhethe intengo futhi uqinisekise. Ayikho imali ekhokhwayo kuleli khasi.', from: 'Kusukela', perNight: 'ngobusuku', directions: 'Thola izikhombisi-ndlela', openMap: 'Vula imephu', notFound: 'Ikhasi alitholakalanga', notFoundText: 'Ikhasi obulifuna lisusiwe noma alisekho.', backHome: 'Buyela ekhasini lasekhaya', address: 'Ikheli', contact: 'Xhumana nathi', follow: 'Silandele', rights: 'Wonke amalungelo agodliwe.', phone: 'Ucingo', email: 'I-imeyili', dateHint: 'Ifomethi: {format}', sleeps: 'Ilala abantu', size: 'Usayizi',
+    request: 'Cela isikhathi sokubonana', finderFilter: 'Hlunga imitholampilo', byService: 'Isevisi', byCity: 'Idolobha', allServices: 'Wonke amasevisi', allCities: 'Wonke amadolobha', finderCount: 'Kuboniswa {n} kwangu-{total}', finderNone: 'Awukho umtholampilo ohambisana nalezi zihlungi. Khetha “Wonke amasevisi” no-“Wonke amadolobha” ukuze ubone yonke imitholampilo.', hours: 'Amahora okuvula', services: 'Amasevisi', specialties: 'Ubuchwepheshe', languages: 'Izilimi', clinic: 'Umtholampilo', acceptingNew: 'Samukela iziguli ezintsha', yourDetails: 'Imininingwane yakho', yourVisit: 'Ukuvakasha kwakho', fName: 'Igama eliphelele', fEmail: 'I-imeyili', fPhone: 'Inombolo yocingo', fContactMethod: 'Singaxhumana kanjani nawe?', contactPhone: 'Ucingo', contactEmail: 'I-imeyili', fClinic: 'Umtholampilo', anyClinic: 'Noma yimuphi umtholampilo', fProvider: 'Isisebenzi sezempilo', anyProvider: 'Akukho okukhethwayo', fVisitType: 'Uhlobo lokuvakasha', visitNew: 'Isiguli esisha', visitReturning: 'Isiguli esibuyayo', fPreferredDate: 'Usuku oluthandwayo', fPreferredTime: 'Isikhathi esithandwayo sosuku', timeAny: 'Noma yisiphi isikhathi', timeMorning: 'Ekuseni', timeAfternoon: 'Ntambama', fReason: 'Isizathu sokuvakasha (akuphoqelekile)', reasonHint: 'Yabelana kuphela ngalokho okhululekile ukwabelana ngakho.', optional: '(akuphoqelekile)', noticeTitle: 'Ngaphambi kokuthumela', submitRequest: 'Thumela isicelo', requestNote: 'Sizoxhumana nawe ukuze siqinisekise isikhathi. Ukuthumela leli fomu akubhuki isikhathi sokubonana.', privacy: 'Isaziso sobumfihlo',
+    property: 'Ihhotela', chooseProperty: 'Khetha ihhotela', errProperty: 'Sicela ukhethe ihhotela.', zipLabel: 'Ikhodi yeposi', zipSort: 'Hlela ngebanga', zipSorted: 'Kuhlelwe ngebanga ukusuka ku-{zip}. Amabanga alinganiselwa.', zipSameArea: 'Kuhlelwe ngebanga ukusuka ku-{zip}. Imitholampilo esendaweni efanayo yeposi ayikwazi ukuhlukaniswa, ngakho ihlelwe ngegama, kuqala lowo onekhodi efana ncamashi nale. Amabanga alinganiselwa.', zipUnknown: 'Asiyazi ikhodi engu-{zip}. Imitholampilo iboniswa ngokulandelana okujwayelekile.', distanceAway: 'Cishe ibanga elingu-{d}', distanceUnknown: 'Ibanga alaziwa',
+    errSummary: 'Sicela uhlole lezi zinkambu:', errFieldRequired: 'Le nkambu iyadingeka.', errEmail: 'Faka ikheli le-imeyili elifana ne-name@example.com.', errPhone: 'Faka inombolo yocingo ngezinombolo (izikhala, +, ( ) no - kulungile).', errConsent: 'Maka leli bhokisi ukuze uthumele isicelo sakho.', errDateMin: 'Khetha usuku lwanamuhla noma olulandelayo.',
+    zipAmbiguous: '{zip} ingaba yikhodi yeposi kwelinye lala mazwe: {countries}. Thayipha kuqala izinhlamvu zezwe, isibonelo {example}.', zipPrimary: 'Kuboniswa imitholampilo e-{country} yekhodi engu-{zip}.', zipPrimaryOther: 'Use-{others}? Thayipha {example}.' },
+});
+for (const code of ['he', 'ta', 'zu']) {
+  const t = UI_EXTRA[code];
+  FORM_ERRORS[code] = E(t.errSummary, t.errFieldRequired, t.errEmail, t.errPhone, t.errConsent, t.errDateMin);
+  Object.assign(FORM_ERRORS[code], { zipAmbiguous: t.zipAmbiguous, zipPrimary: t.zipPrimary, zipPrimaryOther: t.zipPrimaryOther });
+  ZIP_AMBIGUOUS[code] = t.zipAmbiguous;
+}
+Object.assign(SAMPLE_EXTRA, {
+  he: { badge: 'דוגמה', note: 'לא נמסר על ידיכם, מוצג כדוגמה: {list}. יש לערוך או לאשר כל פריט במערכת ניהול האתר לפני הפרסום.', page: 'תצוגה מקדימה: {n} טקסטים בעמוד הזה מוצגים ב{from} כי עדיין אין טקסט ב{lang}. יש לתרגם אותם במערכת ניהול האתר לפני הפרסום.', chrome: 'תצוגה מקדימה: התפריט, הכפתורים ותוויות הטופס מוצגים באנגלית עד שיתווסף טקסט ממשק ב{lang}.' },
+  ta: { badge: 'மாதிரி', note: 'நீங்கள் தந்த விவரங்களில் இல்லை, மாதிரியாகக் காட்டப்படுகிறது: {list}. வெளியிடும் முன் ஒவ்வொன்றையும் CMS இல் திருத்தவும் அல்லது உறுதிசெய்யவும்.', page: 'முன்னோட்டம்: {lang} உரை இன்னும் இல்லாததால் இந்தப் பக்கத்தில் {n} உரைகள் {from} மொழியில் காட்டப்படுகின்றன. வெளியிடும் முன் அவற்றை CMS இல் மொழிபெயர்க்கவும்.', chrome: 'முன்னோட்டம்: {lang} இடைமுக உரை சேர்க்கப்படும் வரை மெனு, பொத்தான்கள், படிவக் குறிப்புகள் ஆங்கிலத்தில் காட்டப்படும்.' },
+  zu: { badge: 'Isibonelo', note: 'Akuveli kulokho osinike khona, kuboniswa njengesibonelo: {list}. Hlela noma uqinisekise ngakunye ku-CMS ngaphambi kokushicilela.', page: 'Ukubuka kuqala: imibhalo engu-{n} kuleli khasi iboniswa nge-{from} ngoba awukho umbhalo we-{lang} okwamanje. Yihumushe ku-CMS ngaphambi kokushicilela.', chrome: 'Ukubuka kuqala: imenyu, izinkinobho namalebula efomu kuboniswa ngesiNgisi kuze kufakwe umbhalo we-{lang}.' },
+});
+Object.assign(AREA_UI, {
+  he: { areaSorted: 'ממוין לפי המרחק מ־{zip}. המרחקים משוערים.', areaSame: 'ממוין לפי המרחק מ־{zip}. המרחקים משוערים. מרפאות במרחק דומה מסודרות לפי שם.' },
+  ta: { areaSorted: '{zip} இலிருந்து உள்ள தூரப்படி வரிசைப்படுத்தப்பட்டுள்ளது. தூரங்கள் தோராயமானவை.', areaSame: '{zip} இலிருந்து உள்ள தூரப்படி வரிசைப்படுத்தப்பட்டுள்ளது. தூரங்கள் தோராயமானவை. ஏறக்குறைய ஒரே தூரத்தில் உள்ள கிளினிக்குகள் பெயர்ப்படி காட்டப்படுகின்றன.' },
+  zu: { areaSorted: 'Kuhlelwe ngebanga ukusuka ku-{zip}. Amabanga alinganiselwa.', areaSame: 'Kuhlelwe ngebanga ukusuka ku-{zip}. Amabanga alinganiselwa. Imitholampilo esebangeni elicishe lilingane ihlelwe ngegama.' },
+});
+Object.assign(DATE_LETTERS_EXTRA, { he: ['יי', 'חח', 'שששש'], ta: ['நாள்', 'மாதம்', 'ஆண்டு'], zu: ['dd', 'mm', 'yyyy'] });
+Object.assign(LOCALE_INFO_EXTRA, { he: ['עברית', 'he_IL'], ta: ['தமிழ்', 'ta_IN'], zu: ['isiZulu', 'zu_ZA'] });
+
+// ── round 22: the finder's search box ───────────────────────────────────────────────────────────────────────────────
+// R22: outside the US and Canada the finder had no place to type a town or postcode (a select of 120 clinics in the
+// Netherlands). searchLabel labels the box, searchNone is the live status when nothing matches ({q} is what the visitor
+// typed), placesTitle heads the town index that also serves visitors without JavaScript. Written by the builder like
+// the tables above; native review recommended (the UNCERTAIN notes above apply here too).
+const S3 = (searchLabel, searchNone, placesTitle) => ({ searchLabel, searchNone, placesTitle });
+export const SEARCH_UI = {
+  en: S3('Town, district or postcode', 'No clinic matches “{q}”. Check the spelling or choose a town from the list.', 'Clinics by town'),
+  fr: S3('Ville, quartier ou code postal', 'Aucun centre ne correspond à « {q} ». Vérifiez l’orthographe ou choisissez une ville dans la liste.', 'Centres par ville'),
+  es: S3('Ciudad, barrio o código postal', 'Ninguna clínica coincide con «{q}». Revise la ortografía o elija una ciudad de la lista.', 'Clínicas por ciudad'),
+  de: S3('Ort, Stadtteil oder Postleitzahl', 'Kein Standort passt zu „{q}“. Prüfen Sie die Schreibweise oder wählen Sie einen Ort aus der Liste.', 'Standorte nach Ort'),
+  it: S3('Città, quartiere o CAP', 'Nessun ambulatorio corrisponde a «{q}». Controlli l’ortografia o scelga una città dall’elenco.', 'Ambulatori per città'),
+  pt: S3('Localidade, bairro ou código postal', 'Nenhuma clínica corresponde a «{q}». Verifique a ortografia ou escolha uma localidade da lista.', 'Clínicas por localidade'),
+  'pt-BR': S3('Cidade, bairro ou CEP', 'Nenhuma clínica corresponde a “{q}”. Confira a grafia ou escolha uma cidade da lista.', 'Clínicas por cidade'),
+  nl: S3('Plaats, wijk of postcode', 'Geen locatie past bij ‘{q}’. Controleer de spelling of kies een plaats uit de lijst.', 'Locaties per plaats'),
+  da: S3('By, bydel eller postnummer', 'Ingen klinik passer til »{q}«. Tjek stavningen, eller vælg en by på listen.', 'Klinikker efter by'),
+  af: S3('Dorp, voorstad of poskode', 'Geen kliniek pas by “{q}” nie. Kontroleer die spelling of kies ’n dorp uit die lys.', 'Klinieke volgens dorp'),
+  el: S3('Πόλη, περιοχή ή ταχυδρομικός κώδικας', 'Κανένα ιατρείο δεν αντιστοιχεί σε «{q}». Ελέγξτε την ορθογραφία ή επιλέξτε πόλη από τη λίστα.', 'Ιατρεία ανά πόλη'),
+  ht: S3('Vil, katye oswa kòd postal', 'Pa gen klinik ki koresponn ak “{q}”. Verifye òtograf la oswa chwazi yon vil nan lis la.', 'Klinik pa vil'),
+  vi: S3('Thành phố, quận hoặc mã bưu chính', 'Không có phòng khám nào khớp với “{q}”. Hãy kiểm tra chính tả hoặc chọn một thành phố trong danh sách.', 'Phòng khám theo thành phố'),
+  ko: S3('도시, 지역 또는 우편번호', '“{q}”에 맞는 의원이 없습니다. 철자를 확인하거나 목록에서 도시를 선택하세요.', '도시별 의원'),
+  ja: S3('市区町村、地区または郵便番号', '「{q}」に一致するクリニックはありません。つづりを確認するか、一覧から市区町村を選んでください。', '市区町村別のクリニック'),
+  zh: S3('城市、区或邮政编码', '没有与“{q}”匹配的诊所。请检查拼写，或从列表中选择城市。', '按城市查看诊所'),
+  'zh-Hant': S3('城市、區或郵遞區號', '沒有符合「{q}」的診所。請檢查拼字，或從清單中選擇城市。', '依城市查看診所'),
+  ar: S3('المدينة أو الحي أو الرمز البريدي', 'لا توجد عيادة تطابق «{q}». تحقّق من الإملاء أو اختر مدينة من القائمة.', 'العيادات حسب المدينة'),
+  sw: S3('Mji, mtaa au msimbo wa posta', 'Hakuna kliniki inayolingana na “{q}”. Angalia tahajia au chagua mji kutoka kwenye orodha.', 'Kliniki kwa mji'),
+  tr: S3('Şehir, semt veya posta kodu', '“{q}” ile eşleşen klinik yok. Yazımı kontrol edin veya listeden bir şehir seçin.', 'Şehre göre klinikler'),
+  is: S3('Bær, hverfi eða póstnúmer', 'Engin stofa passar við „{q}“. Athugaðu stafsetninguna eða veldu bæ af listanum.', 'Stofur eftir bæjum'),
+  ms: S3('Bandar, kawasan atau poskod', 'Tiada klinik yang sepadan dengan “{q}”. Semak ejaan atau pilih bandar daripada senarai.', 'Klinik mengikut bandar'),
+  id: S3('Kota, kecamatan, atau kode pos', 'Tidak ada klinik yang cocok dengan “{q}”. Periksa ejaannya atau pilih kota dari daftar.', 'Klinik menurut kota'),
+  th: S3('เมือง เขต หรือรหัสไปรษณีย์', 'ไม่พบคลินิกที่ตรงกับ “{q}” โปรดตรวจสอบการสะกด หรือเลือกเมืองจากรายการ', 'คลินิกตามเมือง'),
+  pl: S3('Miejscowość, dzielnica lub kod pocztowy', 'Żadna placówka nie pasuje do „{q}”. Sprawdź pisownię lub wybierz miejscowość z listy.', 'Placówki według miejscowości'),
+  uk: S3('Місто, район або поштовий індекс', 'Жодна клініка не відповідає «{q}». Перевірте написання або виберіть місто зі списку.', 'Клініки за містами'),
+  hi: S3('शहर, इलाका या पिन कोड', '“{q}” से कोई क्लिनिक मेल नहीं खाता। वर्तनी जाँचें या सूची से कोई शहर चुनें।', 'शहर के अनुसार क्लिनिक'),
+  ka: S3('ქალაქი, უბანი ან საფოსტო ინდექსი', '„{q}“-ს არცერთი კლინიკა არ შეესაბამება. შეამოწმეთ მართლწერა ან აირჩიეთ ქალაქი სიიდან.', 'კლინიკები ქალაქების მიხედვით'),
+  ru: S3('Город, район или почтовый индекс', 'Ни одна клиника не соответствует «{q}». Проверьте написание или выберите город из списка.', 'Клиники по городам'),
+  fil: S3('Lungsod, distrito o postal code', 'Walang klinikang tumutugma sa “{q}”. Suriin ang baybay o pumili ng lungsod mula sa listahan.', 'Mga klinika ayon sa lungsod'),
+  he: S3('עיר, שכונה או מיקוד', 'אין מרפאה שמתאימה ל־„{q}”. יש לבדוק את האיות או לבחור עיר מהרשימה.', 'מרפאות לפי עיר'),
+  ta: S3('நகரம், பகுதி அல்லது PIN குறியீடு', '“{q}” உடன் பொருந்தும் கிளினிக் எதுவும் இல்லை. எழுத்துப்பிழையைச் சரிபார்க்கவும் அல்லது பட்டியலிலிருந்து ஒரு நகரத்தைத் தேர்ந்தெடுக்கவும்.', 'நகர வாரியாகக் கிளினிக்குகள்'),
+  zu: S3('Idolobha, isifunda noma ikhodi yeposi', 'Awukho umtholampilo ohambisana no-“{q}”. Hlola ukupela noma ukhethe idolobha ohlwini.', 'Imitholampilo ngedolobha'),
+};

@@ -566,12 +566,19 @@ export const castBuilderStatus = () => ({ running: !!timer, busy, ...(cfg || {})
 // the panel asks on every load. The status shows a cached answer up to 2 min old; the builder's own pick is never cached.
 const NEXT_CACHE_MS = 2 * MIN;
 let nextCache = null;
-export async function castBuilderInfo({ next = nextToBuild, cacheMs = NEXT_CACHE_MS } = {}) {
+export async function castBuilderInfo({ next = nextToBuild, cacheMs = NEXT_CACHE_MS, statusTimeoutMs = 5000 } = {}) {
   let nextUp = null;
   if (nextCache && next === nextToBuild && Date.now() - nextCache.at < cacheMs) nextUp = nextCache.value;
   else {
-    try { const id = await next(); if (id) nextUp = { id, name: getEntity(id)?.name || id }; }
+    // 2026-12-09: picking the next person embeds the cast (rolePicks), and an embedder that stalls made this status route
+    // hang for good. The status answers within statusTimeoutMs; "next" is then reported as pending and not cached.
+    let timedOut = false;
+    try {
+      const id = await Promise.race([next(), new Promise(r => setTimeout(() => { timedOut = true; r(null); }, statusTimeoutMs).unref?.())]);
+      if (id) nextUp = { id, name: getEntity(id)?.name || id };
+    }
     catch (err) { console.error(`[cast-build] next to build: ${err.message}`); }
+    if (timedOut) return { ...castBuilderStatus(), buildsTonight: buildsTonight(Date.now()), next: null, nextPending: true };
     if (next === nextToBuild) nextCache = { at: Date.now(), value: nextUp };
   }
   return { ...castBuilderStatus(), buildsTonight: buildsTonight(Date.now()), next: nextUp };

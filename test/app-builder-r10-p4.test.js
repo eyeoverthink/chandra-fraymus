@@ -161,7 +161,10 @@ test('milestoneBudget is sized from the context window and never above the fixed
   const small = milestoneBudget(4096), mid = milestoneBudget(16384), big = milestoneBudget(131072);
   assert.ok(small.maxInputTokens < mid.maxInputTokens && mid.maxInputTokens <= big.maxInputTokens);
   assert.ok(small.maxOutputTokens < mid.maxOutputTokens);
-  assert.ok(big.maxInputTokens <= 40000 && big.maxOutputTokens <= 48000, 'never above the profile caps');
+  // never above the app profile's limits (the input cap is the limit, 65536 estimate tokens, not the 40000 default)
+  assert.ok(big.maxInputTokens <= 65536 && big.maxOutputTokens <= 48000, 'never above the profile limits');
+  assert.ok(milestoneBudget(32768).maxInputTokens > 40000, 'a 32k window gets more than the default');
+  assert.equal(milestoneBudget(16384).maxInputTokens, Math.floor((16384 * 0.9 - 4096) * 3.6), '16k windows are unchanged');
   for (const ctx of [4096, 8192, 16384, 32768]) {
     const b = milestoneBudget(ctx);
     assert.ok(b.maxInputTokens <= ctx * 3.6 * 0.9, `${ctx}: the prompt fits the window`);

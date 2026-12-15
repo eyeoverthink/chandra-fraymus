@@ -74,7 +74,8 @@ fleet.addFleetTools(createSupportTools({ actions: createSupportActions({ db, bac
 const call = (name, args = {}) => ({ role: 'assistant', content: '', tool_calls: [{ function: { name, arguments: args } }] });
 const say = content => ({ role: 'assistant', content });
 const approvalsFor = runId => db.prepare('SELECT id, tool, args, status, created_at FROM approvals WHERE run_id = ? ORDER BY created_at').all(runId);
-const backdate = (id, ms) => db.prepare('UPDATE approvals SET created_at = ? WHERE id = ?').run(Date.now() - ms, id);
+// the whole request is backdated, the customer's messages with the card (round-19 final review: a customer turn newer than the card re-opens it)
+const backdate = (id, ms) => { const t = Date.now() - ms; db.prepare('UPDATE approvals SET created_at = ? WHERE id = ?').run(t, id); db.prepare('UPDATE messages SET created_at = ? WHERE thread_id = (SELECT thread_id FROM approvals WHERE id = ?)').run(t - 1000, id); };
 const H = 3600_000;
 async function until(fn, ms = 20_000) { const end = Date.now() + ms; while (Date.now() < end) { const v = fn(); if (v) return v; await new Promise(r => setTimeout(r, 50)); } return fn(); }
 
@@ -150,7 +151,8 @@ test('P4b: money approvals live 72 h (4 days: expired, nothing refunded; 2 days:
   assert.equal((await fleet.decideApproval('local', old.id, true)).status, 'expired');
   assert.equal(refunded(), 0);
   const recent = await refundRun(); backdate(recent.id, 2 * 24 * H);
-  const ok = await fleet.decideApproval('local', recent.id, true);
+  // round-19 review: the customer named no order, so the person confirms the amount (the one money gate)
+  const ok = await fleet.decideApproval('local', recent.id, true, null, { confirmAmount: 10 });
   assert.notEqual(ok.status, 'expired'); assert.equal(refunded(), 10);
   assert.equal(fleet.approvalTtlMs('sms.send'), 24 * H);
   assert.equal(fleet.approvalTtlMs('support.refund'), 72 * H);

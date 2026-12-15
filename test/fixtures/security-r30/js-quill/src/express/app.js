@@ -1,0 +1,11 @@
+import express from 'express';
+import { bearer } from './auth.js';
+import visits from './visits.js';
+import files from './files.js';
+const app = express();
+app.disable('x-powered-by');
+app.use(express.json({ limit: '100kb' }));
+app.use('/api', bearer);
+app.use('/api', visits);
+app.use('/api', files);
+app.listen(Number(process.env.PORT || 4000));

@@ -36,6 +36,7 @@
 // (addressLines). The gate checks header/footer boxes for overlaps at 1440/1024/390 (checkLayout). ZIP sort with
 // nearby: true turns itself off with a warning when no bundled table covers the clinics.
 
+import { locationCardSvg, coordsLabel, mapLinks, validGeo, MAP_CSS } from './site-map.js';
 import { artPhoto } from './site-art.js';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -43,9 +44,15 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, wri
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { chromiumSandboxArgs } from '../browser/sandbox-flags.js';
-import { pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
-import { NATIONAL_POSTAL } from './postal-centroids.js';
-import { DATE_LETTERS_EXTRA, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, UI_EXTRA } from './site-ui-strings.js';
+import { nationalTable, pickZipTable, postalKey, ZIP_TABLES, zipLookup } from './zip-centroids.js';
+import { placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlPlain, siteUrlProblem } from './public-url.js';
+import { searchNorm } from './digits.js';
+import { knownTownNames, namesOf } from './city-names.js';
+import { NATIONAL_POSTAL, POSTAL_FORMATS } from './postal-centroids.js';
+import { BUILDER_WRITTEN_LOCALES, DATE_LETTERS_EXTRA, FORM_ERRORS, LOCALE_INFO_EXTRA, SAMPLE_EXTRA, SEARCH_UI, UI_EXTRA, AREA_UI, localeChain, pickLocale } from './site-ui-strings.js';
+import { starterKeyOf } from './site-starter-i18n.js';
+import { checkEmergencyNumber } from './emergency-numbers.js';
+import { bidiFields, bidiMessage } from './bidi.js';
 
 export class SiteBuildError extends Error {
   constructor(problems) { super(`site build failed:\n- ${problems.join('\n- ')}`); this.name = 'SiteBuildError'; this.problems = problems; }
@@ -53,6 +60,65 @@ export class SiteBuildError extends Error {
 
 // ── small helpers ─────────────────────────────────────────────────────────────────────────────────────────────────
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+/** A clinic (or any item) with usable coordinates: geo { lat, lng } numeric and on the globe. */
+const hasGeo = c => { const la = Number(c?.geo?.lat), lo = Number(c?.geo?.lng); return c?.geo != null && Number.isFinite(la) && Number.isFinite(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180; };
+/**
+ * Round 18: how a clinic finder sorts by distance. The postal table (the automatic choice over all clinics, else a
+ * national table for the country with the most placeable clinics) that places the most clinics wins; a clinic is placed
+ * by its own geo, else by its postcode in that table, read only in the table's own country (a Lviv 79000 is never looked
+ * up as a Polish code). tbl null with two or more geo clinics: the area picker. on: at least two clinics can be placed
+ * (one, on a one-clinic site). Returns { tbl, areas, on, sortable: Set, uncovered: [] }.
+ */
+// Round 21: countries whose postcodes contain letters (R21: the Canadian box opened a digits keypad for "H2X 1Y4").
+// The postcode box is inputmode="text" when any clinic country is one of these, any clinic's code has a letter, or a
+// table the finder reads is alphanumeric; "numeric" only when every code is digits.
+export const ALPHA_POSTCODE_COUNTRIES = new Set(['CA', 'GB', 'UK', 'IE', 'NL', 'MT', 'AR', 'BN', 'SZ', 'SO', 'JM', 'GG', 'JE', 'IM', 'FK', 'GI', 'SH', 'PN', 'TC', 'KY', 'VG', 'BM', 'LC']);
+export function postcodeHasLetters(items = [], tbl = null, more = null) {
+  if (tbl?.alpha || (more || []).some(m => m.alpha)) return true;
+  return items.some(c => ALPHA_POSTCODE_COUNTRIES.has(String(c.address?.country || '').toUpperCase().trim()) || /\p{L}/u.test(String(c.address?.postalCode || '')));
+}
+function finderPlan(s) {
+  const items = s.items || [];
+  const explicit = isObj(s.nearby) && s.nearby.table;
+  const cc = c => String(c.address?.country || '').toUpperCase().trim();
+  const inTable = (tbl, c) => {
+    if (!tbl) return false;
+    if (!explicit && cc(c) && (tbl.national ? cc(c) !== String(tbl.cc).toUpperCase() : !['US', 'CA'].includes(cc(c)))) return false;
+    return !!zipLookup(tbl, c.address?.postalCode);
+  };
+  let placed = tbl => items.filter(c => hasGeo(c) || inTable(tbl, c));
+  const pick = list => pickZipTable(s.nearby, list.map(c => c.address?.postalCode), { countries: list.map(c => c.address?.country) });
+  const candidates = [pick(items)];
+  if (!explicit && !candidates[0]) for (const country of new Set(items.map(cc).filter(Boolean))) candidates.push(pick(items.filter(c => cc(c) === country)));
+  let tbl = null, best = -1;
+  for (const t of candidates.filter(Boolean)) { const n = placed(t).length; if (n > best) { tbl = t; best = n; } }
+  // round 19: a network across countries also reads every other clinic country's own national table (R19: 50 German
+  // and 10 Austrian clinics; Austrians could not sort and the Austrian clinics had no distance). tbl.more holds them;
+  // each clinic is placed only by its own country's table, and a visitor's code by the table whose format it has
+  if (tbl?.national && !explicit) {
+    const more = [...new Set(items.map(cc).filter(Boolean))].filter(k => k !== String(tbl.cc).toUpperCase()).map(nationalTable).filter(Boolean);
+    if (more.length) tbl = { ...tbl, more };
+  }
+  const posIn = c => {
+    if (hasGeo(c)) return [Number(c.geo.lat), Number(c.geo.lng)];
+    if (!tbl) return null;
+    if (inTable(tbl, c)) return zipLookup(tbl, c.address?.postalCode);
+    const own = (tbl.more || []).find(t => String(t.cc).toUpperCase() === cc(c));
+    return own ? zipLookup(own, c.address?.postalCode) : null;
+  };
+  if (tbl?.more) { const p = items.filter(c => posIn(c)); placed = () => p; }
+  const sortable = tbl ? placed(tbl) : items.filter(hasGeo);
+  const areas = !tbl && sortable.length > 1;
+  const on = !!s.nearby && (tbl ? sortable.length >= Math.min(2, items.length) && sortable.length > 0 : areas);
+  return { tbl: on || explicit ? tbl : null, areas: on && areas, on: on || !!explicit, sortable: new Set(sortable), uncovered: items.filter(c => !sortable.includes(c)), pos: posIn };
+}
+// round 20 review: Hebrew, Arabic, Tamil and Hindi pages get slugs in their own script (/he/מציאת-מרפאה/), written to disk
+// as is and percent-encoded in every link (encPath); the English slugs those pages had before stay as redirect pages
+export const NATIVE_SLUG_LOCALES = ['he', 'ar', 'ta', 'hi'];
+const slugifyNative = s => String(s || '').normalize('NFC').toLowerCase().replace(/[^\p{L}\p{M}\p{N}]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 60).replace(/-+$/, '');
+const encPath = p => String(p).split('/').map(x => (x === '' || x === '.' || x === '..' ? x : encodeURIComponent(x))).join('/');
+// the English slug each starter page had in these locales before round 20 (kept working as a redirect)
+const OLD_SLUGS = { contact: 'contact', rooms: 'rooms', experiences: 'experiences', book: 'book', clinics: 'find-a-clinic', providers: 'our-clinicians', request: 'request-an-appointment', privacy: 'privacy' };
 const slugify = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
 const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
 const paragraphs = v => (Array.isArray(v) ? v : String(v || '').split(/\n\s*\n/)).map(s => String(s).trim()).filter(Boolean);
@@ -74,7 +140,7 @@ export const isUntranslated = x => isObj(x) && x.needsTranslation === true && ty
 // size, opening hours, a policy, a service list, a bio) marks the object holding it: placeholder: ['price', 'hours'].
 // The preview shows a visible "sample" note on that section, the build report lists them, the CMS review list shows
 // them, and a publish build (buildSite { publish: true }) refuses until each is edited or confirmed by a person.
-const PLACEHOLDER_SKIP = new Set(['ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims']);
+const PLACEHOLDER_SKIP = new Set(['englishForNow', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'claims', 'emergency']);
 /** Every object in the spec that still carries placeholder facts: [{ path, fields, label }]. */
 export function placeholderList(spec) {
   const out = [];
@@ -83,7 +149,7 @@ export function placeholderList(spec) {
     if (Array.isArray(node)) return node.forEach((v, i) => walk(v, `${path}[${i}]`));
     if (!isObj(node)) return;
     const f = node.placeholder === true ? ['*'] : Array.isArray(node.placeholder) ? node.placeholder.filter(x => typeof x === 'string') : [];
-    if (f.length) out.push({ path: path || '(site)', fields: f, label: String(label(node)).slice(0, 80) });
+    if (f.length) out.push({ path: path || '(site)', fields: f, label: String(label(node)).slice(0, 80), ...(typeof node.reviewNote === 'string' ? { note: node.reviewNote } : {}) });
     for (const [k, v] of Object.entries(node)) if (k !== 'placeholder' && !PLACEHOLDER_SKIP.has(k) && v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k);
   };
   walk(spec, '');
@@ -95,6 +161,8 @@ const SAMPLE_UI = {
   es: { badge: 'Ejemplo', note: 'No figura en su brief, se muestra como ejemplo: {list}. Edite o confirme cada elemento en el CMS antes de publicar.', page: 'Vista previa: {n} texto(s) de esta página se muestran en {from} porque aún no hay texto en {lang}. Tradúzcalos en el CMS antes de publicar.', chrome: 'Vista previa: el menú, los botones y el formulario se muestran en inglés hasta que se añadan los textos de interfaz en {lang}.' },
 };
 const FIELD_LABEL = { illustrative: 'illustrative generated photo (replace it with a real photo, or confirm it)', note: 'emergency number', price: 'price', 'price.from': 'price', sizeM2: 'size', sleeps: 'occupancy', hours: 'opening hours', services: 'services', text: 'description', body: 'text', a: 'answer', bio: 'bio', notice: 'reply time', description: 'description', title: 'name', street: 'address', items: 'items', '*': 'all details' };
+/** Round 20: the owner-facing names of sample fields (the Site CMS review list). */
+export const FIELD_LABELS = FIELD_LABEL;
 /** Whether v is a { <locale>: text } object for a site with these locale codes. */
 export function isLocalised(v, codes) {
   if (!isObj(v)) return false;
@@ -102,7 +170,7 @@ export function isLocalised(v, codes) {
   return keys.length > 0 && keys.every(k => LOC_KEY.test(k)) && keys.some(k => codes.has(k.toLowerCase())) && Object.values(v).every(isCell);
 }
 // subtrees that hold configuration, not copy
-const NOT_COPY = new Set(['ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims']);
+const NOT_COPY = new Set(['englishForNow', 'ui', 'params', 'hidden', 'palette', 'fonts', 'copy', 'security', 'geo', 'translations', 'claims', 'mapArt', 'emergency']);
 /** Visit every localised value in a spec: fn(value, path). */
 export function eachLocalised(spec, codes, fn) {
   const walk = (node, path) => {
@@ -124,7 +192,7 @@ export function localeProblems(spec, { strictTranslations = false } = {}) {
   eachLocalised(spec, codes, (v, path) => {
     for (const c of codes) {
       if (!cellText(v[c]).trim()) out.push(`${path}: no text for "${c}" (a page never falls back to another language)`);
-      else if (isUntranslated(v[c])) untranslated.push({ path: `${path}.${c}`, locale: c, from: v[c].from || null });
+      else if (isUntranslated(v[c])) untranslated.push({ path: `${path}.${c}`, locale: c, from: v[c].from || null, text: v[c].text });
       else if (isObj(v[c]) && v[c].needsReview) review.push(`${path}.${c}`);
     }
   });
@@ -230,22 +298,34 @@ export function enforcePalette(input = {}, { strict = false } = {}) {
 const UI = {
   en: { skip: 'Skip to content', menu: 'Menu', mainNav: 'Main', langNav: 'Language', footerNav: 'Footer', breadcrumb: 'Breadcrumb', home: 'Home', book: 'Book a stay', arrival: 'Arrival', departure: 'Departure', adults: 'Adults', children: 'Children', rooms: 'Rooms', roomType: 'Room or suite', anyRoom: 'Any room or suite', promo: 'Promo code (optional)', search: 'Check availability', guests: 'Guests', stay: 'Your stay', errDates: 'Your departure date must be after your arrival date.', errRequired: 'Please choose an arrival and a departure date.', bookingNote: 'You will continue to our secure reservations partner to choose a rate and confirm. No payment is taken on this page.', from: 'From', perNight: 'per night', directions: 'Get directions', openMap: 'Open the map', notFound: 'Page not found', notFoundText: 'The page you were looking for has moved or no longer exists.', backHome: 'Return to the home page', address: 'Address', contact: 'Contact', follow: 'Follow us', rights: 'All rights reserved.', phone: 'Telephone', email: 'Email', dateHint: 'Format: {format}', sleeps: 'Sleeps', size: 'Size',
     request: 'Request an appointment', finderFilter: 'Filter clinics', byService: 'Service', byCity: 'City', allServices: 'All services', allCities: 'All cities', finderCount: '{n} of {total} clinics shown', finderNone: 'No clinic matches these filters. Choose “All” to see every clinic.', hours: 'Opening hours', services: 'Services', specialties: 'Specialties', languages: 'Languages', clinic: 'Clinic', acceptingNew: 'Accepting new patients', yourDetails: 'Your details', yourVisit: 'Your visit', fName: 'Full name', fEmail: 'Email', fPhone: 'Phone number', fContactMethod: 'How should we contact you?', contactPhone: 'Phone call', contactEmail: 'Email', fClinic: 'Clinic', anyClinic: 'Any clinic', fProvider: 'Clinician', anyProvider: 'No preference', fVisitType: 'Visit type', visitNew: 'New patient', visitReturning: 'Returning patient', fPreferredDate: 'Preferred date', fPreferredTime: 'Preferred time of day', timeAny: 'Any time', timeMorning: 'Morning', timeAfternoon: 'Afternoon', fReason: 'Reason for the visit (optional)', reasonHint: 'Share only what you are comfortable sharing.', optional: '(optional)', noticeTitle: 'Before you send', submitRequest: 'Send request', requestNote: 'We will contact you to confirm a time. Sending this form does not book an appointment.', privacy: 'Privacy notice',
-    property: 'Hotel', chooseProperty: 'Choose a hotel', errProperty: 'Please choose a hotel.', zipLabel: 'ZIP or postal code', zipSort: 'Sort by distance', zipSorted: 'Sorted by distance from {zip}. Distances are approximate.', zipSameArea: 'Sorted by distance from {zip}. Clinics in the same postal area cannot be told apart, so they are listed by name, any clinic with exactly this code first. Distances are approximate.', zipUnknown: 'We do not know the code {zip}. The clinics are shown in the usual order.', distanceAway: 'About {d} away' },
+    property: 'Hotel', chooseProperty: 'Choose a hotel', errProperty: 'Please choose a hotel.', zipLabel: 'ZIP or postal code', zipSort: 'Sort by distance', zipSorted: 'Sorted by distance from {zip}. Distances are approximate.', zipSameArea: 'Sorted by distance from {zip}. Clinics in the same postal area cannot be told apart, so they are listed by name, any clinic with exactly this code first. Distances are approximate.', zipUnknown: 'We do not know the code {zip}. The clinics are shown in the usual order.', distanceAway: 'About {d} away', distanceUnknown: 'Distance unknown' },
   fr: { skip: 'Aller au contenu', menu: 'Menu', mainNav: 'Principale', langNav: 'Langue', footerNav: 'Pied de page', breadcrumb: "Fil d'Ariane", home: 'Accueil', book: 'Réserver', arrival: 'Arrivée', departure: 'Départ', adults: 'Adultes', children: 'Enfants', rooms: 'Chambres', roomType: 'Chambre ou suite', anyRoom: 'Toutes les chambres et suites', promo: 'Code promotionnel (facultatif)', search: 'Voir les disponibilités', guests: 'Voyageurs', stay: 'Votre séjour', errDates: "La date de départ doit être postérieure à la date d'arrivée.", errRequired: "Veuillez choisir une date d'arrivée et une date de départ.", bookingNote: 'Vous serez redirigé vers notre partenaire de réservation sécurisé pour choisir un tarif et confirmer. Aucun paiement n’est demandé sur cette page.', from: 'À partir de', perNight: 'par nuit', directions: "Obtenir l'itinéraire", openMap: 'Ouvrir la carte', notFound: 'Page introuvable', notFoundText: "La page que vous cherchez a été déplacée ou n'existe plus.", backHome: "Retour à l'accueil", address: 'Adresse', contact: 'Contact', follow: 'Nous suivre', rights: 'Tous droits réservés.', phone: 'Téléphone', email: 'Courriel', dateHint: 'Format : {format}', sleeps: 'Capacité', size: 'Surface',
     request: 'Demander un rendez-vous', finderFilter: 'Filtrer les centres', byService: 'Service', byCity: 'Ville', allServices: 'Tous les services', allCities: 'Toutes les villes', finderCount: '{n} centre(s) affiché(s) sur {total}', finderNone: 'Aucun centre ne correspond à ces filtres. Choisissez « Tous » pour tout afficher.', hours: "Heures d'ouverture", services: 'Services', specialties: 'Spécialités', languages: 'Langues', clinic: 'Centre', acceptingNew: 'Accepte de nouveaux patients', yourDetails: 'Vos coordonnées', yourVisit: 'Votre consultation', fName: 'Nom complet', fEmail: 'Courriel', fPhone: 'Numéro de téléphone', fContactMethod: 'Comment souhaitez-vous être contacté ?', contactPhone: 'Appel téléphonique', contactEmail: 'Courriel', fClinic: 'Centre', anyClinic: "N'importe quel centre", fProvider: 'Praticien', anyProvider: 'Sans préférence', fVisitType: 'Type de consultation', visitNew: 'Nouveau patient', visitReturning: 'Patient déjà suivi', fPreferredDate: 'Date souhaitée', fPreferredTime: 'Moment de la journée', timeAny: "N'importe quand", timeMorning: 'Matin', timeAfternoon: 'Après-midi', fReason: 'Motif de la consultation (facultatif)', reasonHint: 'Ne partagez que ce que vous souhaitez partager.', optional: '(facultatif)', noticeTitle: 'Avant d’envoyer', submitRequest: 'Envoyer la demande', requestNote: 'Nous vous contacterons pour confirmer un horaire. Ce formulaire ne réserve pas de rendez-vous.', privacy: 'Politique de confidentialité',
-    property: 'Hôtel', chooseProperty: 'Choisissez un hôtel', errProperty: 'Veuillez choisir un hôtel.', zipLabel: 'Code postal', zipSort: 'Trier par distance', zipSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', zipSameArea: 'Triés par distance depuis {zip}. Les distances sont approximatives. Les centres d’une même zone postale ne peuvent pas être départagés : ils sont classés par nom, celui qui a exactement ce code en premier.', zipUnknown: 'Nous ne connaissons pas le code {zip}. Les centres sont affichés dans l’ordre habituel.', distanceAway: 'À environ {d}' },
+    property: 'Hôtel', chooseProperty: 'Choisissez un hôtel', errProperty: 'Veuillez choisir un hôtel.', zipLabel: 'Code postal', zipSort: 'Trier par distance', zipSorted: 'Triés par distance depuis {zip}. Les distances sont approximatives.', zipSameArea: 'Triés par distance depuis {zip}. Les distances sont approximatives. Les centres d’une même zone postale ne peuvent pas être départagés : ils sont classés par nom, celui qui a exactement ce code en premier.', zipUnknown: 'Nous ne connaissons pas le code {zip}. Les centres sont affichés dans l’ordre habituel.', distanceAway: 'À environ {d}', distanceUnknown: 'Distance inconnue' },
   es: { skip: 'Saltar al contenido', menu: 'Menú', mainNav: 'Principal', langNav: 'Idioma', footerNav: 'Pie de página', breadcrumb: 'Ruta de navegación', home: 'Inicio', book: 'Reservar', arrival: 'Llegada', departure: 'Salida', adults: 'Adultos', children: 'Niños', rooms: 'Habitaciones', roomType: 'Habitación o suite', anyRoom: 'Cualquier habitación o suite', promo: 'Código promocional (opcional)', search: 'Ver disponibilidad', guests: 'Huéspedes', stay: 'Su estancia', errDates: 'La fecha de salida debe ser posterior a la de llegada.', errRequired: 'Elija una fecha de llegada y una de salida.', bookingNote: 'Continuará en la página segura de nuestro socio de reservas para elegir una tarifa y confirmar. En esta página no se cobra nada.', from: 'Desde', perNight: 'por noche', directions: 'Cómo llegar', openMap: 'Abrir el mapa', notFound: 'Página no encontrada', notFoundText: 'La página que busca se ha movido o ya no existe.', backHome: 'Volver a la página de inicio', address: 'Dirección', contact: 'Contacto', follow: 'Síganos', rights: 'Todos los derechos reservados.', phone: 'Teléfono', email: 'Correo electrónico', dateHint: 'Formato: {format}', sleeps: 'Capacidad', size: 'Superficie',
     request: 'Pedir una cita', finderFilter: 'Filtrar clínicas', byService: 'Servicio', byCity: 'Ciudad', allServices: 'Todos los servicios', allCities: 'Todas las ciudades', finderCount: 'Se muestran {n} de {total} clínicas', finderNone: 'Ninguna clínica coincide con estos filtros. Elija «Todos» para verlas todas.', hours: 'Horario', services: 'Servicios', specialties: 'Especialidades', languages: 'Idiomas', clinic: 'Clínica', acceptingNew: 'Acepta pacientes nuevos', yourDetails: 'Sus datos', yourVisit: 'Su consulta', fName: 'Nombre completo', fEmail: 'Correo electrónico', fPhone: 'Número de teléfono', fContactMethod: '¿Cómo prefiere que le contactemos?', contactPhone: 'Llamada telefónica', contactEmail: 'Correo electrónico', fClinic: 'Clínica', anyClinic: 'Cualquier clínica', fProvider: 'Profesional', anyProvider: 'Sin preferencia', fVisitType: 'Tipo de consulta', visitNew: 'Paciente nuevo', visitReturning: 'Paciente actual', fPreferredDate: 'Fecha preferida', fPreferredTime: 'Momento del día', timeAny: 'Cualquier hora', timeMorning: 'Mañana', timeAfternoon: 'Tarde', fReason: 'Motivo de la consulta (opcional)', reasonHint: 'Comparta solo lo que desee compartir.', optional: '(opcional)', noticeTitle: 'Antes de enviar', submitRequest: 'Enviar solicitud', requestNote: 'Le contactaremos para confirmar la hora. Enviar este formulario no reserva una cita.', privacy: 'Aviso de privacidad',
-    property: 'Hotel', chooseProperty: 'Elija un hotel', errProperty: 'Elija un hotel.', zipLabel: 'Código postal', zipSort: 'Ordenar por distancia', zipSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', zipSameArea: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas. Las clínicas de la misma zona postal no se pueden distinguir: se listan por nombre, primero la que tiene exactamente este código.', zipUnknown: 'No conocemos el código {zip}. Las clínicas se muestran en el orden habitual.', distanceAway: 'A unos {d}' },
+    property: 'Hotel', chooseProperty: 'Elija un hotel', errProperty: 'Elija un hotel.', zipLabel: 'Código postal', zipSort: 'Ordenar por distancia', zipSorted: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas.', zipSameArea: 'Ordenadas por distancia desde {zip}. Las distancias son aproximadas. Las clínicas de la misma zona postal no se pueden distinguir: se listan por nombre, primero la que tiene exactamente este código.', zipUnknown: 'No conocemos el código {zip}. Las clínicas se muestran en el orden habitual.', distanceAway: 'A unos {d}', distanceUnknown: 'Distancia desconocida' },
 };
 // round 6: de, it, pt, nl, da, af, el, ht, vi, ko, ja, zh, ar (server/media/site-ui-strings.js)
 Object.assign(UI, UI_EXTRA);
+// round 19: the request form's error messages (site-ui-strings.js FORM_ERRORS) in en / fr / es too
+for (const c of ['en', 'fr', 'es']) Object.assign(UI[c], FORM_ERRORS[c]);
+// round 22: the finder's search box (site-ui-strings.js SEARCH_UI), in every built-in table
+for (const [c, t] of Object.entries(SEARCH_UI)) UI[c] = { ...(UI[c] || {}), ...t };
 Object.assign(SAMPLE_UI, SAMPLE_EXTRA);
 /** The interface-string keys a locale is missing (built-in table + spec.ui), so the build can refuse English fallbacks. */
 export function missingUiStrings(code, specUi = {}) {
-  const base = String(code).split('-')[0];
-  const have = { ...(UI[base] || {}), ...(specUi?.[base] || {}), ...(specUi?.[code] || {}) };
+  const have = uiTable(code, specUi);
   return Object.keys(UI.en).filter(k => typeof have[k] !== 'string');
+}
+/**
+ * A locale's interface strings: built-in tables and spec.ui merged along localeChain (round 17: the full tag first, so
+ * zh-TW reads the Traditional table and never the Simplified one; pt-BR reads pt-BR, then pt). No English filled in.
+ */
+export function uiTable(code, specUi = {}) {
+  const out = {};
+  for (const k of localeChain(code).reverse()) Object.assign(out, UI[k] || {}, specUi?.[k] || {});
+  return out;
 }
 export const UI_LOCALES = Object.keys(UI);
 /** Built-in English interface strings (tests use them to prove a non-English page carries none). */
@@ -323,6 +403,9 @@ function httpsProblem(url, what) {
     return null;
   } catch { return `${what} must be an absolute https:// URL`; }
 }
+// round 19: what a telephone field accepts, for the browser's own check (no JavaScript) and the page script's: digits in
+// any script (\p{N}: Devanagari, Arabic-Indic, full-width) with spaces and + ( ) - . /, 5 to 40 characters
+export const TEL_PATTERN = '[\\p{N}\\s\\+\\(\\)\\-\\.\\/]{5,40}';
 const fieldList = s => (Array.isArray(s.fields) && s.fields.length ? s.fields : ['name', 'phone', 'email', 'contactMethod', 'clinic', 'visitType', 'preferredDate', 'preferredTime'])
   .map(f => (typeof f === 'string' ? { name: f } : { ...f }));
 
@@ -336,7 +419,9 @@ function normaliseSpec(raw) {
     // round 8: a regional tag (pt-BR, es-MX, en-GB, fr-CA, zh-TW) reads its base language's strings and keeps its full
     // tag (canonical case) in <html lang>, hreflang, og:locale and the switcher; its name says the region
     const tag = langTag(code), base = code.split('-')[0];
-    const [name0, og0] = LOCALE_INFO[base] || [code, code.replace('-', '_')];
+    // round 18 review: a language without a bundled name is named by its endonym (Čeština, not "cs")
+    const endonym = () => { try { const n = new Intl.DisplayNames([base], { type: 'language', fallback: 'none' }).of(base); return n ? n.charAt(0).toLocaleUpperCase(base) + n.slice(1) : code; } catch { return code; } };
+    const [name0, og0] = LOCALE_INFO[base] || [endonym(), code.replace('-', '_')];
     const regional = code.includes('-');
     const name = regional ? regionalName(tag, name0) : name0;
     const og = regional ? tag.replace('-', '_') : og0;
@@ -382,14 +467,25 @@ function normaliseSpec(raw) {
           // for how to add a region.
           const explicit = isObj(s.nearby) && s.nearby.table;
           if (explicit && !ZIP_TABLES[s.nearby.table]) problems.push(`${where}: nearby.table ${JSON.stringify(s.nearby.table)} is not a bundled postal-code table (have: ${Object.keys(ZIP_TABLES).join(', ')})`);
-          const tbl = pickZipTable(s.nearby, (s.items || []).map(c => c.address?.postalCode), { countries: (s.items || []).map(c => c.address?.country) });
-          // no table at all: name the clinics whose own code no bundled table knows (the ones that keep the others from sorting)
-          const uncovered = tbl ? (s.items || []).filter(c => !c.geo && !zipLookup(tbl, c.address?.postalCode)) : (u => (u.length ? u : s.items || []))((s.items || []).filter(c => !c.geo && !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] })));
+          // Round 17: a clinic with geo { lat, lng } needs no table; with geo on every clinic the finder sorts by distance
+          // from a clinic area the visitor picks. Round 18: a clinic that neither a table nor its own coordinates place is
+          // listed after the sortable ones, marked "distance unknown", instead of switching distance sort off for the
+          // whole network (R18: one clinic in Lviv, or one in Ankara without geo, did that). Sorting is off only when
+          // fewer than two clinics can be placed.
+          const plan = finderPlan(s);
+          const uncovered = plan.uncovered;
+          const named = list => list.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ');
+          const bundled = `bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}`;
           if (explicit) {
-            if (tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
-          } else if (!tbl || uncovered.length) {
-            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${uncovered.map(c => `${c.id} (${c.address?.postalCode || 'no postal code'})`).join(', ')} (bundled: every US ZIP code and Canadian postal code at area level, national tables for ${Object.keys(NATIONAL_POSTAL).join(', ')}, plus ${Object.keys(ZIP_TABLES).join(', ')}). Give each clinic geo { lat, lng }, or add a table to server/media/zip-centroids.js.`);
+            if (plan.tbl) for (const c of uncovered) problems.push(`${where} clinic ${c.id}: postal code ${JSON.stringify(c.address?.postalCode)} is not in ${plan.tbl.id}; give the clinic geo { lat, lng } so it can be sorted by distance`);
+          } else if (!plan.on) {
+            // name the clinics whose own code no bundled table knows (the ones that keep the others from sorting)
+            const own = uncovered.filter(c => !pickZipTable(true, [c.address?.postalCode], { countries: [c.address?.country] }));
+            if (own.length) uncovered.splice(0, uncovered.length, ...own);
+            warnings.push(`${where}: sort by distance is off: no bundled postal-code table covers ${named(uncovered)} (${bundled}). Give ${uncovered.length === 1 ? 'that clinic' : 'each of these clinics'} geo { lat, lng } (with geo on every clinic the finder sorts by distance from a clinic area the visitor picks), or add a table to server/media/zip-centroids.js.`);
             delete s.nearby;
+          } else if (uncovered.length) {
+            warnings.push(`${where}: sort by distance covers ${plan.sortable.size} of ${(s.items || []).length} clinics; ${named(uncovered)} ${uncovered.length === 1 ? 'is' : 'are'} listed after the others, marked "distance unknown": no bundled postal-code table covers ${uncovered.length === 1 ? 'it' : 'them'} and ${uncovered.length === 1 ? 'it has' : 'they have'} no geo (${bundled}). Give ${uncovered.length === 1 ? 'that clinic' : 'each of these clinics'} geo { lat, lng } to sort ${uncovered.length === 1 ? 'it' : 'them'} too.`);
           }
         }
       }
@@ -490,7 +586,7 @@ export function addressLines(a = {}, tt = v => cellText(v), lang = 'en', { withC
 }
 
 // pick a localised value: "text" | { en: "…", fr: "…" }
-function makeT(spec, { raw = false } = {}) {
+function makeT(spec, { raw = false, plain = false } = {}) {
   return (v, lang) => {
     if (v == null) return '';
     if (typeof v === 'string' || typeof v === 'number') return String(v);
@@ -499,7 +595,10 @@ function makeT(spec, { raw = false } = {}) {
     // reader sees exactly which strings are waiting; a publish build refuses such cells.
     // Round 6: the fallback text is also marked with its own language (langMark → <span lang="en" dir="ltr"> in the
     // page, WCAG 3.1.2), so an Arabic preview keeps English punctuation in order and screen readers switch voice.
-    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', `[${String(c.from || '?').toUpperCase()}] ${c.text}`) : cellText(c); }
+    // Round 21: never a "[EN]" marker in built output (R21: a screen reader read "[EN] I agree that…" aloud on /am/ and
+    // /mn/). The fallback is the source text itself, marked with its language (lang="en"); the preview banner and the
+    // owner's review list say which strings are waiting. `plain` is kept for callers; it no longer changes anything.
+    if (isObj(v)) { const c = v[lang] ?? v[spec.defaultLocale] ?? Object.values(v)[0] ?? ''; return isUntranslated(c) && !raw ? langMark(c.from || 'en', c.text) : cellText(c); }
     return String(v);
   };
 }
@@ -707,7 +806,7 @@ h1{font-size:clamp(2.6rem,7.2vw,6.2rem)}h2{font-size:clamp(2rem,4.6vw,3.5rem)}h3
 p{margin:0 0 1.1em;max-width:62ch}p:last-child{margin-bottom:0}
 .wrap{width:var(--wrap);margin-inline:auto}
 .sr{position:absolute!important;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap;border:0}
-.skip{position:absolute;left:1rem;top:-4rem;z-index:100;background:var(--dark);color:var(--on-dark);padding:.75rem 1.1rem;border-radius:2px;text-decoration:none}.skip:focus{top:1rem}
+.skip{position:absolute;inset-inline-start:1rem;top:-4rem;z-index:100;background:var(--dark);color:var(--on-dark);padding:.75rem 1.1rem;border-radius:2px;text-decoration:none}.skip:focus{top:1rem}
 :focus-visible{outline:3px solid var(--accent);outline-offset:3px;border-radius:1px}
 .on-dark :focus-visible,.hero :focus-visible,.site-footer :focus-visible{outline-color:var(--on-dark)}
 .eyebrow{font:600 .75rem/1.4 var(--body);letter-spacing:.24em;text-transform:uppercase;color:var(--accent);margin:0 0 1.25rem}
@@ -739,7 +838,7 @@ picture{display:contents}
 .hero h1{max-width:16ch;margin-bottom:1.5rem}.hero .lede{color:var(--on-dark);max-width:46ch;margin-bottom:2.25rem}
 .hero .eyebrow{color:var(--accent-dark)}
 .crumbs ol{list-style:none;display:flex;flex-wrap:wrap;gap:.6rem;margin:0 0 2rem;padding:0;font:600 .7rem/1.4 var(--body);letter-spacing:.2em;text-transform:uppercase}
-.crumbs li+li::before{content:"/";margin-right:.6rem;opacity:.7}.crumbs a{text-decoration:none}.crumbs a:hover{text-decoration:underline}
+.crumbs li+li::before{content:"/";margin-inline-end:.6rem;opacity:.7}.crumbs a{text-decoration:none}.crumbs a:hover{text-decoration:underline}
 /* sections */
 .sec{padding-block:var(--sec)}.sec--surface{background:var(--surface)}.sec--dark{background:var(--dark);color:var(--on-dark)}.sec--dark .eyebrow{color:var(--accent-dark)}.sec--dark .lede,.sec--dark .muted{color:var(--muted-dark)}.sec--dark .link{color:var(--accent-dark)}
 .head{display:grid;gap:1.25rem;margin-bottom:clamp(2.5rem,6vw,4.5rem);max-width:48rem}.head h2{margin:0}
@@ -763,7 +862,7 @@ picture{display:contents}
 .quotes figcaption{font:600 .72rem/1.5 var(--body);letter-spacing:.18em;text-transform:uppercase}.quotes figcaption span{display:block;color:var(--muted);font-weight:500}.sec--dark .quotes figcaption span{color:var(--muted-dark)}
 .loc{display:grid;gap:clamp(2.5rem,6vw,5rem)}@media (min-width:56rem){.loc{grid-template-columns:1fr 1fr;align-items:start}}
 .loc address{font-style:normal;font-size:1.1rem;line-height:1.7;margin-bottom:1.5rem}.loc dl{margin:0;display:grid;gap:1.25rem}.loc dt{font:600 .7rem/1.4 var(--body);letter-spacing:.2em;text-transform:uppercase;color:var(--muted)}.loc dd{margin:.25rem 0 0}
-.loc figure{margin:0}.loc img{width:100%;aspect-ratio:4/3;object-fit:cover}.loc .actions{display:flex;flex-wrap:wrap;gap:1rem 2rem;margin-top:2rem}
+.loc figure{margin:0}.loc img{width:100%;aspect-ratio:4/3;object-fit:cover}${MAP_CSS}.loc .actions{display:flex;flex-wrap:wrap;gap:1rem 2rem;margin-top:2rem}
 .faq{max-width:52rem;border-top:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
 .faq details{border-bottom:1px solid color-mix(in srgb,var(--line) 55%,transparent)}
 .faq summary{cursor:pointer;list-style:none;display:flex;justify-content:space-between;gap:1.5rem;padding:1.5rem 0;font:400 clamp(1.15rem,1.8vw,1.35rem)/1.35 var(--display)}
@@ -779,6 +878,9 @@ picture{display:contents}
 .field input:focus-visible,.field select:focus-visible{outline:3px solid var(--accent);outline-offset:1px}
 .field [aria-invalid="true"]{border-color:#a3261b;border-width:2px}
 .err{color:#a3261b;font-weight:600;min-height:1.5em;margin:0}
+.field-err{display:block;color:#a3261b;font-weight:600;font-size:.85rem;margin:0}
+.err-summary{border:2px solid #a3261b;padding:1rem 1.25rem;background:var(--bg);color:var(--text)}.err-summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.err-summary h3{margin:0 0 .5rem;font:600 1rem/1.4 var(--body);color:#a3261b}.err-summary ul{margin:0;padding-inline-start:1.25rem;display:grid;gap:.25rem}.err-summary a{color:#a3261b;font-weight:600;display:inline-flex;align-items:center;min-height:max(24px,1.5rem);min-width:24px}
 .bform .note{font-size:.85rem;color:var(--muted);margin:0}
 .cta-band{text-align:center;display:grid;justify-items:center;gap:1.5rem}.cta-band p{margin-inline:auto}
 [hidden]{display:none!important}
@@ -788,6 +890,8 @@ picture{display:contents}
 /* clinic finder, providers, request form */
 .finder-controls{display:grid;gap:1.25rem;grid-template-columns:repeat(auto-fit,minmax(min(100%,14rem),1fr));max-width:40rem;margin-bottom:1rem}
 .finder-status{min-height:1.7em;color:var(--muted);margin-bottom:2rem}
+.finder-places{margin-top:2.5rem;overflow-wrap:anywhere}.finder-places h3{font-size:1.15rem;margin-bottom:.75rem}.finder-places ul{list-style:none;padding:0;margin:0}.finder-places li{margin:.4rem 0;line-height:1.75}.finder-places li ul{margin:.2rem 0 .8rem 1rem}.finder-region,.finder-town{font-weight:600}
+.field input[type=search]{-webkit-appearance:none;appearance:none}
 /* the JS-only finder forms take their place from the first paint (the "js" class is set in <head>), so revealing them
    does not shift the list (CLS); without JS they stay hidden and the plain list shows */
 .js [data-finder-controls][hidden],.js [data-finder-near][hidden]{display:grid!important}
@@ -805,7 +909,7 @@ picture{display:contents}
 .badge{display:inline-block;font:600 .72rem/1.4 var(--body);letter-spacing:.12em;text-transform:uppercase;border:1px solid var(--accent);color:var(--accent);padding:.3rem .7rem}
 .field textarea{font:inherit;font-size:1rem;color:var(--text);background:var(--bg);border:1px solid var(--line);border-radius:0;padding:.65rem .8rem;width:100%;resize:vertical}
 .field textarea:focus-visible{outline:3px solid var(--accent);outline-offset:1px}.field--wide{grid-column:1/-1}
-.notice{border-left:3px solid var(--accent);padding:.25rem 0 .25rem 1.25rem}.notice h3{font:600 .8rem/1.4 var(--body);letter-spacing:.16em;text-transform:uppercase;margin-bottom:.75rem}.notice p{font-size:.95rem}
+.notice{border-inline-start:3px solid var(--accent);padding-block:.25rem;padding-inline:1.25rem 0}.notice h3{font:600 .8rem/1.4 var(--body);letter-spacing:.16em;text-transform:uppercase;margin-bottom:.75rem}.notice p{font-size:.95rem}
 .check{display:flex;gap:.75rem;align-items:flex-start}.check input{width:1.5rem;height:1.5rem;margin:.15rem 0 0;accent-color:var(--accent);flex:none}
 /* footer */
 .site-footer{background:var(--dark);color:var(--on-dark);padding-block:clamp(4rem,9vw,7rem) 2.5rem;font-size:.95rem}
@@ -815,7 +919,7 @@ picture{display:contents}
 .fgrid>*{min-width:0}.site-footer .brand{flex:initial;max-width:100%}.site-footer .brand b{white-space:normal;overflow-wrap:anywhere;font-size:1.25rem;line-height:1.3}.site-footer .brand span{white-space:normal}
 /* preview only: placeholder facts and untranslated strings (a publish build refuses both, so no live page has these) */
 .sample-note{grid-column:1/-1;max-width:none;margin:1.5rem 0 0;padding:.6rem .9rem;background:#fff4c2;color:#1d1a10;border:2px dashed #7a5c00;font:500 .9rem/1.5 var(--body)}
-.sample-badge{display:inline-block;margin-right:.5rem;padding:.05rem .45rem;background:#1d1a10;color:#fff4c2;font:700 .72rem/1.5 var(--body);letter-spacing:.12em;text-transform:uppercase}
+.sample-badge{display:inline-block;margin-inline-end:.5rem;padding:.05rem .45rem;background:#1d1a10;color:#fff4c2;font:700 .72rem/1.5 var(--body);letter-spacing:.12em;text-transform:uppercase}
 .preview-banner{padding-block:.75rem}.preview-banner .sample-note{margin:.4rem 0}
 .site-footer h2{font:600 .72rem/1.4 var(--body);letter-spacing:.22em;text-transform:uppercase;color:var(--accent-dark);margin-bottom:1.25rem}
 .site-footer ul{list-style:none;margin:0;padding:0;display:grid;gap:.15rem}.site-footer ul a{display:inline-block;padding:.45rem 0;text-decoration:none}.site-footer a:hover{text-decoration:underline}
@@ -828,7 +932,12 @@ picture{display:contents}
 .card h3 a,.tperson h3 a{color:inherit;text-decoration:none}.card h3 a:hover,.tperson h3 a:hover,.card h3 a:focus-visible,.tperson h3 a:focus-visible{text-decoration:underline}
 .price .sample-badge,.tlabel .sample-badge{margin:0 0 0 .5rem;vertical-align:middle}
 /* request-form honeypot: off-screen and aria-hidden (people and screen readers never meet it; bots that fill every field do) */
-.hp{position:absolute!important;left:-10000px;top:auto;width:1px;height:1px;overflow:hidden}
+.hp{position:absolute!important;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+/* round 24: reflow at 320 CSS px (WCAG 1.4.10). A word longer than the line (a Tamil, Khmer or Malayalam heading, a
+   long email address) breaks inside itself instead of pushing the page sideways, and grid and flex children may shrink
+   below their longest word. The block is marked so a test can take it out and show what the gate would have missed. */
+/*r24-reflow*/body{overflow-wrap:anywhere}h1,h2,h3,h4,summary,legend{hyphens:auto}
+.head>*,.intro>*,.intro .body,.loc>*,.loc dl>*,.booking>*,.bform>*,.bform fieldset>*,.field>*,.cards>li,.card>*,.clinics>li,.clinic>*,.providers>li,.provider>*,.amen>li,.quotes>li,.gallery>li,.stats>div,.tpeople>li,.tperson>*,.finder-controls>*,.facts>*,.cta-band>*,.hero__inner>*,.faq summary,.check>*,.actions>*,.crumbs li,.tags li,.site-footer .fine>*{min-width:0}/*/r24-reflow*/
 /* progressive enhancement: content is always visible (no opacity 0, no visibility hidden, so a full-page capture, a
    print or a no-scroll reader sees every section); with JS, sections below the fold rise a few pixels as they enter */
 .js .pre.in{animation:rise .9s cubic-bezier(.2,.7,.2,1) both}
@@ -853,24 +962,43 @@ f.addEventListener('submit',function(e){msg.textContent='';[a,b,pr].forEach(func
 if(pr&&!pr.value){bad=pr;t=f.getAttribute('data-err-property')}else if(!a.value){bad=a;t=f.getAttribute('data-err-required')}else if(!b.value){bad=b;t=f.getAttribute('data-err-required')}else if(b.value<=a.value){bad=b;t=f.getAttribute('data-err-dates')}
 if(bad){e.preventDefault();bad.setAttribute('aria-invalid','true');msg.textContent=t;bad.focus()}})});
 d.querySelectorAll('form[data-request] input[data-min-today]').forEach(function(x){x.min=iso(new Date())});
-d.querySelectorAll('form[data-request]').forEach(function(f){var t0=Date.now(),min=Number(f.getAttribute('data-min-ms'))||0,hp=f.querySelector('[data-hp]'),el=f.querySelector('[data-elapsed]'),held=false;
-f.addEventListener('submit',function(e){var ms=Date.now()-t0;if(el)el.value=String(ms);if(hp&&hp.value){e.preventDefault();return}if(held){e.preventDefault();return}if(ms<min){e.preventDefault();held=true;setTimeout(function(){if(el)el.value=String(Date.now()-t0);HTMLFormElement.prototype.submit.call(f)},min-ms)}})});
+d.querySelectorAll('form[data-request]').forEach(function(f){var t0=Date.now(),min=Number(f.getAttribute('data-min-ms'))||0,hp=f.querySelector('[data-hp]'),el=f.querySelector('[data-elapsed]'),held=false,box=f.querySelector('[data-err-box]');
+if(box){f.noValidate=true;var A=function(k){return f.getAttribute(k)||''};
+var msgOf=function(x){var v=x.validity;if(v.valueMissing)return A(x.type==='checkbox'?'data-err-consent':'data-err-field');if(x.type==='tel'&&x.value&&(v.patternMismatch||(x.value.match(/\\p{N}/gu)||[]).length<5))return A('data-err-phone');if(v.typeMismatch&&x.type==='email')return A('data-err-email');if(v.rangeUnderflow&&x.type==='date')return A('data-err-date');return v.valid?'':A('data-err-field')};
+var slot=function(x){return d.getElementById(x.id+'-err')};
+var desc=function(x,on){var ids=(x.getAttribute('aria-describedby')||'').split(/\\s+/).filter(function(i){return i&&i!==x.id+'-err'});if(on)ids.push(x.id+'-err');if(ids.length)x.setAttribute('aria-describedby',ids.join(' '));else x.removeAttribute('aria-describedby')};
+var mark=function(x,m){x.setAttribute('aria-invalid','true');var s=slot(x);if(s){s.textContent=m;s.hidden=false;desc(x,true)}};
+var clear=function(x){x.removeAttribute('aria-invalid');var s=slot(x);if(s){s.textContent='';s.hidden=true;desc(x,false)}};
+var fields=function(){return[].filter.call(f.elements,function(x){return x.id&&x.name&&x.willValidate&&x.type!=='hidden'&&!x.hasAttribute('data-hp')})};
+var check=function(){var bad=[];fields().forEach(function(x){var m=msgOf(x);if(m){mark(x,m);bad.push([x,m])}else clear(x)});return bad};
+var fix=function(e){var x=e.target;if(x&&x.getAttribute&&x.getAttribute('aria-invalid')==='true'&&!msgOf(x))clear(x)};f.addEventListener('input',fix);f.addEventListener('change',fix)}
+f.addEventListener('submit',function(e){if(box&&!held){var bad=check(),ul=box.querySelector('ul');ul.textContent='';if(bad.length){e.preventDefault();bad.forEach(function(p){var li=d.createElement('li'),a=d.createElement('a'),lb=f.querySelector('label[for="'+p[0].id+'"]');a.href='#'+p[0].id;a.textContent=(lb?lb.textContent.trim()+': ':'')+p[1];a.addEventListener('click',function(ev){ev.preventDefault();p[0].focus()});li.appendChild(a);ul.appendChild(li)});box.hidden=false;box.focus();return}box.hidden=true}var ms=Date.now()-t0;if(el)el.value=String(ms);if(hp&&hp.value){e.preventDefault();return}if(held){e.preventDefault();return}if(ms<min){e.preventDefault();held=true;setTimeout(function(){if(el)el.value=String(Date.now()-t0);HTMLFormElement.prototype.submit.call(f)},min-ms)}})});
 var q=new URLSearchParams(location.search);d.querySelectorAll('form select[data-prefill]').forEach(function(s){var v=q.get(s.getAttribute('data-prefill'));if(v&&s.querySelector('option[value="'+v.replace(/[^a-z0-9-]/g,'')+'"]'))s.value=v.replace(/[^a-z0-9-]/g,'')});
 d.querySelectorAll('[data-finder]').forEach(function(f){var c=f.querySelector('[data-finder-controls]'),st=f.querySelector('[data-finder-status]'),items=[].slice.call(f.querySelectorAll('[data-clinic]'));if(!c)return;c.hidden=false;
 var sv=c.querySelector('[data-filter-service]'),ct=c.querySelector('[data-filter-city]');
 var run=function(){var s=sv?sv.value:'',k=ct?ct.value:'',n=0;items.forEach(function(li){var ok=(!s||(' '+li.getAttribute('data-services')+' ').indexOf(' '+s+' ')>=0)&&(!k||li.getAttribute('data-city')===k);li.hidden=!ok;if(ok)n++});
 st.textContent=n?c.getAttribute('data-count').replace('{n}',n).replace('{total}',items.length):c.getAttribute('data-none')};
 c.addEventListener('change',run);c.addEventListener('submit',function(e){e.preventDefault();run()})});
-d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km';n.hidden=false;
-n.addEventListener('submit',function(e){e.preventDefault();var raw=(n.querySelector('input').value||'').toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,10);
-if(cc){if(new RegExp(n.getAttribute('data-pat')).test(raw)){if(n.getAttribute('data-alpha')){var ow=raw.length>4?raw.slice(0,-3):raw;c=z[ow]||z[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=z[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
-if(!c){st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
+d.querySelectorAll('[data-finder-near]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),z=JSON.parse(n.getAttribute('data-zips')||'{}'),u=n.getAttribute('data-unit')==='mi'?'mi':'km',orig=[].slice.call(list.querySelectorAll('[data-clinic]'));n.hidden=false;
+var Z=[1632,1776,1984,2406,2534,2662,2790,2918,3046,3174,3302,3430,3558,3664,3792,3872,4160,4240,6112,6160,65296],fold=function(s){return s.replace(/\\p{Nd}/gu,function(ch){var c=ch.charCodeAt(0);for(var i=0;i<Z.length;i++)if(c>=Z[i]&&c<=Z[i]+9)return String(c-Z[i]);return ch})};
+n.addEventListener('submit',function(e){e.preventDefault();var inp=n.querySelector('input,select'),raw=fold((inp.value||'').normalize('NFKC')).toUpperCase().replace(/\\s+/g,''),k=/^\\d{5}-?\\d{4}$/.test(raw)?raw.slice(0,5):raw,cc=n.getAttribute('data-cc'),c=null,only=null,safe=raw.replace(/[^A-Z0-9-]/g,'').slice(0,16),note='';if(inp.tagName==='SELECT'&&inp.selectedIndex>=0){safe=inp.options[inp.selectedIndex].textContent;var one=inp.options[inp.selectedIndex].getAttribute('data-only');if(one){var li1=d.getElementById('clinic-'+one);orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});if(li1){list.insertBefore(li1,list.firstChild);var o1=li1.querySelector('[data-dist]');if(o1)o1.textContent=n.getAttribute('data-nodist')||''}st.textContent=safe+': '+(n.getAttribute('data-nodist')||'');return}}
+if(cc){var pre=/^([A-Z]{1,3})-(?=\\d)/.exec(raw),cands=[{cc:cc,fit:n.getAttribute('data-fit')||n.getAttribute('data-pat'),veh:n.getAttribute('data-veh'),lo:n.getAttribute('data-lo'),hi:n.getAttribute('data-hi'),alpha:n.getAttribute('data-alpha'),zips:z,name:n.getAttribute('data-name')}].concat(JSON.parse(n.getAttribute('data-more')||'[]'),JSON.parse(n.getAttribute('data-formats')||'[]'));if(pre){cands=cands.filter(function(t){return t.veh===pre[1]||String(t.cc).toUpperCase()===pre[1]});raw=raw.slice(pre[0].length)}k=raw;var fits=cands.filter(function(t){if(!t.fit||!new RegExp(t.fit).test(raw))return false;if(t.lo){var g=raw.replace(/\\D/g,'');if(!g||g.length>t.lo.length||g<t.lo.slice(0,g.length)||g>t.hi.slice(0,g.length))return false}return true});var withT=fits.filter(function(t){return t.zips}),pc=n.getAttribute('data-primary'),nm=function(t){return t.name||String(t.cc).toUpperCase()},ex=function(t){return(t.veh||String(t.cc).toUpperCase())+'-'+raw},lf=function(ts){var a=ts.map(nm);try{return new Intl.ListFormat(d.documentElement.lang,{type:'disjunction'}).format(a)}catch(x){return a.join(' / ')}};if(fits.length>1){var pt=pc?withT.filter(function(t){return String(t.cc).toLowerCase()===pc})[0]:null;if(pt){var oth=withT.filter(function(t){return t!==pt});note=(n.getAttribute('data-primary-msg')||'').replace('{country}',nm(pt)).replace('{zip}',safe)+(oth.length?' '+(n.getAttribute('data-primary-other')||'').replace('{others}',lf(oth)).replace('{example}',ex(oth[0])):'');fits=[pt]}else if(withT.length){orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});st.textContent=(n.getAttribute('data-ambiguous')||'').replace('{zip}',safe).replace('{countries}',lf(withT)).replace('{example}',ex(withT[0]));return}else fits=[]}var tb=fits[0];if(tb&&tb.zips){only=String(tb.cc).toLowerCase();var tz=tb.zips;if(tb.alpha){var ow=raw.length>4?raw.slice(0,-3):raw;c=tz[ow]||tz[ow.replace(/\\d.*$/,'')]||null}else for(var dg=raw.replace(/\\D/g,''),i=dg.length;i>0&&!c;i--)c=tz[dg.slice(0,i)]||null}}else c=z[k]||(/^\\d{5}$/.test(k)?z[k.slice(0,3)]:/^[A-Z]\\d[A-Z]/.test(k)?z[k.slice(0,2)]:null);
+if(!c){orig.forEach(function(li){list.appendChild(li);var o=li.querySelector('[data-dist]');if(o)o.textContent=''});st.textContent=n.getAttribute('data-unknown').replace('{zip}',safe);return}
 var R=u==='mi'?3958.8:6371,rad=Math.PI/180,fmt=new Intl.NumberFormat(d.documentElement.lang,{style:'unit',unit:u==='mi'?'mile':'kilometer',maximumFractionDigits:1});
 var nm=function(li){var t=li.querySelector('h3');return t?t.textContent:''},ex=function(li){return(li.getAttribute('data-postal')||'')===k},tie=false;
-var ds=[].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]});
+var ds=[].slice.call(list.querySelectorAll('[data-clinic]')).map(function(li){var la=parseFloat(li.getAttribute('data-lat')),lo=parseFloat(li.getAttribute('data-lng'));if(isNaN(la)||isNaN(lo)||(only&&li.getAttribute('data-cc')!==only))return[Infinity,li];var x=Math.sin((la-c[0])*rad/2),y=Math.sin((lo-c[1])*rad/2),h=x*x+Math.cos(la*rad)*Math.cos(c[0]*rad)*y*y;return[2*R*Math.asin(Math.sqrt(h)),li]});
 ds.forEach(function(p){p[2]=isFinite(p[0])&&ds.some(function(q){return q!==p&&Math.abs(q[0]-p[0])<0.05});if(p[2])tie=true});
-ds.sort(function(p,q){if(Math.abs(p[0]-q[0])>=0.05)return p[0]-q[0];if(ex(p[1])!==ex(q[1]))return ex(p[1])?-1:1;return nm(p[1]).localeCompare(nm(q[1]),d.documentElement.lang)}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=isFinite(p[0])&&!p[2]?n.getAttribute('data-away').replace('{d}',fmt.format(p[0])):''});
-st.textContent=n.getAttribute(tie?'data-same':'data-sorted').replace('{zip}',safe)})});
+ds.sort(function(p,q){if(Math.abs(p[0]-q[0])>=0.05)return p[0]-q[0];if(ex(p[1])!==ex(q[1]))return ex(p[1])?-1:1;return nm(p[1]).localeCompare(nm(q[1]),d.documentElement.lang)}).forEach(function(p){list.appendChild(p[1]);var o=p[1].querySelector('[data-dist]');if(o)o.textContent=!isFinite(p[0])?(n.getAttribute('data-nodist')||''):p[2]?'':n.getAttribute('data-away').replace('{d}',fmt.format(p[0]))});
+st.textContent=note||n.getAttribute(tie?'data-same':'data-sorted').replace('{zip}',safe)})});
+d.querySelectorAll('[data-finder-search]').forEach(function(n){var f=n.closest('[data-finder]'),st=f.querySelector('[data-finder-status]'),list=f.querySelector('.clinics'),inp=n.querySelector('input'),orig=[].slice.call(list.querySelectorAll('[data-clinic]'));
+var nd=function(c){return c>0&&/\\p{Nd}/u.test(String.fromCodePoint(c))},F=function(s){return s.replace(/\\p{Nd}/gu,function(ch){var c=ch.codePointAt(0),z=c;while(c-z<100&&nd(z-1))z--;return String((c-z)%10)})};
+var N=function(s){return F(String(s||'').normalize('NFKD')).replace(/\\p{M}+/gu,'').toLowerCase().replace(/[\\u064a\\u0649]/g,'\\u06cc').replace(/\\u0643/g,'\\u06a9').replace(/[\\u200c\\u200d]/g,'').replace(/[^\\p{L}\\p{N}]+/gu,' ').trim()};
+var go=function(v){var q=N(v),qc=q.replace(/ /g,''),dg=/\\d/.test(qc),k=0,ds=[];if(!q){orig.forEach(function(li){li.hidden=false;list.appendChild(li)});st.textContent='';return}
+orig.forEach(function(li,i){var s=0,pc=li.getAttribute('data-pc')||'';if(dg&&pc){if(pc===qc)s=1000;else if(pc.indexOf(qc)===0)s=600+qc.length;else{var L=0;while(L<qc.length&&L<pc.length&&qc.charAt(L)===pc.charAt(L))L++;if(L>=2)s=100+L}}
+(li.getAttribute('data-q')||'').split('|').forEach(function(p){if(!p)return;var t=p===q?900:p.indexOf(q)===0?700:(' '+p).indexOf(' '+q)>=0?500:q.length>2&&p.indexOf(q)>=0?300:0;if(dg)t=t/10;if(t>s)s=t});ds.push([s,i,li])});
+ds.sort(function(a,b){return b[0]-a[0]||a[1]-b[1]}).forEach(function(p){p[2].hidden=!p[0];list.appendChild(p[2]);var o=p[2].querySelector('[data-dist]');if(o)o.textContent='';if(p[0])k++});
+st.textContent=k?n.getAttribute('data-count').replace('{n}',k).replace('{total}',orig.length):n.getAttribute('data-none').replace('{q}',String(v).trim().slice(0,60))};
+n.addEventListener('submit',function(e){e.preventDefault();go(inp.value)});var q0=null;try{q0=new URLSearchParams(location.search).get('q')}catch(x){}if(q0){inp.value=q0.slice(0,60);go(q0)}});
 if('IntersectionObserver' in window&&!matchMedia('(prefers-reduced-motion: reduce)').matches){var io=new IntersectionObserver(function(es){es.forEach(function(e){if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}})},{rootMargin:'0px 0px -8% 0px'});
 d.querySelectorAll('[data-reveal]').forEach(function(el){if(el.getBoundingClientRect().top>innerHeight*1.05){el.classList.add('pre');io.observe(el)}})}
 })();
@@ -909,8 +1037,7 @@ export function measureHeader(spec) {
   const bs = spec.pages.flatMap(p => p.sections).find(isB);
   const perLocale = {}, navOnly = {};
   for (const l of spec.locales) {
-    const base = l.code.split('-')[0];
-    const ui = { ...UI.en, ...(UI[base] || {}), ...(spec.ui?.[base] || {}), ...(spec.ui?.[l.code] || {}) };
+    const ui = { ...UI.en, ...uiTable(l.code, spec.ui) };
     const up = s => String(s).toLocaleUpperCase(l.code);
     const row = { nav: navPages.map(x => up(t(x.navLabel || x.title, l.code))), langs: spec.locales.length > 1 ? spec.locales.map(langCode) : [], cta: bs ? up(bs.type === 'requestForm' ? ui.request : ui.book) : '' };
     perLocale[l.code] = headerWidth({ brand: up(t(spec.brand.name, l.code)), subline: spec.brand.subline ? up(t(spec.brand.subline, l.code)) : '', ...row });
@@ -927,21 +1054,24 @@ export function measureHeader(spec) {
 }
 
 function render(spec, ctx) {
-  const t = makeT(spec);
+  // round 18: a publish build of a brief that opted into machine translation later shows its remaining starter lines in
+  // the source language, marked with that language (lang="en"), without the preview's "[EN]" prefix or banner
+  const t = makeT(spec, { plain: !!ctx.plainUntranslated });
   const { images, palette, scrim } = ctx;
   const brand = spec.brand;
   const L = code => {
-    const ui = { ...UI.en, ...(UI[code.split('-')[0]] || {}), ...((spec.ui || {})[code.split('-')[0]] || {}), ...((spec.ui || {})[code] || {}) };
+    const ui = { ...UI.en, ...uiTable(code, spec.ui) };
     const l = spec.locales.find(x => x.code === code);
     // interface strings still English copies (uiNeedsTranslation, preview only): marked as English text
     if (uiUntranslated.has(code)) for (const k of Object.keys(ui)) if (typeof ui[k] === 'string' && ui[k] === UI.en[k] && !/\{/.test(ui[k])) ui[k] = langMark('en', ui[k]);
     return { ...ui, dateHint: String(ui.dateHint).replace('{format}', dateFormatHint(dateTagOf(l || { code }), spec.ui?.[code]?.dateLetters)) };
   };
   const tRaw = makeT(spec, { raw: true });
-  const pageSlug = (p, lang) => p.home ? '' : slugify(tRaw(p.slug || p.id, lang)) || p.id;
+  const nativeSlug = lang => NATIVE_SLUG_LOCALES.includes(String(lang).split('-')[0].toLowerCase());
+  const pageSlug = (p, lang) => p.home ? '' : (nativeSlug(lang) && /[^\u0000-\u007f]/.test(tRaw(p.slug || p.id, lang)) ? slugifyNative(tRaw(p.slug || p.id, lang)) : slugify(tRaw(p.slug || p.id, lang))) || p.id;
   // preview markers: placeholder facts per section, untranslated strings per page (a publish build has none of either)
   // a locale with no preview-note table reads them in English, marked as English (langMark)
-  const sampleUi = lang => SAMPLE_UI[lang.split('-')[0]] || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
+  const sampleUi = lang => pickLocale(SAMPLE_UI, lang) || Object.fromEntries(Object.entries(SAMPLE_UI.en).map(([k, v]) => [k, langMark('en', v)]));
   const langLabel = (code, lang) => { try { return new Intl.DisplayNames([lang], { type: 'language' }).of(code) || code; } catch { return code; } };
   const sampleNote = (s, lang) => {
     const list = placeholderList(s).map(x => `${x.label ? `${x.label}: ` : ''}${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')}`);
@@ -951,8 +1081,13 @@ function render(spec, ctx) {
   };
   const untranslatedOn = (p, lang) => { const n = []; eachLocalised(p, new Set([lang]), v => { if (isUntranslated(v[lang])) n.push(v[lang].from); }); return n; };
   const uiUntranslated = new Set(Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []);
-  const pagePath = (p, lang) => `${lang}/${p.home ? '' : pageSlug(p, lang) + '/'}`;   // relative to the site root
-  const abs = path => `${spec.baseUrl}/${path}`;
+  // relative to the site root; round 23: a location page sits under the page that lists it (find-a-clinic/<place>/)
+  const pagePath = (p, lang) => (p.parent ? `${lang}/${pageSlug(byId[p.parent], lang)}/${p.slug}/` : `${lang}/${p.home ? '' : pageSlug(p, lang) + '/'}`);
+  const abs = path => `${spec.baseUrl}/${encPath(path)}`;
+  // round 22: the email example in the request form's error message names the site's own domain once it has a real
+  // address (the built site never says example.com)
+  const siteHost = siteUrlProblem(spec.baseUrl) ? null : new URL(spec.baseUrl).hostname.replace(/^www\./, '');
+  const emailHint = m => (siteHost ? String(m).replace(/example\.com/g, siteHost) : m);
   const byId = Object.fromEntries(spec.pages.map(p => [p.id, p]));
   const isBookingSec = s => s.type === 'booking' || s.type === 'requestForm';
   const bookingPage = spec.pages.find(p => p.sections.some(isBookingSec));
@@ -965,7 +1100,8 @@ function render(spec, ctx) {
   const teaserItems = s => teaserSource(spec, s.of);
   const isHotel = !brand.schemaType || /hotel|resort|lodging|inn|motel|hostel|bedandbreakfast/i.test(brand.schemaType);
   const orgId = `${spec.baseUrl}/#${isHotel ? 'hotel' : 'org'}`;
-  const postal = a => a && { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: a.city, postalCode: a.postalCode, addressRegion: a.region, addressCountry: a.country };
+  // round 23: a town named per language (address.city { bn, en }) is written in the page's language
+  const postal = (a, lang = spec.defaultLocale) => a && { '@type': 'PostalAddress', streetAddress: a.street, addressLocality: t(a.city, lang) || undefined, postalCode: a.postalCode, addressRegion: a.region, addressCountry: a.country };
   // weekday names and times come from Intl, so no day or clock word needs a translation table
   const dayName = (d, lang) => new Intl.DateTimeFormat(lang, { weekday: 'short', timeZone: 'UTC' }).format(new Date(Date.UTC(2024, 0, 1 + DAYS.indexOf(d))));
   const clock = (hm, lang) => { const [h, m] = hm.split(':').map(Number); return new Intl.DateTimeFormat(lang, { hour: 'numeric', minute: '2-digit', timeZone: 'UTC' }).format(new Date(Date.UTC(2024, 0, 1, h, m))); };
@@ -976,18 +1112,34 @@ function render(spec, ctx) {
   };
   const langName = (code, lang) => { try { const n = new Intl.DisplayNames([lang], { type: 'language' }).of(code); return n ? n[0].toLocaleUpperCase(lang) + n.slice(1) : code; } catch { return code; } };
   const serviceKey = (sv) => slugify(typeof sv === 'string' ? sv : cellText(sv?.[spec.defaultLocale] ?? Object.values(sv || {})[0] ?? ''));
+  // round 23: a town's filter key is its default-language name as a slug, else another language's name (a Bengali
+  // default locale has no Latin slug: every town collided on ""), else a short hash of the folded name
+  const townKey = a => slugify(t(a?.city, spec.defaultLocale)) || namesOf(a?.city).map(x => slugify(cellText(x))).find(Boolean)
+    || `t${[...searchNorm(t(a?.city, spec.defaultLocale))].reduce((h, ch) => (Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0), 2166136261).toString(36)}`;
+  // round 23: a location page's meta description, built from its facts (no sentence to translate): name, address,
+  // opening hours, phone
+  const hoursLine = (c, lang) => (c.hours || []).map(h => `${daysLabel(h.days, lang)} ${clock(h.opens, lang)}–${clock(h.closes, lang)}`).join(', ');
+  // the country written out in the page's language (an address gives the code: NG → Nigeria, Najeriya)
+  const placeAddress = (a = {}, lang) => { if (a.countryName || !a.country) return a; try { return { ...a, countryName: new Intl.DisplayNames([lang], { type: 'region' }).of(String(a.country).toUpperCase()) }; } catch { return a; } };
+  const placeDescription = (it, lang) => {
+    const parts = [`${t(it.name, lang)}: ${addressLines(placeAddress(it.address, lang), t, lang).join(', ')}`, hoursLine(it, lang), it.phone || spec.contact?.phone || ''].filter(Boolean);
+    const s = parts.join(' · ');
+    return s.length <= 160 ? s : `${s.slice(0, 157).replace(/\s+\S*$/, '')}…`;
+  };
 
   // a page knows its depth; every link is relative so the folder works under any sub-path (e.g. /sites/<slug>/)
   const linker = fromPath => target => {
     const r = posix.relative('/' + fromPath, '/' + target);
-    return r ? r + (target.endsWith('/') ? '/' : '') : './';
+    return r ? encPath(r) + (target.endsWith('/') ? '/' : '') : './';
   };
   const imgTag = (img, lang, { sizes = '100vw', eager = false, cls = '' } = {}) => {
     const src = typeof img === 'string' ? img : img.src;
     const im = images.get(src);
     const v = im.variants;
     const mid = v.find(x => x.w >= 800) || v.at(-1);
-    const alt = img.decorative ? '' : t(img.alt, lang);
+    // round 24: drawn placeholder art (image.art) is decoration, not a picture of the business: alt="" so no screen
+    // reader announces "Placeholder image: …" on a live page (R24: every hero said so, in every language)
+    const alt = img.decorative || isPlaceholderArt(img) ? '' : t(img.alt, lang);
     const mob = isObj(img) && typeof img.mobile === 'string' ? images.get(img.mobile) : null;
     if (im.avif || mob) {
       // round 9: generated photos. Sources in order: the phone crop (portrait, below 48rem) as AVIF then WebP, then the
@@ -1016,8 +1168,57 @@ function render(spec, ctx) {
       pages.push({ page: p, lang, path, depth: path.split('/').filter(Boolean).length, html: null });
     }
   }
-  // the site root is the default-locale home, canonical to /<default>/
-  const rootOf = pages.find(x => x.page.home && x.lang === spec.defaultLocale);
+  // ---- round 23: a page for every location (R23: 160 Nigerian clinics shared one finder page; Webflow and Wix give each
+  // location its own page from a CMS template). One page per clinic or hotel and language, under the page that lists it:
+  // name, address, opening hours, phone, the emergency line, a map link, the request (or booking) form with that place
+  // chosen, and MedicalClinic / Hotel JSON-LD. Derived at build time from the finder and properties sections (nothing to
+  // keep in step in the CMS); the slug is the place's name in the default language (the brand dropped), the same in
+  // every language so hreflang pairs them. They share one stylesheet file instead of each carrying it inline.
+  const locPages = [], locOf = new Map();
+  {
+    const brandSlug = slugify(t(brand.name, spec.defaultLocale)), used = new Set();
+    const slugFor = it => {
+      let s = slugify(cellText(isObj(it.name) ? (it.name[spec.defaultLocale] ?? Object.values(it.name)[0]) : it.name));
+      if (brandSlug && s.startsWith(`${brandSlug}-`)) s = s.slice(brandSlug.length + 1);
+      s = s || slugify(it.id) || 'place';
+      if (used.has(s)) s = `${s}-${slugify(it.id)}`;
+      for (let k = 2; used.has(s); k++) s = `${s.replace(/-\d+$/, '')}-${k}`;
+      used.add(s);
+      return s;
+    };
+    const add = (parent, it, kind) => {
+      const form = kind === 'clinic' ? (bookingSec?.type === 'requestForm' ? { ...bookingSec, preset: { clinic: it.id } } : null)
+        : (bookingSec?.type === 'booking' ? { ...bookingSec, preset: { property: propertyKey(it), id: it.id } } : null);
+      const lp = { id: `loc-${kind}-${it.id}`, derived: kind, parent: parent.id, slug: slugFor(it), title: it.name, nav: false, item: it, sections: [{ type: 'hero', id: 'top', title: it.name }, { type: 'place', id: 'place', kind, item: it }, ...(form ? [form] : [])] };
+      locPages.push(lp); locOf.set(`${kind}:${it.id}`, lp); byId[lp.id] = lp;
+    };
+    for (const pg of spec.pages) for (const s of pg.sections) {
+      if (s.type === 'clinicFinder') for (const c of s.items) add(pg, c, 'clinic');
+      if (s.type === 'properties') for (const h of s.items) add(pg, h, 'property');
+    }
+  }
+  const locPath = (kind, id, lang) => { const lp = locOf.get(`${kind}:${id}`); return lp ? pagePath(lp, lang) : null; };
+  const locEntries = [];
+  for (const loc of spec.locales) for (const p of locPages) { const path = pagePath(p, loc.code); locEntries.push({ page: p, lang: loc.code, path, depth: path.split('/').filter(Boolean).length, html: null }); }
+  // R10 audit (websites): a locale whose copy is mostly another language's text (no model translated it) must not pass as
+  // that locale's page: its pages declare the source language, say which locale they stand in for, carry no hreflang for
+  // the locale, and the site root (x-default) is the source-language page when the default locale is such a fallback
+  const fallbackLang = new Map();
+  for (const l of spec.locales) {
+    let total = 0, un = 0; const froms = new Set();
+    eachLocalised(spec, new Set([l.code]), v => { total++; if (isUntranslated(v[l.code])) { un++; froms.add(String(v[l.code].from || '')); } });
+    const from = froms.size === 1 ? [...froms][0] : '';
+    if (total && un / total >= 0.5 && from && from !== l.code && spec.locales.some(x => x.code === from)) fallbackLang.set(l.code, from);
+  }
+  let effectiveDefault = fallbackLang.get(spec.defaultLocale) || spec.defaultLocale;
+  // round 21: a locale published in English for now is built but not linked: the switcher, hreflang, the sitemap and
+  // the site root leave it out until its text is translated (hiddenLocalesOf)
+  const hidden = hiddenLocalesOf(spec);
+  const isHidden = code => hidden.has(String(code).toLowerCase());
+  const shownLocales = spec.locales.filter(l => !isHidden(l.code));
+  if (isHidden(effectiveDefault)) effectiveDefault = shownLocales[0].code;
+  // the site root is the default-locale home (the source-language home when the default is a fallback), canonical to /<that>/
+  const rootOf = pages.find(x => x.page.home && x.lang === effectiveDefault);
 
   const renderPage = (entry, { isRoot = false } = {}) => {
     const { page: p, lang } = entry;
@@ -1026,16 +1227,22 @@ function render(spec, ctx) {
     const loc = spec.locales.find(l => l.code === lang);
     const title = t(p.title, lang);
     const brandName = t(brand.name, lang);
-    const docTitle = p.home ? `${brandName} — ${t(p.metaTitle || brand.tagline || title, lang)}` : `${t(p.metaTitle || title, lang)} — ${brandName}`;
+    const placeCity = p.derived ? t(p.item.address?.city, lang) : '';
+    const docTitle = p.home ? `${brandName} — ${t(p.metaTitle || brand.tagline || title, lang)}`
+      : p.derived && title.includes(brandName) ? [title, placeCity].filter(Boolean).filter((x, i, a) => i === 0 || !a[0].includes(x)).join(', ')
+        : `${t(p.metaTitle || title, lang)} — ${brandName}`;
     const firstText = p.sections.map(s => t(s.text, lang)).find(Boolean) || t(brand.tagline, lang);
-    const description = t(p.description, lang) || String(firstText).slice(0, 155);
+    const description = p.derived ? placeDescription(p.item, lang) : t(p.description, lang) || String(firstText).slice(0, 155);
     const canonical = abs(entry.path);
     const hero = p.sections[0];
-    // share image: this page's hero, else the brand's og image, else the home page's hero
-    const ogImg = hero.image || brand.ogImage || spec.pages[0].sections[0].image;
+    // share image: this page's hero, else the brand's og image, else the home page's hero. Round 24: never placeholder
+    // art (a link preview of a drawing, captioned "Placeholder image"); with only placeholders there is no share image
+    const ogImg = [hero.image, brand.ogImage, spec.pages[0].sections[0].image].find(x => x && !isPlaceholderArt(x)) || null;
     const ogSrc = ogImg && images.get(typeof ogImg === 'string' ? ogImg : ogImg.src);
     const ogAlt = ogImg ? t(ogImg.alt, lang) : '';
-    const alternates = spec.locales.map(l => ({ lang: l.tag || l.code, href: abs(pagePath(p, l.code)) }));
+    const fb = fallbackLang.get(lang);
+    const linkLocales = spec.locales.filter(l => !isHidden(l.code) || l.code === lang);
+    const alternates = linkLocales.map(l => ({ lang: l.tag || l.code, href: abs(pagePath(p, l.code)) }));
     const navPages = spec.pages.filter(x => x.nav !== false);
     const contact = spec.contact || {};
     const sameAs = (spec.social || []).map(s => s.url);
@@ -1057,28 +1264,31 @@ function render(spec, ctx) {
     };
     const roomsSec = p.sections.find(s => s.type === 'cards' && s.schema === 'rooms');
     if (roomsSec) hotel.containsPlace = roomsSec.items.map(r => ({ '@type': r.schemaType || 'HotelRoom', name: t(r.title, lang), description: t(r.text, lang), ...(r.sleeps ? { occupancy: { '@type': 'QuantitativeValue', maxValue: r.sleeps } } : {}), ...(r.sizeM2 ? { floorSize: { '@type': 'QuantitativeValue', value: r.sizeM2, unitCode: 'MTK' } } : {}), ...(r.bed ? { bed: t(r.bed, lang) } : {}) }));
+    // a location page names the organisation by @id only (parentOrganization); the full object is on the other pages
     if (p.home || p.schema === 'hotel' || roomsSec || p.sections.some(s => s.type === 'location' || s.type === 'clinicFinder')) ld.push(hotel);
     if (p.home) ld.push({ '@context': 'https://schema.org', '@type': 'WebSite', name: brandName, url: hotelUrl, inLanguage: lang });
     const faqSecs = p.sections.filter(s => s.type === 'faq');
     if (faqSecs.length) ld.push({ '@context': 'https://schema.org', '@type': 'FAQPage', inLanguage: lang, mainEntity: faqSecs.flatMap(s => s.items).map(q => ({ '@type': 'Question', name: t(q.q, lang), acceptedAnswer: { '@type': 'Answer', text: paragraphs(t(q.a, lang)).join(' ') } })) });
     const clinicLd = c => ({
       '@context': 'https://schema.org', '@type': c.schemaType || 'MedicalClinic', '@id': `${spec.baseUrl}/#clinic-${c.id}`, name: t(c.name, lang),
-      url: `${abs(pagePath(clinicPage, lang))}#clinic-${c.id}`, parentOrganization: { '@id': orgId }, address: postal(c.address),
+      url: locPath('clinic', c.id, lang) ? abs(locPath('clinic', c.id, lang)) : `${abs(pagePath(clinicPage, lang))}#clinic-${c.id}`, parentOrganization: { '@id': orgId }, address: postal(c.address, lang),
       ...(c.phone ? { telephone: c.phone } : {}), ...(c.email ? { email: c.email } : {}),
       ...(c.geo ? { geo: { '@type': 'GeoCoordinates', latitude: c.geo.lat, longitude: c.geo.lng } } : {}),
       ...(c.hours?.length ? { openingHoursSpecification: c.hours.map(h => ({ '@type': 'OpeningHoursSpecification', dayOfWeek: h.days, opens: h.opens, closes: h.closes })) } : {}),
       ...(c.schemaSpecialties?.length ? { medicalSpecialty: c.schemaSpecialties } : {}),
       ...(typeof c.acceptingNewPatients === 'boolean' ? { isAcceptingNewPatients: c.acceptingNewPatients } : {}),
-      ...(c.image ? { image: abs((images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.find(x => x.w >= 800) || images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.at(-1)).path) } : {}),
+      ...(c.image && !isPlaceholderArt(c.image) ? { image: abs((images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.find(x => x.w >= 800) || images.get(typeof c.image === 'string' ? c.image : c.image.src).variants.at(-1)).path) } : {}),
     });
     for (const s of p.sections.filter(x => x.type === 'clinicFinder')) for (const c of s.items) ld.push(clinicLd(c));
+    for (const s of p.sections.filter(x => x.type === 'place' && x.kind === 'clinic')) ld.push(clinicLd(s.item));
     // a hotel group: the brand is the organisation, each property a Hotel that names it as parentOrganization
     if (p.sections.some(x => x.type === 'properties') && !ld.includes(hotel)) ld.push(hotel);
-    for (const s of p.sections.filter(x => x.type === 'properties')) for (const h of s.items) {
-      const im = h.image && images.get(typeof h.image === 'string' ? h.image : h.image.src);
+    for (const s of p.sections.filter(x => x.type === 'properties' || (x.type === 'place' && x.kind === 'property'))) for (const h of (s.type === 'place' ? [s.item] : s.items)) {
+      // round 24: structured data names a real photo only (placeholder art is not a picture of the hotel)
+      const im = h.image && !isPlaceholderArt(h.image) && images.get(typeof h.image === 'string' ? h.image : h.image.src);
       ld.push({
         '@context': 'https://schema.org', '@type': h.schemaType || 'Hotel', '@id': `${spec.baseUrl}/#property-${h.id}`, name: t(h.name, lang),
-        url: `${canonical}#property-${h.id}`, parentOrganization: { '@id': orgId }, ...(h.text ? { description: paragraphs(t(h.text, lang)).join(' ') } : {}),
+        url: locPath('property', h.id, lang) ? abs(locPath('property', h.id, lang)) : `${canonical}#property-${h.id}`, parentOrganization: { '@id': orgId }, ...(h.text ? { description: paragraphs(t(h.text, lang)).join(' ') } : {}),
         ...(h.address ? { address: postal({ ...h.address, city: t(h.address.city, lang) }) } : {}), ...(h.phone ? { telephone: h.phone } : {}),
         ...(h.geo ? { geo: { '@type': 'GeoCoordinates', latitude: h.geo.lat, longitude: h.geo.lng } } : {}),
         ...(h.stars ? { starRating: { '@type': 'Rating', ratingValue: String(h.stars) } } : {}),
@@ -1087,7 +1297,7 @@ function render(spec, ctx) {
     }
     for (const s of p.sections.filter(x => x.type === 'providers')) for (const v of s.items) {
       const c = allClinics.find(x => x.id === [].concat(v.clinic || v.clinics || [])[0]);
-      const im = v.image && images.get(typeof v.image === 'string' ? v.image : v.image.src);
+      const im = v.image && !isPlaceholderArt(v.image) && images.get(typeof v.image === 'string' ? v.image : v.image.src);
       ld.push({
         '@context': 'https://schema.org', '@type': 'Physician', '@id': `${spec.baseUrl}/#provider-${v.id}`, name: t(v.name, lang),
         url: `${canonical}#provider-${v.id}`, ...(v.bio ? { description: paragraphs(t(v.bio, lang)).join(' ') } : {}),
@@ -1095,10 +1305,11 @@ function render(spec, ctx) {
         ...(v.schemaSpecialties?.length ? { medicalSpecialty: v.schemaSpecialties } : {}),
         ...(v.languages?.length ? { knowsLanguage: v.languages } : {}),
         ...(typeof v.acceptingNewPatients === 'boolean' ? { isAcceptingNewPatients: v.acceptingNewPatients } : {}),
-        ...(c ? { address: postal(c.address), ...(c.phone ? { telephone: c.phone } : {}), memberOf: { '@id': `${spec.baseUrl}/#clinic-${c.id}` } } : { memberOf: { '@id': orgId } }),
+        ...(c ? { address: postal(c.address, lang),...(c.phone ? { telephone: c.phone } : {}), memberOf: { '@id': `${spec.baseUrl}/#clinic-${c.id}` } } : { memberOf: { '@id': orgId } }),
       });
     }
-    if (!p.home) ld.push({ '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: [{ '@type': 'ListItem', position: 1, name: ui.home, item: hotelUrl }, { '@type': 'ListItem', position: 2, name: title, item: canonical }] });
+    const parentPage = p.parent ? byId[p.parent] : null;
+    if (!p.home) ld.push({ '@context': 'https://schema.org', '@type': 'BreadcrumbList', itemListElement: [{ '@type': 'ListItem', position: 1, name: ui.home, item: hotelUrl }, ...(parentPage ? [{ '@type': 'ListItem', position: 2, name: t(parentPage.navLabel || parentPage.title, lang), item: abs(pagePath(parentPage, lang)) }] : []), { '@type': 'ListItem', position: parentPage ? 3 : 2, name: title, item: canonical }] });
 
     // ---- head
     const head = [
@@ -1107,13 +1318,14 @@ function render(spec, ctx) {
       `<title>${esc(docTitle)}</title>`, `<meta name="description" content="${esc(description)}">`,
       `<link rel="canonical" href="${esc(canonical)}">`,
       ...alternates.map(a => `<link rel="alternate" hreflang="${a.lang}" href="${esc(a.href)}">`),
-      `<link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, spec.defaultLocale)))}">`,
+      `<link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, effectiveDefault)))}">`,
+      ...(fb ? [`<meta name="fraymus-locale-fallback" content="${esc(lang)}:${esc(fb)}">`] : []),
       `<meta name="robots" content="${spec.noindex ? 'noindex,nofollow' : 'index,follow,max-image-preview:large'}">`,
       `<meta name="theme-color" content="${palette.dark}">`, '<meta name="color-scheme" content="light">',
       `<meta property="og:type" content="website">`, `<meta property="og:site_name" content="${esc(brandName)}">`,
       `<meta property="og:title" content="${esc(p.home ? brandName : title)}">`, `<meta property="og:description" content="${esc(description)}">`,
       `<meta property="og:url" content="${esc(canonical)}">`, `<meta property="og:locale" content="${esc(loc.og)}">`,
-      ...spec.locales.filter(l => l.code !== lang).map(l => `<meta property="og:locale:alternate" content="${esc(l.og)}">`),
+      ...linkLocales.filter(l => l.code !== lang).map(l => `<meta property="og:locale:alternate" content="${esc(l.og)}">`),
       ...(ogSrc ? [`<meta property="og:image" content="${esc(abs(ogSrc.og))}">`, '<meta property="og:image:width" content="1200">', '<meta property="og:image:height" content="630">', `<meta property="og:image:alt" content="${esc(ogAlt)}">`] : []),
       `<meta name="twitter:card" content="${ogSrc ? 'summary_large_image' : 'summary'}">`, `<meta name="twitter:title" content="${esc(p.home ? brandName : title)}">`, `<meta name="twitter:description" content="${esc(description)}">`,
       ...(ogSrc ? [`<meta name="twitter:image" content="${esc(abs(ogSrc.og))}">`, `<meta name="twitter:image:alt" content="${esc(ogAlt)}">`] : []),
@@ -1128,12 +1340,13 @@ function render(spec, ctx) {
         head.push(pre(im.avif, 'image/avif', mob?.avif ? '(min-width: 48rem)' : null));
       } else if (im.variants.length > 1) head.push(`<link rel="preload" as="image" href="${esc(rel((im.variants.find(x => x.w >= 800) || im.variants.at(-1)).path))}" imagesrcset="${esc(im.variants.map(x => `${rel(x.path)} ${x.w}w`).join(', '))}" imagesizes="100vw" fetchpriority="high">`);
     }
-    head.push(`<script>${JS_FLAG}</script>`, `<style>${ctx.css}</style>`, ...ld.map(jsonLd));
+    // round 23: location pages (hundreds on a large network) share the stylesheet file; the other pages keep it inline
+    head.push(`<script>${JS_FLAG}</script>`, p.derived && ctx.cssHref ? `<link rel="stylesheet" href="${esc(rel(ctx.cssHref))}">` : `<style>${ctx.css}</style>`, ...ld.map(jsonLd));
 
     // ---- header
     const navItems = navPages.map(x => `<li><a href="${esc(rel(pagePath(x, lang)))}"${x === p ? ' aria-current="page"' : ''}>${esc(t(x.navLabel || x.title, lang))}</a></li>`).join('');
     // compact language switcher: the visible code starts the accessible name (2.5.3 label in name), the full name follows
-    const langItems = spec.locales.length > 1 ? `<nav class="langs" aria-label="${esc(ui.langNav)}"><ul>${spec.locales.map(l => `<li><a href="${esc(rel(pagePath(p, l.code)))}" hreflang="${l.tag || l.code}" lang="${l.tag || l.code}"${l.code === lang ? ' aria-current="true"' : ''}>${esc(langCode(l))}<span class="sr"> ${esc(l.name)}</span></a></li>`).join('')}</ul></nav>` : '';
+    const langItems = linkLocales.length > 1 ? `<nav class="langs" aria-label="${esc(ui.langNav)}"><ul>${linkLocales.map(l => `<li><a href="${esc(rel(pagePath(p, l.code)))}" hreflang="${l.tag || l.code}" lang="${l.tag || l.code}"${l.code === lang ? ' aria-current="true"' : ''}>${esc(langCode(l))}<span class="sr"> ${esc(l.name)}</span></a></li>`).join('')}</ul></nav>` : '';
     const bookHref = bookingPage ? rel(pagePath(bookingPage, lang)) + '#' + bookingSec.id : null;
     const header = `<a class="skip" href="#main">${esc(ui.skip)}</a>
 <header class="site-header" data-collapse-at="${ctx.collapseAt || 0}"><div class="wrap bar"><a class="brand" href="${esc(rel(pagePath(spec.pages[0], lang)))}"><b>${esc(brandName)}</b>${brand.subline ? `<span>${esc(t(brand.subline, lang))}</span>` : ''}</a>
@@ -1156,7 +1369,7 @@ function render(spec, ctx) {
       switch (s.type) {
         case 'hero': {
           const variant = s.image ? (p.home ? 'hero--full' : 'hero--page') : 'hero--plain';
-          const crumbs = p.home ? '' : `<nav class="crumbs" aria-label="${esc(ui.breadcrumb)}"><ol><li><a href="${esc(rel(pagePath(spec.pages[0], lang)))}">${esc(ui.home)}</a></li><li aria-current="page">${esc(title)}</li></ol></nav>`;
+          const crumbs = p.home ? '' : `<nav class="crumbs" aria-label="${esc(ui.breadcrumb)}"><ol><li><a href="${esc(rel(pagePath(spec.pages[0], lang)))}">${esc(ui.home)}</a></li>${parentPage ? `<li><a href="${esc(rel(pagePath(parentPage, lang)))}">${esc(t(parentPage.navLabel || parentPage.title, lang))}</a></li>` : ''}<li aria-current="page">${esc(title)}</li></ol></nav>`;
           const img = s.image ? imgTag(s.image, lang, { eager: true, cls: 'hero__img' }).html(rel) + '<div class="hero__scrim"></div>' : '';
           const cta = s.cta ? ctaLink(s.cta, 'btn btn--light') : '';
           return `<section class="hero ${variant}" id="${s.id}" aria-labelledby="${hid}">${img}<div class="wrap hero__inner">${crumbs}${s.eyebrow ? `<p class="eyebrow">${esc(t(s.eyebrow, lang))}</p>` : ''}<h1 id="${hid}">${esc(t(s.title || p.title, lang))}</h1>${s.text ? `<p class="lede">${esc(t(s.text, lang))}</p>` : ''}${cta}</div></section>`;
@@ -1183,7 +1396,7 @@ function render(spec, ctx) {
               ? `<a class="link" href="${esc(rel(pagePath(bookingPage, lang)) + `?property=${encodeURIComponent(propertyKey(h))}#${bookingSec.id}`)}">${esc(t(h.cta?.label, lang) || ui.book)}<span class="sr"> (${esc(name)})</span></a>`
               : h.cta ? ctaLink(h.cta) : '';
             const where = [t(a.city, lang), t(a.countryName || a.country, lang)].filter(Boolean).join(', ');
-            return `<li class="card" id="property-${esc(h.id)}">${h.image ? imgTag(h.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : ''}<h3>${esc(name)}</h3>${where ? `<ul class="meta"><li>${esc(where)}</li></ul>` : ''}${paragraphs(t(h.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}${book}</li>`;
+            return `<li class="card" id="property-${esc(h.id)}">${h.image ? imgTag(h.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : ''}<h3>${locPath('property', h.id, lang) ? `<a href="${esc(rel(locPath('property', h.id, lang)))}">${esc(name)}</a>` : esc(name)}</h3>${where ? `<ul class="meta"><li>${esc(where)}</li></ul>` : ''}${paragraphs(t(h.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}${book}</li>`;
           }).join('');
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<ul class="cards">${items}</ul></div></section>`;
         }
@@ -1200,13 +1413,17 @@ function render(spec, ctx) {
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<ul class="quotes">${items}</ul></div></section>`;
         }
         case 'location': {
+          // round 10: always a card of its own, drawn here (site-map.js): nothing is loaded from anywhere; the links go out on a click
           const a = contact.address || {};
-          const geo = s.geo || contact.geo;
-          const osm = geo ? `https://www.openstreetmap.org/?mlat=${geo.lat}&mlon=${geo.lng}#map=16/${geo.lat}/${geo.lng}` : null;
-          const dir = geo ? `https://www.google.com/maps/dir/?api=1&destination=${geo.lat},${geo.lng}` : null;
+          const geo = validGeo(s.geo || contact.geo);
+          const addr = [t(brand.name, lang), ...addressLines(a, t, lang)];
+          const links = mapLinks({ geo, query: addressLines(a, t, lang).join(', ') });
           const routes = (s.directions || []).map(d => `<div><dt>${esc(t(d.mode, lang))}</dt><dd>${esc(t(d.text, lang))}</dd></div>`).join('');
-          const fig = s.image ? `<figure>${imgTag(s.image, lang, { sizes: '(min-width: 56rem) 50vw, 100vw' }).html(rel)}</figure>` : '';
-          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap loc" data-reveal><div>${headBlock()}<address>${[t(brand.name, lang), ...addressLines(a, t, lang)].map(esc).join('<br>')}</address>${routes ? `<dl>${routes}</dl>` : ''}${geo ? `<div class="actions"><a class="link" href="${esc(osm)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (OpenStreetMap)</span></a><a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (Google Maps)</span></a></div>` : ''}</div>${fig}</div></section>`;
+          const photo = s.image ? `<figure>${imgTag(s.image, lang, { sizes: '(min-width: 56rem) 50vw, 100vw' }).html(rel)}</figure>` : '';
+          const coords = coordsLabel(geo, lang);
+          const card = `<figure class="map">${locationCardSvg({ geo, art: s.mapArt || null, title: `${ui.address}: ${addr.join(', ')}${coords ? ` (${coords})` : ''}`, seed: addr.join('|') })}${coords ? `<figcaption>${esc(coords)}</figcaption>` : ''}</figure>`;
+          const actions = links.open ? `<div class="actions"><a class="link" href="${esc(links.open)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (OpenStreetMap)</span></a>${links.directions ? `<a class="link" href="${esc(links.directions)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (Google Maps)</span></a>` : ''}</div>` : '';
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap loc" data-reveal><div>${headBlock()}<address>${addr.map(esc).join('<br>')}</address>${routes ? `<dl>${routes}</dl>` : ''}${actions}</div><div class="stack">${photo}${card}</div></div></section>`;
         }
         case 'faq': {
           const items = s.items.map(it => `<details><summary>${esc(t(it.q, lang))}</summary><div class="a">${paragraphs(t(it.a, lang)).map(x => `<p>${esc(x)}</p>`).join('')}</div></details>`).join('');
@@ -1215,10 +1432,12 @@ function render(spec, ctx) {
         case 'booking': {
           const b = spec.booking, P = b.params, fid = `bk-${s.id}`;
           const opts = (n, min, sel) => Array.from({ length: n - min + 1 }, (_, i) => i + min).map(i => `<option value="${i}"${i === sel ? ' selected' : ''}>${i}</option>`).join('');
-          const roomTypes = spec.pages.flatMap(pg => pg.sections).filter(x => x.type === 'cards' && x.schema === 'rooms').flatMap(x => x.items).filter(r => r.bookingCode);
+          // round 23: on a hotel's own page the form books that hotel (chosen) and offers its rooms only
+          const only = s.preset?.property ? allProperties.find(h => propertyKey(h) === s.preset.property) : null;
+          const roomTypes = spec.pages.flatMap(pg => pg.sections).filter(x => x.type === 'cards' && x.schema === 'rooms').flatMap(x => x.items).filter(r => r.bookingCode && (!only || !r.property || r.property === only.id));
           // a hotel group: the guest picks the property first (required; ?property=<code> preselects it), and the room
           // list is grouped by property so a room is never offered without its hotel
-          const propSel = allProperties.length ? `<div class="field field--wide"><label for="${fid}-pr">${esc(ui.property)}</label><select id="${fid}-pr" name="${esc(P.property)}" required data-property data-prefill="property"><option value="">${esc(ui.chooseProperty)}</option>${allProperties.map(h => `<option value="${esc(propertyKey(h))}">${esc(t(h.name, lang))}${h.address?.city ? ` — ${esc(t(h.address.city, lang))}` : ''}</option>`).join('')}</select></div>` : '';
+          const propSel = allProperties.length ? `<div class="field field--wide"><label for="${fid}-pr">${esc(ui.property)}</label><select id="${fid}-pr" name="${esc(P.property)}" required data-property data-prefill="property">${only ? '' : `<option value="">${esc(ui.chooseProperty)}</option>`}${(only ? [only] : allProperties).map(h => `<option value="${esc(propertyKey(h))}"${only ? ' selected' : ''}>${esc(t(h.name, lang))}${h.address?.city ? ` — ${esc(t(h.address.city, lang))}` : ''}</option>`).join('')}</select></div>` : '';
           const roomOpts = rs => rs.map(r => `<option value="${esc(r.bookingCode)}">${esc(t(r.title, lang))}</option>`).join('');
           const grouped = allProperties.length && roomTypes.some(r => r.property)
             ? allProperties.map(h => { const rs = roomTypes.filter(r => r.property === h.id); return rs.length ? `<optgroup label="${esc(t(h.name, lang))}">${roomOpts(rs)}</optgroup>` : ''; }).join('') + roomOpts(roomTypes.filter(r => !r.property))
@@ -1242,22 +1461,105 @@ function render(spec, ctx) {
 ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
 <button class="btn" type="submit">${esc(ui.search)}</button><p class="note">${esc(t(b.note, lang) || ui.bookingNote)}</p></form></div></section>`;
         }
+        case 'place': {
+          // round 23: one clinic or hotel on its own page: address, hours, phone, services, the emergency line, map links
+          const it = s.item, a = it.address || {}, name = t(it.name, lang), clinic = s.kind === 'clinic';
+          const hours = it.hours?.length ? `<ul class="hours">${it.hours.map(h => `<li>${esc(daysLabel(h.days, lang))} ${esc(clock(h.opens, lang))}–${esc(clock(h.closes, lang))}</li>`).join('')}</ul>` : it.hoursText ? esc(t(it.hoursText, lang)) : '';
+          const phone = it.phone || contact.phone;
+          const svc = (it.services || []).length ? `<ul class="tags">${it.services.map(sv => `<li>${esc(t(sv, lang))}</li>`).join('')}</ul>` : '';
+          const facts = [hours && [ui.hours, hours], phone && [ui.phone, `<a href="tel:${esc(phone.replace(/\s+/g, ''))}">${esc(phone)}</a>`], it.email && [ui.email, `<a href="mailto:${esc(it.email)}">${esc(it.email)}</a>`], svc && [ui.services, svc]].filter(Boolean);
+          const lines = addressLines(placeAddress(a, lang), t, lang, { country: a.country });
+          const links = mapLinks({ geo: validGeo(it.geo), query: [name, ...lines].join(', ') });
+          const actions = `<div class="actions">${links.open ? `<a class="link" href="${esc(links.open)}" rel="noopener">${esc(ui.openMap)}<span class="sr"> (${esc(name)}, OpenStreetMap)</span></a>` : ''}${links.directions ? `<a class="link" href="${esc(links.directions)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${parentPage ? `<a class="link" href="${esc(rel(pagePath(parentPage, lang)))}">${esc(t(parentPage.navLabel || parentPage.title, lang))}</a>` : ''}</div>`;
+          // the emergency line the site prints in its footer ("If this is an emergency, call 112."), at the top of the facts
+          const em = clinic && spec.footer?.note ? `<div class="notice" role="note"><p><strong>${esc(t(spec.footer.note, lang))}</strong></p></div>` : '';
+          const text = paragraphs(t(it.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('');
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}" data-${clinic ? 'clinic' : 'property'}-page="${esc(it.id)}"><div class="wrap loc"><div><div class="head"><h2 id="${hid}">${esc(ui.address)}</h2></div><address>${lines.map(esc).join('<br>')}</address>${text}${actions}</div><div>${em}${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}</div></div></section>`;
+        }
         case 'clinicFinder': {
           const services = new Map(), cities = new Map(), fid = `cf-${s.id}`;
           for (const c of s.items) {
             for (const sv of c.services || []) services.set(serviceKey(sv), t(sv, lang));
-            cities.set(slugify(t(c.address.city, spec.defaultLocale)), t(c.address.city, lang));
+            cities.set(townKey(c.address), t(c.address.city, lang));
           }
           const sel = (id, label, all, map, attr) => `<div class="field"><label for="${fid}-${id}">${esc(label)}</label><select id="${fid}-${id}" ${attr}><option value="">${esc(all)}</option>${[...map].sort((x, y) => x[1].localeCompare(y[1], lang)).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join('')}</select></div>`;
           const filters = (services.size > 1 ? sel('svc', ui.byService, ui.allServices, services, 'data-filter-service') : '') + (cities.size > 1 ? sel('city', ui.byCity, ui.allCities, cities, 'data-filter-city') : '');
           // the filter only appears with JavaScript (it is a progressive enhancement); without it the full list shows
           // sort by distance from a ZIP/postal code: a bundled centroid table (server/media/zip-centroids.js), computed
           // in the page, never sent anywhere. JS only, like the filter; clinics carry their own coordinates.
-          const tbl = s.nearby ? pickZipTable(s.nearby, s.items.map(c => c.address?.postalCode), { countries: s.items.map(c => c.address?.country) }) : null;
-          const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || 'km';
-          const pos = c => c.geo ? [Number(c.geo.lat), Number(c.geo.lng)] : zipLookup(tbl, c.address?.postalCode);
-          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(tbl.pattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${tbl.alpha ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="10" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
-          const controls = filters || near ? `${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>` : '';
+          // round 17: no postal table, but the clinics have geo (Mexico City): the visitor picks a clinic area and the list
+          // sorts by distance from it, computed in the page from the clinics' own coordinates. Round 18: finderPlan places
+          // what it can; a clinic it cannot place is listed last, marked "distance unknown" (data-nodist)
+          const plan = s.nearby ? finderPlan(s) : null;
+          const tbl = plan?.on ? plan.tbl : null;
+          const areas = !!plan?.areas;
+          const placeable = c => !!plan?.sortable.has(c);
+          const unit = (isObj(s.nearby) && s.nearby.unit) || tbl?.unit || (areas && s.items.every(c => ['US', 'GB'].includes(String(c.address?.country || '').toUpperCase())) ? 'mi' : 'km');
+          const brandName0 = t(brand.name, lang);
+          const areaName = c => { const nm = t(c.name, lang); return nm.startsWith(`${brandName0} `) && nm.length > brandName0.length + 1 ? nm.slice(brandName0.length + 1) : nm; };
+          // keys by position (clinic ids differ only in case after the page script upper-cases the value)
+          const areaKey = c => `A${s.items.indexOf(c)}`;
+          const areaUi = pickLocale(AREA_UI, lang) || { areaSorted: ui.zipSorted, areaSame: ui.zipSorted };
+          // round 20: every placeable clinic is in the picker (no cap); a long list is grouped by city (optgroup), so all
+          // of them stay reachable from the keyboard and a screen reader announces the city
+          // a clinic that cannot be placed (no geo, no clinic with geo in its city) is still listed: choosing it brings it
+          // to the top of the list, marked "distance unknown" (data-only), instead of being left out of the picker
+          const areaOptions = () => {
+            const opts = s.items;
+            const opt = c => (placeable(c) ? `<option value="${esc(areaKey(c))}">${esc(areaName(c))}</option>` : `<option value="U${s.items.indexOf(c)}" data-only="${esc(c.id)}">${esc(areaName(c))}</option>`);
+            // round 22: grouped by region where the clinics name more than one (else, past 12 clinics, by town as before)
+            const byRegion = new Set(opts.map(c => t(c.address?.region, lang)).filter(Boolean)).size > 1;
+            if (opts.length <= 12 && !byRegion) return opts.map(opt).join('');
+            const by = new Map();
+            for (const c of opts) { const city = (byRegion ? t(c.address?.region, lang) : '') || t(c.address?.city, lang) || ''; if (!by.has(city)) by.set(city, []); by.get(city).push(c); }
+            return [...by].sort((x, y) => x[0].localeCompare(y[0], lang)).map(([city, cs]) => `<optgroup label="${esc(city || ui.clinic)}">${cs.map(opt).join('')}</optgroup>`).join('');
+          };
+          const nearAreas = areas ? `<form class="finder-controls" data-finder-near data-area hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(Object.fromEntries(s.items.filter(placeable).map(c => [areaKey(c), plan.pos(c)]))))}" data-unit="${esc(unit)}" data-sorted="${esc(areaUi.areaSorted)}" data-same="${esc(areaUi.areaSame)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-area">${esc(ui.clinic)}</label><select id="${fid}-area" name="area">${areaOptions()}</select></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : '';
+          // round 18 review: when the network spans countries, a visitor's code is read against the table country's full
+          // format only (a Lima "15074" is not a five-digit Brazilian CEP prefix)
+          const crossBorder = !!tbl?.national && s.items.some(c => { const k = String(c.address?.country || '').toUpperCase(); return k && k !== String(tbl.cc).toUpperCase(); });
+          const visitorPattern = tbl?.national ? (crossBorder && tbl.full ? tbl.full : tbl.pattern) : '';
+          const pos = c => (!placeable(c) ? null : plan.pos(c));
+          // round 19: the other clinic countries' tables (finderPlan tbl.more), each read in its own format and range
+          const regionIn = cc => { try { return new Intl.DisplayNames([lang], { type: 'region' }).of(String(cc).toUpperCase()) || String(cc).toUpperCase(); } catch { return String(cc).toUpperCase(); } };
+          const moreTables = tbl?.more?.length ? tbl.more.map(m => ({ cc: m.cc, fit: m.pattern, name: regionIn(m.cc), ...(m.veh ? { veh: m.veh } : {}), ...(m.lo ? { lo: m.lo, hi: m.hi } : {}), ...(m.alpha ? { alpha: 1 } : {}), zips: m.zips })) : null;
+          // round 19 review: the formats of clinic countries with no table (FR, ES, …), so a visitor code that fits two of the
+          // network's countries is named as ambiguous instead of being read in one of them
+          const tableCcs = new Set([tbl?.cc, ...(tbl?.more || []).map(m => m.cc)].filter(Boolean).map(x => String(x).toUpperCase()));
+          const formats = tbl?.national ? [...new Set(s.items.map(c => String(c.address?.country || '').toUpperCase()).filter(k => k && !tableCcs.has(k) && POSTAL_FORMATS[k]))].map(k => ({ cc: k.toLowerCase(), fit: POSTAL_FORMATS[k][0], veh: POSTAL_FORMATS[k][1], name: regionIn(k) })) : [];
+          const primary = String(spec.primaryCountry || '').toLowerCase();
+          const primaryAttr = primary && tableCcs.has(primary.toUpperCase()) ? ` data-primary="${esc(primary)}" data-primary-msg="${esc(ui.zipPrimary)}" data-primary-other="${esc(ui.zipPrimaryOther)}"` : '';
+          const nearExtra = tbl?.national ? `${primaryAttr} data-fit="${esc(tbl.pattern)}" data-name="${esc(regionIn(tbl.cc))}" data-ambiguous="${esc(ui.zipAmbiguous)}"${formats.length ? ` data-formats="${esc(JSON.stringify(formats))}"` : ''}${tbl.veh ? ` data-veh="${esc(tbl.veh)}"` : ''}${tbl.lo ? ` data-lo="${esc(tbl.lo)}" data-hi="${esc(tbl.hi)}"` : ''}${moreTables ? ` data-more="${esc(JSON.stringify(moreTables))}"` : ''}` : '';
+          const near = tbl ? `<form class="finder-controls" data-finder-near hidden role="search" aria-label="${esc(ui.zipSort)}" data-zips="${esc(JSON.stringify(tbl.zips))}" data-unit="${esc(unit)}"${tbl.national ? ` data-cc="${esc(tbl.cc)}" data-pat="${esc(visitorPattern)}"${tbl.alpha ? ' data-alpha="1"' : ''}${nearExtra}` : ''} data-sorted="${esc(ui.zipSorted)}" data-same="${esc(ui.zipSameArea)}" data-unknown="${esc(ui.zipUnknown)}" data-away="${esc(ui.distanceAway)}" data-nodist="${esc(ui.distanceUnknown)}"><div class="field"><label for="${fid}-zip">${esc(ui.zipLabel)}</label><input id="${fid}-zip" name="zip" type="text" inputmode="${postcodeHasLetters(s.items, tbl, moreTables) ? 'text' : 'numeric'}" autocomplete="postal-code" maxlength="16" spellcheck="false"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.zipSort)}</button></div></form>` : nearAreas;
+          // round 22: a search box on every finder (R22: outside the US and Canada a visitor could not type "1012 AB" or a
+          // town anywhere). It matches the clinics' towns (in every language of the site), regions, districts, names and
+          // postcodes, with case, spaces, accents and native digits folded (digits.js searchNorm; the page script does the
+          // same to what is typed). It is a plain form: without JavaScript it goes to the town index below the list
+          // (anchors to every clinic); with JavaScript it lists the matching clinics, best first, and says how many in
+          // the live region. A ?q= in the address runs the search when the page opens.
+          const allText = v => (v == null ? [] : typeof v === 'string' ? [v] : isObj(v) ? ('text' in v ? [cellText(v)] : Object.values(v).map(cellText)) : []);
+          // round 23: the clinic's other names (aliases: old names, common spellings) and the well-known names of its town
+          // and district (city-names.js: ঢাকা for Dhaka, Chittagong for Chattogram) are searched too, never shown
+          const searchKeys = c => { const own = [c.address?.city, c.address?.region, c.address?.district, c.address?.neighbourhood, c.address?.neighborhood, c.name].flatMap(allText); const towns = [c.address?.city, c.address?.district].flatMap(allText); return [...new Set([...own, ...(Array.isArray(c.aliases) ? c.aliases : []), ...knownTownNames(towns)].map(searchNorm).filter(Boolean))].join('|'); };
+          const pcKey = c => searchNorm(c.address?.postalCode || '').replace(/ /g, '');
+          const searchForm = `<form class="finder-controls" data-finder-search role="search" aria-label="${esc(ui.searchLabel)}" action="#${fid}-places" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.searchNone)}"><div class="field"><label for="${fid}-q">${esc(ui.searchLabel)}</label><input id="${fid}-q" name="q" type="search" autocomplete="off" spellcheck="false" maxlength="60"></div><div class="field" style="justify-content:flex-end"><button class="btn" type="submit">${esc(ui.finderFilter)}</button></div></form>`;
+          const controls = `${searchForm}${near}${filters ? `<form class="finder-controls" data-finder-controls hidden role="search" aria-label="${esc(ui.finderFilter)}" data-count="${esc(ui.finderCount)}" data-none="${esc(ui.finderNone)}">${filters}</form>` : ''}<p class="finder-status" data-finder-status role="status" aria-live="polite"></p>`;
+          // the town index: towns (grouped by region where the clinics name one), each with a link to every clinic there
+          const placesIndex = (() => {
+            const byRegion = s.items.some(c => t(c.address?.region, lang));
+            const regions = new Map();
+            for (const c of s.items) {
+              const rg = byRegion ? t(c.address?.region, lang) || '' : '', town = t(c.address?.city, lang) || '';
+              if (!regions.has(rg)) regions.set(rg, new Map());
+              const towns = regions.get(rg);
+              if (!towns.has(town)) towns.set(town, []);
+              towns.get(town).push(c);
+            }
+            const cmp = (x, y) => x[0].localeCompare(y[0], lang);
+            const townList = towns => `<ul>${[...towns].sort(cmp).map(([town, cs]) => `<li><span class="finder-town">${esc(town || ui.clinic)}</span>: ${cs.map(c => `<a href="${esc(locPath('clinic', c.id, lang) ? rel(locPath('clinic', c.id, lang)) : `#clinic-${c.id}`)}">${esc(areaName(c))}${c.address?.postalCode && !areaName(c).includes(c.address.postalCode) ? ` (${esc(c.address.postalCode)})` : ''}</a>`).join(', ')}</li>`).join('')}</ul>`;
+            const body = byRegion ? `<ul>${[...regions].sort(cmp).map(([rg, towns]) => `<li><span class="finder-region">${esc(rg || ui.clinic)}</span>${townList(towns)}</li>`).join('')}</ul>` : townList(regions.get(''));
+            return `<nav class="finder-places" id="${fid}-places" aria-labelledby="${fid}-places-h"><h3 id="${fid}-places-h">${esc(ui.placesTitle)}</h3>${body}</nav>`;
+          })();
           const items = s.items.map(c => {
             const a = c.address, name = t(c.name, lang);
             const hours = c.hours?.length ? `<ul class="hours">${c.hours.map(h => `<li>${esc(daysLabel(h.days, lang))} ${esc(clock(h.opens, lang))}–${esc(clock(h.closes, lang))}</li>`).join('')}</ul>` : c.hoursText ? esc(t(c.hoursText, lang)) : '';
@@ -1265,10 +1567,10 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const facts = [hours && [ui.hours, hours], c.phone && [ui.phone, `<a href="tel:${esc(c.phone.replace(/\s+/g, ''))}">${esc(c.phone)}</a>`], svc && [ui.services, svc]].filter(Boolean);
             const dir = c.geo ? `https://www.google.com/maps/dir/?api=1&destination=${c.geo.lat},${c.geo.lng}` : null;
             const img = c.image ? imgTag(c.image, lang, { sizes: '(min-width: 72rem) 24rem, (min-width: 44rem) 50vw, 100vw' }).html(rel) : '';
-            const ll = tbl ? pos(c) : null;
-            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic data-city="${esc(slugify(t(a.city, spec.defaultLocale)))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''}>${img}<div class="clinic__body"><h3>${esc(name)}</h3>${tbl ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
+            const ll = tbl || areas ? pos(c) : null;
+            return `<li class="clinic" id="clinic-${esc(c.id)}" data-clinic${tbl?.national ? ` data-cc="${esc(String(a.country || '').toLowerCase())}"` : ''} data-city="${esc(townKey(a))}" data-services="${esc((c.services || []).map(serviceKey).join(' '))}"${ll ? ` data-lat="${ll[0]}" data-lng="${ll[1]}"` : ''}${ll && a.postalCode ? ` data-postal="${esc(postalKey(a.postalCode))}"` : ''} data-q="${esc(searchKeys(c))}"${pcKey(c) ? ` data-pc="${esc(pcKey(c))}"` : ''}>${img}<div class="clinic__body"><h3>${locPath('clinic', c.id, lang) ? `<a href="${esc(rel(locPath('clinic', c.id, lang)))}">${esc(name)}</a>` : esc(name)}</h3>${tbl || areas ? '<span class="dist" data-dist></span>' : ''}<address>${addressLines(a, t, lang, { withCountry: false, country: a.country || 'US' }).map(esc).join('<br>')}</address>${facts.length ? `<dl class="facts">${facts.map(([k, v]) => `<div><dt>${esc(k)}</dt><dd>${v}</dd></div>`).join('')}</dl>` : ''}${paragraphs(t(c.text, lang)).map(x => `<p class="muted">${esc(x)}</p>`).join('')}<div class="actions">${dir ? `<a class="link" href="${esc(dir)}" rel="noopener">${esc(ui.directions)}<span class="sr"> (${esc(name)}, Google Maps)</span></a>` : ''}${ctaFor(c.cta, 'clinic', c.id, name)}</div></div></li>`;
           }).join('');
-          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<div class="finder" data-finder>${controls}<ul class="clinics">${items}</ul></div></div></section>`;
+          return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap" data-reveal>${headBlock()}<div class="finder" data-finder>${controls}<ul class="clinics">${items}</ul>${placesIndex}</div></div></section>`;
         }
         case 'providers': {
           const items = s.items.map(v => {
@@ -1295,21 +1597,31 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
             const label = `${ui[def.label]}${!isReq(f) && !def.medical && !['select', 'clinic', 'provider'].includes(def.kind) ? ` ${ui.optional}` : ''}`;
             const hintId = def.kind === 'date' ? `${id}-hint` : def.hint ? `${id}-hint` : null;
             const hint = hintId ? `<p class="hint" id="${hintId}">${esc(def.kind === 'date' ? ui.dateHint : ui[def.hint])}</p>` : '';
+            // round 19: the page script writes this field's error here, in the page language, and ties it to the control
+            // with aria-describedby (R19: an empty submit only showed the browser's own bubble, in the browser's language)
+            const errSlot = `<span class="field-err" id="${id}-err" data-field-err hidden></span>`;
             const desc = hintId ? ` aria-describedby="${hintId}"` : '';
             const opts = list => list.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('');
             let input;
-            if (['text', 'email', 'tel'].includes(def.kind)) input = `<input id="${id}" name="${nm}" type="${def.kind}" autocomplete="${def.autocomplete}" maxlength="${def.maxlength}"${req}${desc}>`;
+            // round 19: a telephone number is digits in any script plus spaces and + ( ) - . / (R19: "abc" was accepted)
+            if (['text', 'email', 'tel'].includes(def.kind)) input = `<input id="${id}" name="${nm}" type="${def.kind}" autocomplete="${def.autocomplete}" maxlength="${def.maxlength}"${def.kind === 'tel' ? ` pattern="${esc(TEL_PATTERN)}"` : ''}${req}${desc}>`;
             else if (def.kind === 'date') input = `<input id="${id}" name="${nm}" type="date" data-min-today${req}${desc}>`;
             else if (def.kind === 'select') input = `<select id="${id}" name="${nm}"${req}>${opts(def.options.map(([v, k]) => [v, ui[k]]))}</select>`;
+            // round 23: on a clinic's own page the form asks for that clinic only (chosen, not a list of 160)
+            else if (def.kind === 'clinic' && s.preset?.clinic) { const c = allClinics.find(x => x.id === s.preset.clinic); input = `<select id="${id}" name="${nm}" data-prefill="clinic"${req}><option value="${esc(c.id)}" selected>${esc(t(c.name, lang))}</option></select>`; }
             else if (def.kind === 'clinic') input = `<select id="${id}" name="${nm}" data-prefill="clinic"${req}><option value="">${esc(ui.anyClinic)}</option>${opts(allClinics.map(c => [c.id, t(c.name, lang)]))}</select>`;
             else if (def.kind === 'provider') input = `<select id="${id}" name="${nm}" data-prefill="provider"${req}><option value="">${esc(ui.anyProvider)}</option>${opts(allProviders.map(v => [v.id, t(v.name, lang)]))}</select>`;
             else input = `<textarea id="${id}" name="${nm}" rows="4" maxlength="${def.maxlength}"${req}${desc}></textarea>`;
-            return `<div class="field${def.kind === 'textarea' ? ' field--wide' : ''}"><label for="${id}">${esc(label)}</label>${input}${hint}</div>`;
+            return `<div class="field${def.kind === 'textarea' ? ' field--wide' : ''}"><label for="${id}">${esc(label)}</label>${input}${hint}${errSlot}</div>`;
           };
           const group = (g, legend) => { const fs = fields.filter(f => REQUEST_FIELDS[f.name].group === g); return fs.length ? `<fieldset><legend>${esc(legend)}</legend>${fs.map(control).join('')}</fieldset>` : ''; };
           const privacyHref = s.privacy ? ctaHref({ booking: false, ...s.privacy }, lang, rel) : null;
           const notice = `<div class="notice" id="${fid}-notice"><h3>${esc(t(s.noticeTitle, lang) || ui.noticeTitle)}</h3>${paragraphs(t(s.notice, lang)).map(x => `<p>${esc(x)}</p>`).join('')}${privacyHref ? `<p><a class="link" href="${esc(privacyHref)}">${esc(t(s.privacy.label, lang) || ui.privacy)}</a></p>` : ''}</div>`;
-          const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div>` : '';
+          const consent = s.consent ? `<div class="check"><input id="${fid}-consent" name="${esc(P.consent || 'consent')}" type="checkbox" value="yes" required><label for="${fid}-consent">${esc(t(s.consent, lang))}</label></div><span class="field-err" id="${fid}-consent-err" data-field-err hidden></span>` : '';
+          // round 19: the error summary at the top of the form (role=alert; the page script fills it, moves focus to it
+          // and links each entry to its field). Without JavaScript the browser's own validation runs instead.
+          const errBox = `<div class="err-summary" data-err-box role="alert" tabindex="-1" hidden><h3>${esc(ui.errSummary)}</h3><ul></ul></div>`;
+          const errAttrs = ` data-err-field="${esc(ui.errFieldRequired)}" data-err-email="${esc(emailHint(ui.errEmail))}" data-err-phone="${esc(ui.errPhone)}" data-err-consent="${esc(ui.errConsent)}" data-err-date="${esc(ui.errDateMin)}"`;
           const hidden = Object.entries(s.hidden || {}).map(([k, v]) => `<input type="hidden" name="${esc(k)}" value="${esc(v)}">`).join('') + `<input type="hidden" name="${esc(P.lang || 'lang')}" value="${esc(lang)}">`;
           // bot friction, client side only (see formSecurity): a honeypot people never see or reach, and the time the
           // form was open in ms (site.js fills it and holds a submit made faster than data-min-ms until that much time has
@@ -1317,8 +1629,8 @@ ${hidden}<p class="err" data-error role="alert" aria-live="assertive"></p>
           const trap = `<div class="hp" aria-hidden="true"><label for="${fid}-hp">Website</label><input id="${fid}-hp" name="${esc(P.honeypot || 'website')}" type="text" tabindex="-1" autocomplete="off" data-hp></div><input type="hidden" name="${esc(P.elapsed || 'form_ms')}" value="" data-elapsed>`;
           const contactDl = `<dl class="stats" style="border:0;padding:0;margin-top:2rem">${contact.phone ? `<div><dt>${esc(ui.phone)}</dt><dd style="font-size:1.3rem"><a href="tel:${esc(contact.phone.replace(/\s+/g, ''))}">${esc(contact.phone)}</a></dd></div>` : ''}${contact.email ? `<div><dt>${esc(ui.email)}</dt><dd style="font-size:1.3rem"><a href="mailto:${esc(contact.email)}">${esc(contact.email)}</a></dd></div>` : ''}</dl>`;
           return `<section class="sec${tone}" id="${s.id}" aria-labelledby="${hid}"><div class="wrap booking"><div>${headBlock()}${contactDl}</div>
-<form class="bform" data-request data-min-ms="${formMinMs(s)}" action="${esc(s.action)}" method="post" accept-charset="utf-8" aria-labelledby="${hid}">
-${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent}${hidden}${trap}
+<form class="bform" data-request data-min-ms="${formMinMs(s)}" action="${esc(s.action)}" method="post" accept-charset="utf-8" aria-labelledby="${hid}"${errAttrs}>
+${errBox}${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent}${hidden}${trap}
 <button class="btn" type="submit" aria-describedby="${fid}-notice">${esc(t(s.submitLabel, lang) || ui.submitRequest)}</button><p class="note">${esc(t(s.note, lang) || ui.requestNote)}</p></form></div></section>`;
         }
         case 'teaser': {
@@ -1361,7 +1673,7 @@ ${group('you', ui.yourDetails)}${group('visit', ui.yourVisit)}${notice}${consent
     const shownSample = (it, of) => { const f = it.placeholder === true ? ['*'] : Array.isArray(it.placeholder) ? it.placeholder : []; return SHOWN[of].filter(x => f.includes(x) || f.includes('*')); };
     const noteSource = s => (s.type !== 'teaser' ? s : { items: teaserItems(s).slice(0, s.limit || 3).map(it => ({ title: it.title || it.name, placeholder: shownSample(it, s.of) })).filter(x => x.placeholder.length) });
     const withSample = (s, i) => { const html = sectionHtml(s, i), note = sampleNote(noteSource(s), lang); if (!note) return html; const k = html.lastIndexOf('</div></section>'); return k < 0 ? html : html.slice(0, k) + note + html.slice(k); };
-    const untr = untranslatedOn(p, lang), su = sampleUi(lang);
+    const untr = ctx.plainUntranslated ? [] : untranslatedOn(p, lang), su = sampleUi(lang);
     const banner = [
       ...(untr.length ? [su.page.replace('{n}', untr.length).replace('{from}', langLabel(untr[0] || spec.defaultLocale, lang)).replace('{lang}', langLabel(lang, lang))] : []),
       ...(uiUntranslated.has(lang) ? [su.chrome.replace('{lang}', langLabel(lang, lang))] : []),
@@ -1381,7 +1693,7 @@ ${(spec.social || []).length ? `<div><h2>${esc(ui.follow)}</h2><ul>${spec.social
 </div><div class="fine"><p>© ${new Date().getFullYear()} ${esc(t(spec.footer?.legalName || brand.name, lang))}. ${esc(ui.rights)}</p>${spec.footer?.note ? `<p>${esc(t(spec.footer.note, lang))}</p>` : ''}</div></div></footer>`;
 
     return langParts(`<!doctype html>
-<html lang="${loc.tag || lang}" dir="${loc.dir}">
+<html lang="${loc.tag || lang}" dir="${loc.dir}"${p.derived ? ` data-location="${p.derived}"` : ''}>
 <head>
 ${head.join('\n')}
 </head>
@@ -1396,13 +1708,14 @@ ${footer}
   };
 
   for (const e of pages) e.html = renderPage(e);
+  for (const e of locEntries) e.html = renderPage(e);
   const root = { ...rootOf, path: '', depth: 0, html: renderPage(rootOf, { isRoot: true }) };
 
   // ---- 404 (served at any depth by hosts, so links are root-absolute under basePath)
   const base = (spec.basePath || '/').replace(/\/?$/, '/');
-  const nf = spec.locales.map(l => ({ l, ui: L(l.code) }));
+  const nf = shownLocales.map(l => ({ l, ui: L(l.code) }));
   const notFound = `<!doctype html>
-<html lang="${langTag(spec.defaultLocale)}" dir="${spec.locales.find(l => l.code === spec.defaultLocale)?.dir || 'ltr'}">
+<html lang="${langTag(effectiveDefault)}" dir="${spec.locales.find(l => l.code === effectiveDefault)?.dir || 'ltr'}">
 <head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="${esc(ctx.csp)}"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(nf[0].ui.notFound)} — ${esc(t(brand.name, spec.defaultLocale))}</title><meta name="robots" content="noindex"><meta name="description" content="${esc(nf[0].ui.notFoundText)}"><style>${ctx.css}</style></head>
 <body><main id="main" class="sec"><div class="wrap"><p class="eyebrow">404</p><h1 style="margin-bottom:2rem">${esc(nf[0].ui.notFound)}</h1>${nf.map(({ l, ui }) => `<div lang="${l.tag || l.code}" dir="${l.dir}" style="margin-bottom:2rem"><p class="lede">${esc(ui.notFoundText)}</p><a class="link" href="${esc(base)}${l.code}/">${esc(ui.backHome)}</a></div>`).join('')}</div></main></body></html>
 `;
@@ -1410,11 +1723,31 @@ ${footer}
   // ---- sitemap with hreflang alternates
   const today = new Date().toISOString().slice(0, 10);
   const urls = [];
-  for (const p of spec.pages) for (const l of spec.locales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${spec.locales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, spec.defaultLocale)))}"/></url>`);
+  for (const p of [...spec.pages, ...locPages]) for (const l of shownLocales) urls.push(`<url><loc>${esc(abs(pagePath(p, l.code)))}</loc><lastmod>${today}</lastmod>${shownLocales.map(o => `<xhtml:link rel="alternate" hreflang="${o.tag || o.code}" href="${esc(abs(pagePath(p, o.code)))}"/>`).join('')}<xhtml:link rel="alternate" hreflang="x-default" href="${esc(abs(pagePath(p, effectiveDefault)))}"/></url>`);
   const sitemap = `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">\n${urls.join('\n')}\n</urlset>\n`;
   const robots = spec.noindex ? `User-agent: *\nDisallow: /\n` : `User-agent: *\nAllow: /\n\nSitemap: ${spec.baseUrl}/sitemap.xml\n`;
 
-  return { pages, root, notFound, sitemap, robots, pagePath };
+  // round 20 review: the old English slug of a native-script page answers with a redirect (a page for static hosts, and a
+  // _redirects line for hosts that read one); never listed in the sitemap
+  const aliases = [];
+  const taken = new Set(pages.map(e => e.path));
+  for (const l of spec.locales) {
+    if (!nativeSlug(l.code)) continue;
+    for (const p of spec.pages) {
+      const old = OLD_SLUGS[p.id];
+      if (!old || p.home) continue;
+      const to = pagePath(p, l.code), from = `${l.code}/${old}/`;
+      if (from === to || taken.has(from)) continue;
+      taken.add(from);
+      const title = t(p.title, l.code), dir = RTL.has(l.code.split('-')[0]) ? 'rtl' : 'ltr';
+      const href = `../${encPath(pageSlug(p, l.code))}/`;
+      aliases.push({ path: from, to, html: `<!doctype html>
+<html lang="${esc(l.tag || l.code)}" dir="${dir}" data-alias><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><meta name="robots" content="noindex"><link rel="canonical" href="${esc(abs(to))}"><meta http-equiv="refresh" content="0; url=${esc(href)}"></head><body><main><h1><a href="${esc(href)}">${esc(title)}</a></h1></main></body></html>
+` });
+    }
+  }
+  const redirects = aliases.map(a => `/${encPath(a.path)} /${encPath(a.to)} 301`).join('\n');
+  return { pages, locationPages: locEntries, root, notFound, sitemap, robots, pagePath, aliases, redirects };
 }
 
 function faviconSvg(name, palette) {
@@ -1492,7 +1825,7 @@ export const CLAIMS = {
   'svc:lab': /\b(lab tests?|laboratory|analyses|analisis clinicos)\b/u,
   'svc:vaccines': /\b(vaccinations?|vaccines?|vacunas?)\b/u,
 };
-const CLAIM_SKIP = new Set(['icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social']);
+const CLAIM_SKIP = new Set(['aliases', 'reviewNote', 'englishForNow', 'mapArt', 'icon', 'confirmed', 'generated', 'mobile', 'ui', 'palette', 'fonts', 'copy', 'security', 'params', 'hidden', 'geo', 'claims', 'image', 'photo', 'alt', 'art', 'src', 'href', 'url', 'engineUrl', 'action', 'id', 'bookingCode', 'schemaSpecialties', 'schemaType', 'og', 'baseUrl', 'from', 'locales', 'defaultLocale', 'contact', 'translations', 'uiNeedsTranslation', 'uiNeedsReview', 'strictTranslations', 'fields', 'privacy', 'social', 'emergency', 'machineTranslationLater']);
 const foldClaim = t => String(t).normalize('NFKD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/[’]/g, "'");
 /** The claim keys a piece of text makes. */
 export function claimsIn(text) {
@@ -1520,20 +1853,258 @@ export function claimProblems(spec) {
   return out;
 }
 
-export function publishProblems(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
+/** Round 18 review: the emergency number check on the spec as it is now (see publishProblems). */
+export function emergencyCheckOf(spec) {
+  const em = spec?.emergency;
+  if (!em || !em.given) return null;
+  const clinics = (spec.pages || []).flatMap(p => (p.sections || []).filter(s => s.type === 'clinicFinder').flatMap(s => s.items || []));
+  const seen = new Set();
+  const countries = clinics.filter(c => (seen.has(c.id) ? false : seen.add(c.id))).map(c => {
+    const st = (em.clinics || []).find(x => x.id === c.id);
+    return st && st.as === c.address?.country ? st.raw : c.address?.country;
+  });
+  return checkEmergencyNumber(em.given, countries.length ? countries : [spec.contact?.address?.country], { override: em.override === true });
+}
+/**
+ * Round 21: the locales the owner chose to publish in English for now (Site CMS "Publish in English for now", recorded
+ * with who and when in spec.englishForNow = { <code>: { by, at } }). Their untranslated text does not block publishing.
+ */
+export function englishForNowOf(spec) {
+  const e = spec?.englishForNow;
+  return new Set((isObj(e) ? Object.keys(e) : Array.isArray(e) ? e : []).map(x => String(x).toLowerCase()));
+}
+/**
+ * Round 21: the English-for-now locales that still have English text in them (untranslated strings or an English
+ * interface). Their pages are built, but no other page links to them: the language switcher, hreflang, the sitemap and
+ * the site root leave them out until they are translated. Never every locale.
+ */
+export function hiddenLocalesOf(spec) {
+  const now = englishForNowOf(spec);
+  if (!now.size) return new Set();
+  const codes = (spec.locales || []).map(l => String(typeof l === 'string' ? l : l.code).toLowerCase());
+  const open = new Set(Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation.map(x => String(x).toLowerCase()) : []);
+  eachLocalised(spec, new Set(codes), v => { for (const c of codes) if (now.has(c) && isUntranslated(v[c])) open.add(c); });
+  const hidden = new Set(codes.filter(c => now.has(c) && open.has(c)));
+  return hidden.size >= codes.length ? new Set() : hidden;
+}
+export function publishProblems(spec, loc) { return publishIssues(spec, loc).map(x => x.detail); }
+/**
+ * Round 20: the same problems for the site owner. Each is { message, detail }: message is the plain sentence the Site CMS
+ * shows (no file names, no spec paths, no brief fields, no code flags: R20 found "add lines to server/media/site-starter-
+ * i18n-*.js" and "add spec.ui.he" inside the CMS); detail is the developer line publishProblems returns.
+ */
+export function ownerProblems(spec, loc) { return publishIssues(spec, loc); }
+const langNameEn = code => { try { return new Intl.DisplayNames(['en'], { type: 'language' }).of(code) || code; } catch { return code; } };
+const regionEn = c => { try { return new Intl.DisplayNames(['en'], { type: 'region' }).of(c) || c; } catch { return c; } };
+const listEn = (xs, type = 'conjunction') => { try { return new Intl.ListFormat('en', { type }).format(xs); } catch { return xs.join(', '); } };
+const quoteList = (xs, n = 4) => `${xs.slice(0, n).map(x => `"${x}"`).join(', ')}${xs.length > n ? ` and ${xs.length - n} more` : ''}`;
+function publishIssues(spec, loc = localeProblems({ ...spec, locales: (spec.locales?.length ? spec.locales : ['en']).map(l => (typeof l === 'string' ? { code: l.toLowerCase() } : { ...l, code: String(l.code).toLowerCase() })) })) {
   const out = [];
-  for (const x of placeholderList(spec)) out.push(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`);
-  const byLoc = new Map();
-  for (const u of loc.untranslated) { const k = `${u.locale}|${u.from || '?'}`; if (!byLoc.has(k)) byLoc.set(k, []); byLoc.get(k).push(u.path); }
+  // round 21: each problem says what kind it is (kind, plus the locale, field, key or path it is about), so the Site CMS
+  // can put a button beside it that opens the control which fixes it (R21: three refusals pointed at no control at all)
+  const add = (detail, message, extra = {}) => out.push({ message, detail, ...extra });
+  const englishNow = englishForNowOf(spec);
+  // round 19: the same sample field on many items of one list (R19: opening hours on each of 60 clinics gave 66
+  // near-identical lines) is one line per field, naming every item; the Review list confirms them together
+  const { groups, single } = groupPlaceholders(placeholderList(spec));
+  const fieldWords = fs => listEn(fs.map(f => (FIELD_LABEL[f] || f).replace(/ \(.*\)$/, '')));
+  // round 21 (R21: "the all details is a sample"): "all details" reads "all the details are samples"
+  const allWords = fs => (fs.length === 1 && fs[0] === '*');
+  for (const x of single) add(`${x.path}${x.label ? ` (${x.label})` : ''}: ${x.fields.map(f => FIELD_LABEL[f] || f).join(', ')} ${x.fields.length > 1 ? 'are' : 'is a'} sample value${x.fields.length > 1 ? 's' : ''} the brief did not give. Fix: edit it in the Site CMS, or press Confirm in the Review list if the sample is true for this business.`,
+    allWords(x.fields) ? `${x.label ? `"${x.label}": all the details are samples` : 'All the details here are samples'} we filled in. Change them, or press Confirm in the Review list if they are true for your business.`
+      : `${x.label ? `"${x.label}": the ` : 'The '}${fieldWords(x.fields)} ${x.fields.length > 1 ? 'are samples' : 'is a sample'} we filled in.${REVIEW_NOTES[x.note] ? ` ${REVIEW_NOTES[x.note]}` : ''} Change ${x.fields.length > 1 ? 'them' : 'it'}, or press Confirm in the Review list if ${x.fields.length > 1 ? 'they are' : 'it is'} true for your business.`,
+    { kind: 'placeholder', path: x.path, fields: x.fields });
+  for (const g of groups) add(`${g.list || 'several pages'}: ${FIELD_LABEL[g.field] || g.field} is a sample value the brief did not give on ${g.items.length} items (${g.items.map(x => x.label || x.path).join(', ')}). Fix: edit them in the Site CMS, or press "Confirm all" on that line of the Review list if the sample is true for every one of them.`,
+    `${groupedSampleWords(g.field, g.items.length).replace(/ we filled in\.$/, '')} (${quoteList(g.items.map(x => x.label || 'an item'))}) we filled in. Change them, or press "Confirm all" in the Review list if they are true for every one of them.`,
+    { kind: 'placeholder', group: true, list: g.list, field: g.field });
+  // round 18: a served locale whose STARTER copy (site-starter-i18n.js) is still English is named with the exact count
+  // and every starter key (R18: a Turkish clinic previewed 149 [EN] runs). The brief can opt into publishing them in the
+  // source language until the model pool translates them (machineTranslationLater: true); the brief's own text is
+  // never waived.
+  const later = spec.machineTranslationLater === true;
+  const starterBy = new Map(), byLoc = new Map();
+  for (const u of loc.untranslated) {
+    const key = starterKeyOf(u.text);
+    if (key) { if (!starterBy.has(u.locale)) starterBy.set(u.locale, []); starterBy.get(u.locale).push(key); continue; }
+    const k = `${u.locale}|${u.from || '?'}`; if (!byLoc.has(k)) byLoc.set(k, []); byLoc.get(k).push(u.path);
+  }
+  // round 21: a locale the owner chose to publish in English for now (Site CMS, recorded as their word) waits for no
+  // translation: its pages go live with the English text marked lang="en", hidden from the language switcher
+  if (!later) for (const [l, keys] of starterBy) {
+    if (englishNow.has(l)) continue;
+    const n = new Map(); for (const k of keys) n.set(k, (n.get(k) || 0) + 1);
+    const list = [...n].sort((a, b) => a[0].localeCompare(b[0])).map(([k, c]) => (c > 1 ? `${k} ×${c}` : k));
+    add(`locale "${l}": ${keys.length} untranslated starter string(s) are still English on the "${l}" pages (no "${l}" starter copy). Starter keys (${n.size}): ${list.join(', ')}. Fix: add "${l}" lines for these keys to server/media/site-starter-i18n-*.js, or type the ${l} text for each in the Site CMS, or start the model pool and rebuild; or set machineTranslationLater: true in the brief to publish them in English until they are translated.`,
+      `The ${langNameEn(l)} pages still show ${keys.length} English phrase${keys.length > 1 ? 's' : ''} from our starter text. Type the ${langNameEn(l)} wording in the editor or fill them all at once with a translation file, or choose "Publish in English for now" for ${langNameEn(l)}.`,
+      { kind: 'translate', locale: l, starter: true, count: keys.length });
+  }
   for (const [k, paths] of byLoc) {
     const [l, from] = k.split('|');
-    out.push(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`);
+    if (englishNow.has(l)) continue;
+    add(`${paths.length} string(s) have no "${l}" text yet and are shown in "${from}" (no model was available to translate them): ${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ', …' : ''}. Fix: type the ${l} text for each in the Site CMS (Review list → edit), or start the model pool (Ollama on 127.0.0.1:11434) and rebuild the site from its brief so translateSpec fills them (marked needsReview).`,
+      `${paths.length} text${paths.length > 1 ? 's have' : ' has'} no ${langNameEn(l)} version yet and ${paths.length > 1 ? 'are' : 'is'} shown in ${from && from !== '?' ? langNameEn(from) : 'another language'}. Type the ${langNameEn(l)} text for ${paths.length > 1 ? 'each' : 'it'} in the Review list or with a translation file, or choose "Publish in English for now" for ${langNameEn(l)}.`,
+      { kind: 'translate', locale: l, count: paths.length, paths: paths.slice(0, 50) });
   }
-  for (const c of claimProblems(spec)) out.push(`claim not in the brief: ${c}`);
-  for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) out.push(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`);
+  // round 18: an emergency number the country table contradicts (R18: 117 for the Philippines, which use 911)
+  // round 18 review: re-run on the clinics the spec has now (a CMS edit may have added one in another country); a
+  // clinic still as the brief wrote it keeps the brief's own country (so an unresolved or missing one is not hidden by
+  // the address default)
+  const em = emergencyCheckOf(spec);
+  if (em && em.blocked) {
+    const region = regionEn;
+    const fix = `Fix: correct emergencyNumber or the clinic countries in the brief (ISO codes such as PH, DE), or, if the owner confirms "${em.given}" is right for this business, set emergencyNumberOverride: true in the brief.`;
+    // round 20: a number that is not plain digits (R20: "*101" would have been printed as the number to call)
+    if (em.badFormat) add(`emergency number "${em.given}" (brief emergencyNumber) must be written in plain digits, with an optional leading + (for example 101); "*", "#", dashes, letters and other scripts' digits are refused because the site prints it as the number to call. Fix: correct emergencyNumber in the brief (an override does not lift this).`,
+      `The emergency number "${em.given}" must be written in digits only (a + in front is fine), for example ${Object.values(em.expected || {})[0]?.[0] || '112'}. Visitors are told to call exactly what is written. Correct it under Emergency number.`,
+      { kind: 'emergency', reason: 'badFormat', given: em.given });
+    // round 20 review: a country code that is not a clinic country's ("+44 999" on a South African site)
+    if (em.wrongCountryCode?.length) {
+      const own = Object.entries(em.dialCodes || {}).map(([c, d]) => `${region(c)} (+${d})`);
+      add(`emergency number "${em.given}" (brief emergencyNumber) starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the calling code of ${Object.keys(em.dialCodes || {}).join(', ') || 'the clinic countries'}${own.length ? ` (${own.join(', ')})` : ''}. Fix: write the local number, or use the clinic country's code (an override does not lift this).`,
+        `The emergency number "${em.given}" starts with the country code ${em.wrongCountryCode.join(', ')}, which is not the code for ${own.length ? listEn(own) : 'the country of your clinics'}. Write the number as people dial it there (for example ${Object.values(em.expected || {})[0]?.[0] || '112'}), or use the right country code. Correct it under Emergency number.`,
+        { kind: 'emergency', reason: 'wrongCountryCode', given: em.given });
+    }
+    if (em.unresolved.length || em.unknown.length) add(`emergency number cannot be checked: ${[...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `clinic country "${r}" is not a country we can resolve`)), ...em.unknown.map(c => `${c} (${region(c)}) has no entry in the emergency number table`)].join('; ')}. The brief gives "${em.given}" (brief emergencyNumber). ${fix}`,
+      `We cannot check the emergency number "${em.given}": ${listEn([...em.unresolved.map(r => (r === '(no country)' ? 'a clinic has no country' : `we do not recognise the country "${r}"`)), ...em.unknown.map(c => `we have no emergency number on file for ${region(c)}`)])}. Give each clinic its country, or confirm under Emergency number that "${em.given}" is right for your business.`,
+      { kind: 'emergency', reason: 'unchecked', given: em.given });
+    if (em.mismatch) {
+      const exp = Object.entries(em.expected || {}).map(([c, nums]) => `${c} (${region(c)}): ${nums.join(' or ')}`).join('; ');
+      add(`emergency number "${em.given}" (brief emergencyNumber) is not a listed emergency number for ${(em.wrongFor?.length ? em.wrongFor : Object.keys(em.expected || {})).join(', ')}${em.unlisted?.length ? ` (${em.unlisted.join(', ')} is not listed for any clinic country)` : ''}; the table says ${exp}. ${fix}`,
+        `The emergency number "${em.given}" does not match the number we have for ${listEn(Object.entries(em.expected || {}).map(([c, nums]) => `${region(c)} (${listEn(nums, 'disjunction')})`))}. Correct it under Emergency number, or confirm there that "${em.given}" is right for your business.`,
+        { kind: 'emergency', reason: 'mismatch', given: em.given });
+    }
+    // round 21 review: the number matches a table entry whose source is not confirmed (emergencyConfidence 'uncertain')
+    if (em.uncertain?.length && !em.badFormat && !em.wrongCountryCode?.length) {
+      const which = listEn(em.uncertain.map(c => `${region(c)} (${listEn(em.expected?.[c] || [], 'disjunction')})`));
+      add(`emergency number "${em.given}" matches the table for ${em.uncertain.join(', ')}, whose entry is marked uncertain (emergency-numbers.js UNCERTAIN_EMERGENCY). Fix: the owner confirms it in the Site CMS emergency control (recorded as their word), or enters the correct number.`,
+        `We're not certain of the emergency number for ${which}. Please confirm it or enter the correct one.`,
+        { kind: 'emergency', reason: 'uncertain', given: em.given });
+    }
+  }
+  // round 21: a claim carries its key, so "Confirm" in the Review list records it as the owner's word (claims.allowed)
+  for (const c of claimProblems(spec)) {
+    const said = /says "([^"]*)"/.exec(c)?.[1], key = /says "[^"]*" \(([^)]*)\)/.exec(c)?.[1]?.replace(/^service: /, 'svc:');
+    add(`claim not in the brief: ${c}`, `The site says "${said || 'something'}", which you did not tell us. Remove it, or press Confirm in the Review list if it is true for your business.`, { kind: 'claim', key: key || null, path: c.slice(0, c.indexOf(': says ')) });
+  }
+  // round 19: a form on a public site posts only to a public https receiver (R19: https://127.0.0.1:8787/api/admin
+  // published cleanly, so every visitor's browser would have sent patient details to its own loopback)
+  for (const x of formTargets(spec)) {
+    const why = publicUrlProblem(x.url, x.field);
+    // round 21: the owner reads the real reason (R21: an https address on .example was called "not https")
+    if (why) add(`${why} (${x.where})`, `The ${x.field === 'bookingUrl' ? 'booking form' : 'appointment request form'} sends visitors' details to ${JSON.stringify(String(x.url ?? '').slice(0, 120))}, but ${publicUrlPlain(x.url) || 'that is not a public secure (https) web address'}. Enter the public https address of the service that receives them under ${x.field === 'bookingUrl' ? 'Booking address' : 'Request form address'}.`,
+      { kind: 'formUrl', field: x.field, url: String(x.url ?? '').slice(0, 300) });
+  }
+  // round 22 ruling: no reserved or placeholder host ships anywhere (emails, links, assets, a booking address whose form
+  // was removed). The site address and form receivers have their own lines above; interface strings name the site's own
+  // domain once it has an address (site.json and the pages), so they are not listed.
+  for (const x of placeholderHostPlaces(spec)) add(`${x.path}: "${x.host}" is a reserved or placeholder host (${x.email ? 'email address' : 'web address'}); no built page may carry it. Fix: replace it in the Site CMS.`,
+    `Your site still shows ${x.email ? `the email address ${x.text}` : `the address ${x.host}`}${x.label ? ` (${x.label})` : ''}, a name used only in examples and tests that reaches nobody. Replace it with your real ${x.email ? 'email address' : 'address'} before publishing.`,
+    { kind: 'placeholderHost', host: x.host, path: x.path, field: x.field });
+  for (const l of Array.isArray(spec.uiNeedsTranslation) ? spec.uiNeedsTranslation : []) if (!englishNow.has(l)) add(`locale "${l}": the menu, buttons and form labels are English copies. Fix: add spec.ui.${l} with every key translated (UI_STRINGS.en lists them) and remove "${l}" from uiNeedsTranslation.`,
+    `The ${langNameEn(l)} pages still have their menu, buttons and form labels in English. Add the ${langNameEn(l)} wording for them (a translation file fills them all at once), or choose "Publish in English for now" for ${langNameEn(l)}.`,
+    { kind: 'ui', locale: l });
+  // round 22: the site's own address (R22: canonical, hreflang, sitemap.xml and robots.txt said www.example.com on every
+  // deploy, and no refusal mentioned it). A reserved, private or placeholder name never goes live.
+  const siteWhy = siteUrlProblem(spec.baseUrl || '');
+  if (siteWhy) add(`${siteWhy}. Fix: set the site address in the Site CMS (Site settings, Site address) or give siteUrl in the brief; canonical, hreflang, sitemap.xml, robots.txt and og:url are built from it.`,
+    `Your site's web address is not set yet: ${siteUrlPlain(spec.baseUrl || '')}. Search engines and shared links would point there instead of to your site. Enter the address your site will live at (it starts with https://) under Site address.`,
+    { kind: 'siteUrl', url: String(spec.baseUrl || '').slice(0, 300) });
+  // round 20: a bidirectional control character in a name or title (a CMS edit or an imported spec; briefs are refused)
+  for (const f of bidiFields(spec)) add(`${f.path}: the ${f.key} contains the bidirectional control character ${f.ch}, which reverses or re-orders the text after it on every page (<title> included). Fix: retype it in the Site CMS without that character.`, bidiMessage(f, /^brand\.name/.test(f.path) ? 'business name' : null), { kind: 'bidi', path: f.path, key: f.key });
+  // round 20: the four languages whose interface and starter text the builder wrote (site-ui-strings.js
+  // BUILDER_WRITTEN_LOCALES) go live only after the owner confirms a native speaker has read them
+  const confirmed = new Set((Array.isArray(spec.nativeReviewConfirmed) ? spec.nativeReviewConfirmed : []).map(x => String(x).toLowerCase()));
+  for (const l of (spec.locales || []).map(x => String(typeof x === 'string' ? x : x.code).toLowerCase())) {
+    const base = l.split('-')[0];
+    if (!BUILDER_WRITTEN_LOCALES.includes(base) || confirmed.has(l) || confirmed.has(base)) continue;
+    add(`locale "${l}": the ${base} interface and starter text were written by the builder; native review recommended. Fix: have a native ${langNameEn(base)} speaker read the ${l} pages, then confirm it in the Site CMS Review list (or set nativeReviewConfirmed: ["${base}"] in the brief).`,
+      `The ${langNameEn(base)} wording on your site was written by our site builder, not by a native speaker. Ask a native speaker of ${langNameEn(base)} to read those pages, then press Confirm in the Review list.`,
+      { kind: 'native', locale: base });
+  }
   return out;
 }
 
+/**
+ * Round 19: placeholder entries grouped by list and field. An item of a list (path ending in [n]) whose field is a sample
+ * on at least PLACEHOLDER_GROUP_MIN items of the same list joins that field's group; what is left is listed per item.
+ * Returns { groups: [{ list, field, items: [{ path, label }] }], single: [{ path, fields, label }] }.
+ */
+export const PLACEHOLDER_GROUP_MIN = 3;
+export function groupPlaceholders(list) {
+  const listOf = path => { const m = /^(.*)\[\d+\]$/.exec(path); return m ? m[1] : null; };
+  const by = new Map();
+  for (const x of list) { const l = listOf(x.path); if (l == null) continue; for (const f of x.fields) { const k = `${l}|${f}`; if (!by.has(k)) by.set(k, []); by.get(k).push(x); } }
+  const grouped = new Set([...by].filter(([, xs]) => xs.length >= PLACEHOLDER_GROUP_MIN).map(([k]) => k));
+  const groups = [...grouped].map(k => { const [l, field] = k.split('|'); return { list: l, field, items: by.get(k).map(x => ({ path: x.path, label: x.label })) }; });
+  const single = list.map(x => ({ ...x, fields: x.fields.filter(f => !grouped.has(`${listOf(x.path)}|${f}`)) })).filter(x => x.fields.length);
+  // round 23: what is left, grouped by field across lists and pages (three page descriptions are one line); an entry
+  // with a review note (the privacy text) stays on its own so its advice is read
+  const cross = crossGroupPlaceholders(single.filter(x => !x.note));
+  if (!cross.groups.length) return { groups, single };
+  const taken = new Map();
+  for (const g of cross.groups) for (const x of g.items) { if (!taken.has(x)) taken.set(x, new Set()); taken.get(x).add(g.field); }
+  return {
+    groups: [...groups, ...cross.groups.map(g => ({ list: null, field: g.field, items: g.items.map(x => ({ path: x.path, label: x.label })) }))],
+    single: single.map(x => (taken.has(x) ? { ...x, fields: x.fields.filter(f => !taken.get(x).has(f)) } : x)).filter(x => x.fields.length),
+  };
+}
+/** Round 23: entries ({ fields }) sharing a field on at least PLACEHOLDER_GROUP_MIN of them → { groups: [{ field, items }] }. */
+export function crossGroupPlaceholders(entries) {
+  const by = new Map();
+  for (const x of entries) for (const f of x.fields || []) { if (!by.has(f)) by.set(f, []); by.get(f).push(x); }
+  return { groups: [...by].filter(([, xs]) => xs.length >= PLACEHOLDER_GROUP_MIN).map(([field, items]) => ({ field, items })) };
+}
+/** Round 23: advice a Review line adds for one sample (spec reviewNote), never shown on a page. */
+export const REVIEW_NOTES = { privacy: 'This text is a starting point: have it reviewed against your own obligations before the site goes live.' };
+/** Round 23: "160 items have sample opening hours we filled in." (R23: "The all details of 8 items", "The description of 4 items … are"). */
+export function groupedSampleWords(field, n) {
+  if (field === '*') return `All the details of ${n} items are samples we filled in.`;
+  const w = (FIELD_LABEL[field] || field).replace(/ \(.*\)$/, '');
+  return `${n} items have ${/[^s]s$/.test(w) ? '' : 'a '}sample ${w} we filled in.`;
+}
+
+/**
+ * Round 22 ruling: every string in the spec that writes a reserved or placeholder host as a web or email address, except
+ * the site address (siteUrl line), the form receivers (formUrl lines) and the interface tables (the builder writes the
+ * site's own domain into their email example). [{ path, host, email, text, label, field }], one per host and path.
+ */
+const HOST_SCAN_SKIP = new Set(['ui', 'baseUrl', 'englishForNow', 'uiTranslatedKeys', 'siteUrlSet', 'emergency', 'claims', 'confirmed', 'placeholder']);
+export function placeholderHostPlaces(spec) {
+  const out = [];
+  const forms = formTargets(spec);
+  const skipUrl = new Set(forms.map(x => String(x.url ?? '')));
+  const walk = (v, path, key) => {
+    if (typeof v === 'string') {
+      if (skipUrl.has(v) && (key === 'engineUrl' || key === 'action')) return;
+      for (const host of placeholderHostsIn(v)) {
+        const email = new RegExp(`@${host.replace(/[.]/g, '\\.')}`, 'i').test(v);
+        const text = email ? (new RegExp(`[^\\s<>"'(),;:]+@${host.replace(/[.]/g, '\\.')}`, 'i').exec(v)?.[0] || host) : host;
+        const field = key === 'engineUrl' ? 'bookingUrl' : null;
+        out.push({ path, host, email, text, field, label: key === 'email' ? 'contact email' : key === 'engineUrl' ? 'booking address' : key === 'href' || key === 'url' ? 'a link' : null });
+      }
+      return;
+    }
+    if (Array.isArray(v)) return v.forEach((x, i) => walk(x, `${path}[${i}]`, key));
+    if (!isObj(v)) return;
+    for (const [k, x] of Object.entries(v)) if (!HOST_SCAN_SKIP.has(k)) walk(x, path ? `${path}.${k}` : k, LOC_KEY.test(k) ? key : k);
+  };
+  walk(spec, '', '');
+  // one line per address (a clinic listed on several pages is one line)
+  const seen = new Set();
+  return out.filter(x => { const k = `${x.host}|${x.text}`; if (seen.has(k)) return false; seen.add(k); return true; });
+}
+
+/** Every URL a form on the site sends visitors' input to: [{ field (the brief's name for it), where, url }]. */
+export function formTargets(spec) {
+  const out = [];
+  const pages = spec.pages || [];
+  if (spec.booking?.engineUrl != null && pages.some(p => (p.sections || []).some(s => s.type === 'booking'))) out.push({ field: 'bookingUrl', where: 'booking.engineUrl, the booking form', url: spec.booking.engineUrl });
+  for (const p of pages) for (const s of p.sections || []) if (s.type === 'requestForm') out.push({ field: 'requestUrl', where: `page ${p.id}, section ${s.id || s.type}: the appointment request form`, url: s.action });
+  return out;
+}
+
+/** Round 24: a picture that is drawn placeholder art (a starter's image.art), shown as decoration only. */
+export const isPlaceholderArt = img => isObj(img) && typeof img.art === 'string' && img.art.length > 0;
 /** Images that are still generated placeholder art (image.art set by a starter) versus real photos. */
 export function placeholderImages(spec) {
   const refs = collectImages({ ...spec, pages: spec.pages || [] }).filter(x => x.img && typeof x.img === 'object' && x.img.src);
@@ -1608,7 +2179,9 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   const { images, notes } = await processImages(spec, refs, { baseDir, outDir, allowPath, sharp });
   const hdr = measureHeader(spec);
   const css = themeCss(palette, scrim, spec.fonts, hdr.collapseAt, hdr.stackBelowPx);
-  const r = render(spec, { images, palette, scrim, css, csp: security.meta, collapseAt: hdr.collapseAt });
+  // round 23: the shared stylesheet of the location pages, named by its content (cached as immutable under /assets/)
+  const cssHref = `assets/site-${sha8(css)}.css`;
+  const r = render(spec, { images, palette, scrim, css, cssHref, csp: security.meta, collapseAt: hdr.collapseAt, plainUntranslated: publish && spec.machineTranslationLater === true });
 
   const written = [];
   const put = (rel, content) => { const f = join(outDir, rel); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, content); written.push(rel.split(sep).join('/')); };
@@ -1616,7 +2189,11 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
   // footer read "0000 000 4 971+")
   const rtlPage = code => RTL.has(String(code || '').split('-')[0]);
   for (const e of r.pages) put(join(e.path, 'index.html'), rtlPage(e.lang) ? bidiIsolate(e.html) : e.html);
+  for (const e of r.locationPages) put(join(e.path, 'index.html'), rtlPage(e.lang) ? bidiIsolate(e.html) : e.html);
+  if (r.locationPages.length) put(cssHref, css);
   put('index.html', rtlPage(spec.defaultLocale) ? bidiIsolate(r.root.html) : r.root.html);
+  for (const a of r.aliases) put(join(a.path, 'index.html'), a.html);
+  if (r.redirects) put('_redirects', `${r.redirects}\n`);
   put('404.html', r.notFound);
   put('sitemap.xml', r.sitemap);
   put('robots.txt', r.robots);
@@ -1631,7 +2208,7 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
 
   const imageBytes = [...images.values()].reduce((s, im) => s + im.variants.reduce((a, v) => a + v.bytes, 0), 0);
   const report = {
-    ok: true, ms: Date.now() - t0, outDir, pages: r.pages.map(e => ({ id: e.page.id, lang: e.lang, path: e.path || './' })),
+    ok: true, ms: Date.now() - t0, outDir, pages: r.pages.map(e => ({ id: e.page.id, lang: e.lang, path: e.path || './' })), locationPages: r.locationPages.length,
     locales: spec.locales.map(l => l.code), files: written.length + images.size, images: images.size, imageBytes,
     contrast: { adjustments, report: contrastReport, heroScrim: scrim }, notes, warnings, sharp: !!sharp,
     translations: { needsReview: loc.needsReview.length, paths: loc.needsReview.slice(0, 500), needsTranslation: loc.untranslated.length, untranslated: loc.untranslated.slice(0, 500), uiNeedsTranslation: spec.uiNeedsTranslation || [] },
@@ -1643,7 +2220,10 @@ export async function buildSite(rawSpec, { outDir, baseDir = process.cwd(), allo
     requestForms: spec.pages.flatMap(p => p.sections.filter(s => s.type === 'requestForm').map(s => ({ page: p.id, section: s.id, action: s.action, honeypot: s.params?.honeypot || 'website', elapsedField: s.params?.elapsed || 'form_ms', minSubmitMs: formMinMs(s), receiverMust: FORM_RECEIVER_DUTIES }))),
     placeholderImages: placeholderImages(spec),
   };
-  writeFileSync(join(outDir, 'site.json'), JSON.stringify({ spec: rawSpec, build: report }, null, 2));
+  // round 22: the interface's email example names the site's own domain here too (as on the pages), never example.com
+  const host = siteUrlProblem(spec.baseUrl) ? null : new URL(spec.baseUrl).hostname.replace(/^www\./, '');
+  const shownSpec = host && isObj(rawSpec.ui) ? { ...rawSpec, ui: Object.fromEntries(Object.entries(rawSpec.ui).map(([l, t]) => [l, isObj(t) && typeof t.errEmail === 'string' ? { ...t, errEmail: t.errEmail.replace(/example\.com/g, host) } : t])) } : rawSpec;
+  writeFileSync(join(outDir, 'site.json'), JSON.stringify({ spec: shownSpec, build: report }, null, 2));
   return report;
 }
 
@@ -1785,13 +2365,25 @@ export async function placeholderPhoto(file, kind, { width = 2400, height = 1600
 }
 
 // ── a complete default spec from a few facts (no model) ─────────────────────────────────────────────────────────────
+// Round 24: the starter specs' drawings are placeholder art like a brief's (image.art): decorative on the page (alt=""),
+// never the share image, and counted by the Review list's "no real photos yet" line.
+function markStarterArt(spec) {
+  const walk = v => {
+    if (Array.isArray(v)) return v.forEach(walk);
+    if (!isObj(v)) return;
+    if (typeof v.src === 'string' && v.alt && !v.art && /\.(jpe?g|png|webp)$/i.test(v.src)) v.art = `starter:${v.src}`;
+    for (const x of Object.values(v)) if (x && typeof x === 'object') walk(x);
+  };
+  walk(spec);
+  return spec;
+}
 export async function defaultHotelSpec({ name, city = '', tagline, bookingUrl = 'https://booking.example.com/availability', baseUrl = 'https://www.example.com', imageDir }) {
   if (!imageDir) throw new Error('imageDir is required (placeholder photos are written there)');
   // brief-aware art (site-art.js): a house by the sea, each picture with its own seed
   const shot = async (n, subject, seed) => (await artPhoto(join(imageDir, `${n}.jpg`), { subject, setting: 'coastal', season: 'summer', seed }), `${n}.jpg`);
   const img = { hero: await shot('hero', 'hero', 3), room: await shot('room', 'room', 5), suite: await shot('suite', 'suite', 9), dining: await shot('dining', 'dining', 11), spa: await shot('spa', 'spa', 13) };
   const alt = (en) => ({ en });
-  return {
+  return markStarterArt({
     brand: { name, tagline: tagline || `A quiet house by the sea${city ? ' in ' + city : ''}.`, subline: city, description: `${name} is a small hotel${city ? ' in ' + city : ''}.` },
     locales: ['en'], baseUrl, booking: { engineUrl: bookingUrl },
     contact: { address: { city } },
@@ -1804,7 +2396,7 @@ export async function defaultHotelSpec({ name, city = '', tagline, bookingUrl = 
         { type: 'gallery', title: 'The house', items: [{ image: { src: img.dining, alt: alt('Placeholder image: a candle-lit dining room') } }, { image: { src: img.spa, alt: alt('Placeholder image: an indoor pool in pale stone') } }] }] },
       { id: 'book', title: 'Book', description: `Check availability and book your stay at ${name}.`, sections: [{ type: 'hero', title: 'Book your stay' }, { type: 'booking', title: 'Choose your dates' }] },
     ],
-  };
+  });
 }
 
 // A clinic group's starter: English + Spanish, two clinics, two providers, a POST request form with a notice and no
@@ -1819,7 +2411,7 @@ export async function defaultClinicSpec({ name, city = 'Springfield', region = '
   const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
   const notice = L('Please do not include symptoms, diagnoses or other medical details. We use what you send only to arrange your visit, and our scheduling team replies within one working day. In an emergency, call 911.',
     'No incluya síntomas, diagnósticos ni otros datos médicos. Usamos lo que envía solo para organizar su visita; nuestro equipo de citas responde en un día hábil. En caso de emergencia, llame al 911.');
-  return {
+  return markStarterArt({
     brand: { name, schemaType: 'MedicalOrganization', subline: L('Family clinics', 'Clínicas familiares'), tagline: L(`Care close to home in ${city}.`, `Atención cerca de casa en ${city}.`), description: L(`${name} runs family clinics in ${city}.`, `${name} tiene clínicas familiares en ${city}.`) },
     copy: { industry: 'healthcare', voice: 'plain, warm and reassuring' },
     locales: [{ code: 'en', og: 'en_US' }, { code: 'es', og: 'es_US' }], baseUrl,
@@ -1843,7 +2435,7 @@ export async function defaultClinicSpec({ name, city = 'Springfield', region = '
         { type: 'hero', title: L('Request an appointment', 'Pedir una cita') },
         { type: 'requestForm', title: L('Tell us how to reach you', 'Díganos cómo contactarle'), action: requestUrl, fields: ['name', 'phone', 'email', 'contactMethod', 'clinic', 'provider', 'visitType', 'preferredDate', 'preferredTime'], notice }] },
     ],
-  };
+  });
 }
 
 // ── quality gate ────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -1890,9 +2482,33 @@ export function medianScores(runs) {
   return Object.fromEntries(keys.map(k => { const v = runs.map(r => r[k]).filter(x => typeof x === 'number').sort((a, b) => a - b); return [k, v[Math.floor((v.length - 1) / 2)]]; }));
 }
 
-function sitePages(dir) {
-  return listHtml(dir).filter(f => basename(f) !== '404.html').map(f => '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, ''));
+/**
+ * The pages the quality gate checks: every page of the site, except old-slug redirect pages (data-alias) and, round 23,
+ * all but a sample of the location pages (data-location): they are one template filled with each place's facts, so
+ * LOCATION_SAMPLE per language stand for the rest (R23: 480 Nigerian location pages would add an hour of axe and
+ * Lighthouse runs). Returns { pages, location (the sampled ones), locationTotal }.
+ */
+export const LOCATION_SAMPLE = 2;
+export function gatePages(dir) {
+  const pages = [], location = [], per = new Map();
+  let locationTotal = 0;
+  for (const f of listHtml(dir)) {
+    if (basename(f) === '404.html') continue;
+    const head = readFileSync(f, 'utf8').slice(0, 400);
+    // round 20 review: an old-slug redirect page (data-alias) is not a page of the site; it only forwards to one
+    if (/^<!doctype html>\s*<html[^>]*\sdata-alias[\s>]/i.test(head)) continue;
+    const url = '/' + relative(dir, f).split(sep).join('/').replace(/index\.html$/, '');
+    if (/^<!doctype html>\s*<html[^>]*\sdata-location[\s=>]/i.test(head)) {
+      locationTotal++;
+      const lang = url.split('/')[1], n = per.get(lang) || 0;
+      if (n >= LOCATION_SAMPLE) continue;
+      per.set(lang, n + 1); location.push(url);
+    }
+    pages.push(url);
+  }
+  return { pages, location, locationTotal };
 }
+function sitePages(dir) { return gatePages(dir).pages; }
 
 async function launchBrowser() {
   const puppeteer = (await import('puppeteer')).default;
@@ -1971,12 +2587,27 @@ export async function checkLayout(outDir, { pages, widths = LAYOUT_WIDTHS, baseU
 
 // options: lighthouse (true), axe (true), layout (true: header/footer overlap at LAYOUT_WIDTHS), pages (all),
 // lighthousePages (all), thresholds, baseUrl (from site.json)
-export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
+/**
+ * Round 20 review: the widths at which the gate checks that no page scrolls sideways. Round 24: 320 CSS px too, the
+ * reflow width of WCAG 1.4.10 (R24: a Tamil request heading made every Tamil page 351 px wide at 320 px; the gate
+ * measured 375 and 1280 only and reported no overflow).
+ */
+export const OVERFLOW_WIDTHS = [320, 375, 1280];
+export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: runAxe = true, layout: runLayout = true, overflow: runOverflow = true, overflowWidths = OVERFLOW_WIDTHS, pages, lighthousePages, thresholds = GATE_THRESHOLDS, baseUrl, log = () => {}, retryPauseMs = 15_000 } = {}) {
   outDir = resolve(outDir);
   if (!baseUrl) { try { baseUrl = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec?.baseUrl?.replace(/\/+$/, ''); } catch { /* no site.json */ } }
-  const all = pages || sitePages(outDir);
+  // round 20 review: a page named by its old slug (a redirect page, data-alias) is checked as the page it forwards to
+  const unalias = p => {
+    try {
+      const html = readFileSync(join(outDir, decodeURIComponent(p), 'index.html'), 'utf8').slice(0, 1200);
+      const to = /\sdata-alias[\s>]/.test(html) && /http-equiv="refresh" content="0; url=([^"]+)"/.exec(html)?.[1];
+      return to ? posix.normalize(posix.join(p, to)) : p;
+    } catch { return p; }
+  };
+  const gp = pages ? null : gatePages(outDir);
+  const all = pages ? [...new Set(pages.map(unalias))] : gp.pages;
   const srv = await serveStatic(outDir, { rewriteFrom: baseUrl });
-  const result = { ok: false, origin: srv.origin, rewrittenFrom: baseUrl || null, thresholds, pages: all, axe: null, noJs: null, lighthouse: null, failures: [], at: new Date().toISOString() };
+  const result = { ok: false, origin: srv.origin, rewrittenFrom: baseUrl || null, thresholds, pages: all, ...(gp?.locationTotal ? { locationPages: { total: gp.locationTotal, checked: gp.location } } : {}), axe: null, noJs: null, lighthouse: null, failures: [], at: new Date().toISOString() };
   // round 8: every claim on the site comes from the brief or is a marked sample (claimProblems; site.json holds the spec)
   try { const built = JSON.parse(readFileSync(join(outDir, 'site.json'), 'utf8')).spec; result.claims = claimProblems(built); for (const c of result.claims) result.failures.push(`claim not in the brief: ${c}`); } catch { result.claims = null; }
   let browser;
@@ -2027,6 +2658,27 @@ export async function runQualityGate(outDir, { lighthouse: runLh = true, axe: ru
       for (const r of navRuns) result.failures.push(`desktop navigation hidden at ${r.width} px on ${r.page}: ${r.nav.menuButton ? 'only the Menu button shows' : `${r.nav.visibleLinks} of ${r.nav.links} links visible`}`);
       for (const r of hiddenRuns) result.failures.push(`hidden at load (JS on, unscrolled) at ${r.width} px on ${r.page}: ${r.hidden.slice(0, 3).join('; ')}`);
       log(`layout: ${result.layout.overlaps} overlap(s) over ${all.length} page(s) × ${LAYOUT_WIDTHS.length} widths`);
+    }
+    // round 20 review: no page may scroll sideways, in either direction, at a phone or a desktop width (R20 review: the
+    // honeypot at left:-10000px made every Hebrew and Arabic request page 10,375 px wide; axe and Lighthouse passed it).
+    // Every page is measured, LTR and RTL locales alike: scrollWidth must not exceed clientWidth (1 px of rounding).
+    if (runOverflow) {
+      const list = [];
+      let checked = 0;
+      for (const width of overflowWidths) {
+        const tab = await browser.newPage();
+        await tab.setViewport({ width, height: 900, deviceScaleFactor: 1 });
+        for (const p of all) {
+          await tab.goto(srv.origin + encodeURI(p), { waitUntil: 'load' });
+          const m = await tab.evaluate(() => ({ sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth, dir: getComputedStyle(document.documentElement).direction }));
+          checked++;
+          if (m.sw > m.cw + 1) list.push({ page: p, width, ...m });
+        }
+        await tab.close();
+      }
+      result.overflow = { widths: [...overflowWidths], pages: all.length, checked, maxExcess: list.reduce((n, r) => Math.max(n, r.sw - r.cw), 0), list };
+      for (const r of list) result.failures.push(`horizontal scroll at ${r.width} px on ${r.page} (${r.dir}): scrollWidth ${r.sw} > clientWidth ${r.cw}`);
+      log(`overflow: ${list.length} page/width pair(s) scroll sideways (${checked} checked)`);
     }
     if (runLh) {
       const lighthouse = (await import('lighthouse')).default;

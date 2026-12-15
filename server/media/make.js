@@ -54,7 +54,7 @@ import { voiceBreaker, withVoiceRetry } from './voice-breaker.js';
 import { getSong, MUSIC_DIR, wantsSingle } from './music.js';
 import { renderLyricVideo, lyricSections } from './lyric-video.js';
 import { commercialPlan, commercialScript, finishCommercial, makeCommercial, SHAPES, knownTempo } from './commercial.js';
-import { fitVoicedLines } from './commercial-fit.js';
+import { fitVoicedLines, lineReview } from './commercial-fit.js';
 import { writePackageManifest, commercialManifest, installPackageRoutes } from './creation-package.js';
 import { jobsListLimit } from './jobs-limit.js';
 export { jobsListLimit };
@@ -1006,7 +1006,7 @@ function queueCommercial({ text, seconds, format, commercial = {}, scenes = null
   const song = music ? { id: songRec?.id || null, bpm: songRec ? knownTempo(songRec) : null, vocals: songRec ? !songRec.plan?.instrumental : false, instrumental } : null;
   const brand = { name: brandName, logo, product, props: Array.isArray(c.props) ? c.props.map(p => clip(String(p), 30)).slice(0, 8) : [] };
   const generatedShot = generatedShotOption(c.generatedShot);
-  const plan = { ...commercialPlan(base, { seconds: secs, brand: logo ? { ...brand } : brand, briefText: text }), commercial: { brand, music, song, shapes: SHAPES, cutSeconds: secs > 15 ? 15 : null, ...(generatedShot ? { generatedShot } : {}) } };
+  const plan = { ...commercialPlan(base, { seconds: secs, brand: logo ? { ...brand } : brand, briefText: text }), commercial: { brand, music, song, shapes: SHAPES, cutSeconds: secs > 15 ? 15 : null, ...(generatedShot ? { generatedShot } : {}), ...(c.allowLineChanges === true ? { allowLineChanges: true } : {}) } };
   const id = `make-${randomUUID().slice(0, 10)}`;
   db.prepare(`INSERT INTO creation_jobs (id, request, kind, style, status, stage, plan, source, agent_id, created_at) VALUES (?, ?, ?, ?, 'queued', 'queued', ?, ?, ?, ?)`)
     .run(id, text, 'video', COMMERCIAL_STYLE, JSON.stringify(plan), source, agentId, now());
@@ -1025,6 +1025,10 @@ async function makeCommercialJob(id, plan, opts) {
     script = commercialScript({ title: opts.title, shots: opts.scenes }, { seconds: plan.seconds, brand, briefText: plan.request });
     if (!script.ok) throw new Error(`the supplied shot list was refused: ${script.reason}`);
     Object.assign(script, { attempts: 0, writtenBy: 'supplied by the caller', refusals: [] });
+    // R10 audit: the client's lines are used word for word. A change made to them (here, by the script checker) stops the
+    // job at a review step that lists each change, unless the request said `commercial.allowLineChanges`
+    const rv = lineReview(opts.scenes, script.shots, { allow: c.allowLineChanges === true });
+    if (rv.needsReview) throw new Error(`needs review: the checker would change the supplied lines (${rv.message}). Nothing was voiced or drawn; send the lines as changed, or set commercial.allowLineChanges to accept the changes`);
   } else {
     setJob(id, { stage: 'writing the spot', progress: 0.02 });
     script = finishCommercial(await writeScript(plan, (attempt, who) => setJob(id, { stage: `writing the spot: ${who}${attempt > 1 ? `, attempt ${attempt}` : ''}` })), brand, { briefText: plan.request, allowedProps: plan.allowedProps });
@@ -1039,15 +1043,19 @@ async function makeCommercialJob(id, plan, opts) {
     setJob(id, { stage: attempt ? `voicing line ${i + 1} again, shorter (fit round ${attempt})` : `voicing line ${i + 1} of ${script.shots.length}`, progress: 0.06 + 0.2 * Math.min(1, i / script.shots.length) });
     return voiceOne(text, join(dir, `line-${String(i + 1).padStart(2, '0')}${attempt ? `-r${attempt}` : ''}.wav`), picked, engines, voices);
   };
-  const fitted = await fitVoicedLines({ shots: script.shots, voiceLine, seconds: plan.seconds, cutSeconds: c.cutSeconds, workDir: dir, rewrite: poolShorten, protect: [brand?.name].filter(Boolean) });
+  const supplied = Array.isArray(opts.scenes) && opts.scenes.length > 0, allowChanges = c.allowLineChanges === true;
+  const fitted = await fitVoicedLines({ shots: script.shots, voiceLine, seconds: plan.seconds, cutSeconds: c.cutSeconds, workDir: dir, rewrite: poolShorten, protect: [brand?.name].filter(Boolean), lockLines: supplied && !allowChanges });
+  if (!fitted.ok && fitted.locked) throw new Error(`needs review: ${fitted.fit.reason}. Nothing was changed or drawn; shorten the longest lines, or set commercial.allowLineChanges to let the writer shorten them and list each change`);
   if (!fitted.ok) throw new Error(`the script could not be fitted to ${plan.seconds} s in the voice used (${fitted.fit.reason}); nothing was drawn`);
   const shots = fitted.shots, lineWavs = fitted.lineWavs, synthSeconds = +((now() - t0v) / 1000).toFixed(1);
-  writeFileSync(join(dir, 'shots.json'), JSON.stringify({ title: script.title, shots, rules: script.rules, fixes: script.fixes, fit: fitted.fit }, null, 1), 'utf8');
+  const lineChanges = supplied ? lineReview(opts.scenes, shots, { allow: true }).changes : [];   // approved ones only reach here: each is listed
+  writeFileSync(join(dir, 'shots.json'), JSON.stringify({ title: script.title, shots, rules: script.rules, fixes: script.fixes, fit: fitted.fit, ...(supplied ? { suppliedLines: opts.scenes.map(x => x.say), lineChanges } : {}) }, null, 1), 'utf8');
   setJob(id, { script: shots.map((s, i) => `${i + 1}. ${s.say}`).join('\n') });
   const r = await makeCommercial({ title: script.title, shots, lineWavs, seconds: plan.seconds, shapes: c.shapes || SHAPES, outDir, music: c.music ? join(MUSIC_DIR, c.music) : null, song: c.song ? { ...c.song, instrumental: c.song.instrumental ? join(MUSIC_DIR, c.song.instrumental) : null } : null, brand, cutSeconds: c.cutSeconds,
     briefText: plan.request, generatedShot: c.generatedShot ? { ...c.generatedShot } : null,
     onProgress: (stage, p) => setJob(id, { stage, progress: 0.28 + 0.7 * p }), isCancelled: () => cancelled.has(id) });
   r.fit = fitted.fit;
+  if (lineChanges.length) r.notes = [...(r.notes || []), `Warning: ${lineChanges.length} supplied line${lineChanges.length === 1 ? ' was' : 's were'} changed (allowLineChanges): ${lineReview(opts.scenes, shots, { allow: true }).message}.`];
   const voiced = [...engines].join('+') || 'none';
   const lineage = { job: id, request: plan.request, plan, method: 'commercial: brief, rules (props only from the brief and brand kit), voice, fitted to the voiced length, music bed ducked under it, three shapes, captions, cut-down, measured', script: { title: script.title, shots, fixes: script.fixes, writtenBy: script.writtenBy, product: script.product || null }, voice: { engine: voiced, voices: [...voices], chosen: picked, synthSeconds }, fit: fitted.fit, result: r, madeAt: new Date().toISOString() };
   writeFileSync(join(dir, 'lineage.json'), JSON.stringify(lineage, null, 2), 'utf8');
@@ -1066,7 +1074,7 @@ async function makeCommercialJob(id, plan, opts) {
   }
   const main = files[plan.format] || files['16:9'];
   return { kind: 'video', file: main, url: `/api/hermes/artifacts/media?kind=video&id=${main}`, title: script.title, seconds: r.seconds, files, cutdowns: cuts, captions: { ...r.captions, folder: outDir, cutdown: r.cutdown?.captions || null },
-    cutdownOk: r.cutdownOk, cutdownProblems: r.cutdownProblems, fit: { tempo: fitted.fit.tempo, rounds: fitted.fit.rounds.length, words: fitted.fit.words, cut: fitted.fit.cut },
+    cutdownOk: r.cutdownOk, cutdownProblems: r.cutdownProblems, ...(supplied ? { lineChanges } : {}), fit: { tempo: fitted.fit.tempo, rounds: fitted.fit.rounds.length, words: fitted.fit.words, cut: fitted.fit.cut },
     music: r.music, soundtrack: r.soundtrack, product: r.product, voice: voiced, folder: dir, package: `/api/studio/create/${id}/package`, renderedOn: 'this PC (CPU)' };
 }
 

@@ -17,14 +17,14 @@ const clone = o => JSON.parse(JSON.stringify(o));
 const read = (dir, p) => readFileSync(join(dir, p), 'utf8');
 
 const MERIDIAN = {
-  vertical: 'healthcare', brand: { name: 'Meridian Health' }, locales: ['en', 'es'], baseUrl: 'https://www.meridian.example', requestUrl: 'https://intake.meridian.example/request',
-  contact: { phone: '+1 503 555 0140', email: 'care@meridian.example', address: { street: '400 SW Main St', city: 'Portland', region: 'OR', postalCode: '97204', country: 'US' } },
+  vertical: 'healthcare', brand: { name: 'Meridian Health' }, locales: ['en', 'es'], baseUrl: 'https://www.meridian.example', requestUrl: 'https://intake.meridian-demo.com/request',
+  contact: { phone: '+1 503 555 0140', email: 'care@meridian-demo.com', address: { street: '400 SW Main St', city: 'Portland', region: 'OR', postalCode: '97204', country: 'US' } },
   clinics: [{ id: 'downtown', name: 'Downtown', street: '400 SW Main St', city: 'Portland', region: 'OR', postalCode: '97204', services: ['family', 'lab'] }, { id: 'gresham', name: 'Gresham', street: '25 NE Division St', city: 'Gresham', region: 'OR', postalCode: '97030', services: ['pediatrics'] }],
   providers: [{ name: 'Dr. Ana Ruiz', credentials: 'MD', specialty: 'family', languages: ['en', 'es'], clinic: 'downtown' }],
 };
 const AURELIA_EN_ONLY = {
-  vertical: 'hotel', brand: { name: 'Aurelia Hotels', tagline: 'Three houses on the Mediterranean, kept like homes.' }, locales: ['en', 'fr', 'es'], baseUrl: 'https://www.aurelia.example', currency: 'EUR', bookingUrl: 'https://book.aurelia.example/availability',
-  contact: { phone: '+33 4 93 00 00 00', email: 'stay@aurelia.example', address: { street: '12 Promenade du Soleil', city: 'Nice', postalCode: '06000', country: 'FR' } },
+  vertical: 'hotel', brand: { name: 'Aurelia Hotels', tagline: 'Three houses on the Mediterranean, kept like homes.' }, locales: ['en', 'fr', 'es'], baseUrl: 'https://www.aurelia.example', currency: 'EUR', bookingUrl: 'https://book.aurelia-demo.com/availability',
+  contact: { phone: '+33 4 93 00 00 00', email: 'stay@aurelia-demo.com', address: { street: '12 Promenade du Soleil', city: 'Nice', postalCode: '06000', country: 'FR' } },
   properties: [{ id: 'nice', name: 'Aurelia Nice', city: 'Nice', country: 'FR' }, { id: 'amalfi', name: 'Aurelia Amalfi', city: 'Amalfi', country: 'IT' }],
 };
 
@@ -65,11 +65,11 @@ test('1 invented facts: marked placeholder, listed in the build report, shown as
 
 test('1 CMS: review list shows sample facts; publish refuses (409); an edit or a confirm clears each; then nothing blocks', async () => {
   const slug = 'facts-meridian';
-  await createSiteFromBrief(slug, MERIDIAN, { by: 'test' });
+  await createSiteFromBrief(slug, { ...MERIDIAN, siteUrl: 'https://www.meridian-health-clinics.com' }, { by: 'test' });   // round 22: the site address is set
   const review = getSite(slug).review;
   const ph = review.filter(r => r.kind === 'placeholder');
   assert.ok(ph.some(r => r.collection === 'clinics' && r.fields.includes('hours')), JSON.stringify(ph));
-  await assert.rejects(publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && /publish blocked/.test(e.message) && e.problems.length === ph.length);
+  await assert.rejects(publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && /publish blocked/i.test(e.message) && e.problems.length === ph.length);
   // a person edits Downtown's hours: that field stops being a sample (saveItem compares with what was stored)
   const site = getSite(slug);
   const dt = site.collections.clinics.find(c => c.id === 'downtown').data;
@@ -132,7 +132,9 @@ test('4 no model: the preview builds with untranslated strings marked [EN]; only
   assert.deepEqual(aur.spec.brand.tagline.fr, { text: 'Three houses on the Mediterranean, kept like homes.', needsTranslation: true, from: 'en' });
   assert.equal(aBuild.translations.needsTranslation, aur.report.needsTranslation);
   const fr = read(AOUT, 'fr/index.html');
-  assert.match(fr, /<h1[^>]*><span lang="en" dir="ltr">\[EN\] Three houses on the Mediterranean/);
+  // round 21: the fallback is the English text itself (lang="en"), with no "[EN]" marker in built output
+  assert.match(fr, /<h1[^>]*><span lang="en" dir="ltr">Three houses on the Mediterranean/);
+  assert.doesNotMatch(fr, /\[EN\]/);
   assert.match(fr, /class="wrap preview-banner"[^>]*>.*texte\(s\) de cette page sont affichés en anglais/s);
   const pp = publishProblems(aur.spec);
   assert.ok(pp.some(p => /have no "fr" text yet and are shown in "en".*Fix: type the fr text for each in the Site CMS.*or start the model pool/.test(p)), pp.join('\n'));
@@ -153,5 +155,5 @@ test('4 no model: the preview builds with untranslated strings marked [EN]; only
   assert.equal(getSite(slug).review.filter(r => r.kind === 'translate').length, tr.length - 1);
   const pv = await preview(slug);
   assert.ok(pv.build.translations.needsTranslation > 0);
-  await assert.rejects(publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && e.problems.some(p => /no "es" text yet/.test(p)));
+  await assert.rejects(publish(slug, { gate: { lighthouse: false } }), e => e.status === 409 && e.detail.some(p => /no "es" text yet/.test(p)) && e.problems.some(p => /no Spanish version yet/.test(p)));
 });

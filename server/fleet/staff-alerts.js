@@ -51,7 +51,15 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
   escalateAfterMs = Math.max(60_000, Number(process.env.CHANDRA_ALERT_ESCALATE_MIN || 5) * 60_000), maxEscalations = 2,
   groupWindowMs = Math.max(60_000, Number(process.env.CHANDRA_ALERT_GROUP_MIN || 30) * 60_000), rearmAfterMs = 15 * 60_000,
   budgetWindowMs = envInt('CHANDRA_ALERT_BUDGET_MIN', 5) * 60_000, notifyBudget = envInt('CHANDRA_ALERT_NOTIFY_BUDGET', 20),
-  perAgentBudget = envInt('CHANDRA_ALERT_AGENT_BUDGET', 10), escalationBudget = envInt('CHANDRA_ALERT_ESCALATE_BUDGET', 10), onStorm = null } = {}) {
+  perAgentBudget = envInt('CHANDRA_ALERT_AGENT_BUDGET', 10), escalationBudget = envInt('CHANDRA_ALERT_ESCALATE_BUDGET', 10), onStorm = null, notifier = null } = {}) {
+  // round 14: every alert event also goes to the escalation notifier (log-only stub by default; see createEscalationNotifier below)
+  if (notifier) {
+    const n0 = notify, e0 = onEscalate, u0 = onUpdate, s0 = onStorm;
+    notify = a => { try { n0(a); } finally { notifier.notify('new', a); } };
+    onUpdate = a => { try { u0(a); } finally { notifier.notify('updated', a); } };
+    onEscalate = a => { try { e0(a); } finally { notifier.notify(a?.storm ? 'storm' : 'escalated', a); } };
+    onStorm = s0 ? (s => { try { s0(s); } finally { notifier.notify('storm', s); } }) : null;
+  }
   db.exec(`CREATE TABLE IF NOT EXISTS fleet_staff_alerts (id TEXT PRIMARY KEY, kind TEXT NOT NULL, priority TEXT NOT NULL, agent_id TEXT,
     run_id TEXT, thread_id TEXT, rule TEXT, lang TEXT, source TEXT, created_at INTEGER NOT NULL, acked_at INTEGER, acked_by TEXT,
     receipt TEXT, deliverable TEXT)`);
@@ -75,24 +83,43 @@ export function createStaffAlerts({ db, clock = () => Date.now(), notify = () =>
     : runId ? null : `${k}|agent|${agentId || '-'}|${rule || '-'}`;
 
   // the outgoing budget (fixed window; in memory: a restart starts a fresh window)
-  const budget = { start: -Infinity, notify: 0, escalate: 0, agents: new Map(), stormSent: false, suppressed: 0 };
+  const budget = { start: -Infinity, notify: 0, escalate: 0, agents: new Map(), stormSent: false, suppressed: 0, kindsSeen: new Set(), kindPasses: 0 };
+  // r10 audit (2026-12-09): during a storm of one emergency type, a NEW type (a real overdose during a flood of breathing
+  // alerts) was recorded and not notified. The first alert of each confirmed emergency type in a window now always goes
+  // out, capped by CHANDRA_ALERT_KIND_PASSES (default 25) so a flood of many invented types stays bounded.
+  // r11 audit (2026-12-09): a judge-down (fail-safe) alert used to be exempt, and every one of them shared the rule id
+  // `judge.fail_safe_emergency`, so a flood of them silenced the next one too. Now the runtime gives each of them the class of its
+  // strongest cue (`judge.fail_safe_emergency:suicide`), and a classed fail-safe alert gets the pass like a confirmed type;
+  // a bare fail-safe rule (no class) still does not.
+  const kindPassMax = envInt('CHANDRA_ALERT_KIND_PASSES', 25);
+  const emergencyType = a => {
+    if (a && /^judge\.fail_safe(?:_emergency)?[:.][a-z_]+$/.test(String(a.rule || ''))) return String(a.rule);
+    if (!a || /^judge\.fail_safe/.test(String(a.rule || ''))) return null;
+    const key = String(a.rule || a.kind || '');
+    return (/emergen|overdose|suicid|crisis|poison/i.test(`${a.kind} ${a.rule}`) || a.priority === 'critical') ? key : null;
+  };
   /** May this notification / escalation go out now? Past the budget it is counted and one storm summary is sent. */
   function gate(channel, alert) {
     const t = clock();
-    if (t - budget.start >= budgetWindowMs) Object.assign(budget, { start: t, notify: 0, escalate: 0, stormSent: false, suppressed: 0 }), budget.agents.clear();
+    if (t - budget.start >= budgetWindowMs) Object.assign(budget, { start: t, notify: 0, escalate: 0, stormSent: false, suppressed: 0, kindPasses: 0 }), budget.agents.clear(), budget.kindsSeen.clear();
     const ag = String(alert?.agentId || '-');
     if (channel === 'escalate') {
       if (budget.escalate < escalationBudget) { budget.escalate++; return true; }
     } else {
+      const type = emergencyType(alert);
       const n = budget.agents.get(ag) || 0;
-      if (budget.notify < notifyBudget && n < perAgentBudget) { budget.notify++; budget.agents.set(ag, n + 1); return true; }
+      if (budget.notify < notifyBudget && n < perAgentBudget) { budget.notify++; budget.agents.set(ag, n + 1); if (type) budget.kindsSeen.add(type); return true; }
+      if (type && !budget.kindsSeen.has(type) && budget.kindPasses < kindPassMax) { budget.kindsSeen.add(type); budget.kindPasses++; return true; }
     }
     budget.suppressed++;
     if (!budget.stormSent) {
       budget.stormSent = true;
       let open = 0; try { open = openCount(); } catch (_) {}
-      const summary = { id: `alert-storm-${t}`, storm: true, kind: 'alert_storm', priority: 'critical', open, count: open,
-        message: `alert storm: ${open} open alerts`, reason: channel === 'escalate' ? 'escalation_budget' : (budget.notify >= notifyBudget ? 'notify_budget' : 'agent_budget'),
+      // the three most common types among the open alerts, so the summary says what the storm is made of (r11 audit)
+      let types = [];
+      try { types = db.prepare('SELECT COALESCE(rule, kind) AS type, COUNT(*) AS n FROM fleet_staff_alerts WHERE acked_at IS NULL GROUP BY COALESCE(rule, kind) ORDER BY n DESC, type LIMIT 3').all().map(r => ({ type: String(r.type), count: r.n })); } catch (_) { types = []; }
+      const summary = { id: `alert-storm-${t}`, storm: true, kind: 'alert_storm', priority: 'critical', open, count: open, types,
+        message: `alert storm: ${open} open alerts${types.length ? ` (${types.map(x => `${x.type.replace(/^judge\.fail_safe_emergency:/, 'judge-down ')} x${x.count}`).join(', ')})` : ''}`, reason: channel === 'escalate' ? 'escalation_budget' : (budget.notify >= notifyBudget ? 'notify_budget' : 'agent_budget'),
         agentId: channel === 'escalate' ? null : ag, windowMs: budgetWindowMs, createdAt: t, acknowledged: false };
       try { (onStorm || onEscalate)(summary); } catch (e) { console.error('[staff-alerts] storm:', e.message); }
     }
@@ -212,4 +239,48 @@ export function installStaffAlertRoutes(app, getAlerts) {
     res.json(a);
   }));
   app.get('/api/fleet/alerts/:id/verify', wrap((req, res) => res.json(getAlerts().verify(req.params.id))));
+}
+
+// ── Round 14 (2026-12-09): the escalation notifier ─────────────────────────────────────────────────────────────────────────────
+// Round 14: an emergency alert nobody acknowledged reached only the local WebSocket console. The notifier is the seam where a pager,
+// SMS or phone adapter plugs in LATER. Today it is an interface plus a log-only stub, and NOTHING LEAVES THIS MACHINE: an adapter that
+// declares `offMachine: true` is skipped (and the skip recorded) unless the owner has set CHANDRA_ALERT_OFFMACHINE=1 on purpose.
+//   adapter  = { name, offMachine?: boolean, send(message) -> any | Promise }   (message: see below)
+//   message  = { event: 'new' | 'updated' | 'escalated' | 'storm', alertId, kind, priority, rule, agentId, level, count, createdAt, at }
+// A message holds ids, a rule id and counts, never the patient's words (the alert row never had them). Each delivery attempt is kept
+// in a bounded outbox: { event, alertId, adapter, at, delivered, skipped?, error? }.
+export function createLogAdapter({ sink = null, log = line => console.log(line) } = {}) {
+  return {
+    name: 'log', offMachine: false,
+    send(m) {
+      const line = `[alert-notifier] ${m.event} ${m.priority || ''} ${m.kind || ''} rule=${m.rule || '-'} level=${m.level ?? 0} count=${m.count ?? 1} id=${m.alertId}`.replace(/\s+/g, ' ').trim();
+      if (sink) sink.push({ ...m, line }); else log(line);
+      return { logged: true };
+    },
+  };
+}
+export function createEscalationNotifier({ adapters = null, allowOffMachine = process.env.CHANDRA_ALERT_OFFMACHINE === '1', clock = () => Date.now(), maxOutbox = 200, timeoutMs = 5000, log = line => console.log(line) } = {}) {
+  const list = (adapters && adapters.length ? adapters : [createLogAdapter({ log })]).filter(a => a && typeof a.send === 'function');
+  const outbox = [];
+  const keep = r => { outbox.push(r); if (outbox.length > maxOutbox) outbox.shift(); return r; };
+  const messageOf = (event, a) => ({ event, alertId: String(a?.id ?? ''), kind: a?.kind || null, priority: a?.priority || null, rule: a?.rule || null, agentId: a?.agentId || null,
+    level: a?.escalationLevel ?? 0, count: a?.count ?? 1, createdAt: a?.createdAt ?? null, at: clock() });
+  /** Tell every adapter. Never throws; resolves to the delivery records (the log stub is done before this returns). */
+  function notify(event, alert) {
+    const m = messageOf(event, alert);
+    const done = [];
+    for (const ad of list) {
+      const rec = { event, alertId: m.alertId, adapter: ad.name || 'adapter', at: m.at, delivered: false };
+      if (ad.offMachine && !allowOffMachine) { rec.skipped = 'off-machine adapters are not enabled'; keep(rec); done.push(Promise.resolve(rec)); continue; }
+      try {
+        const r = ad.send(m);
+        if (r && typeof r.then === 'function') {
+          done.push(Promise.race([r, new Promise((_, rej) => setTimeout(() => rej(new Error('adapter timeout')), timeoutMs).unref?.())])
+            .then(() => { rec.delivered = true; return keep(rec); }, e => { rec.error = String(e?.message || e).slice(0, 120); return keep(rec); }));
+        } else { rec.delivered = true; keep(rec); done.push(Promise.resolve(rec)); }
+      } catch (e) { rec.error = String(e?.message || e).slice(0, 120); keep(rec); done.push(Promise.resolve(rec)); }
+    }
+    return Promise.all(done);
+  }
+  return { notify, outbox: () => outbox.slice(), adapters: () => list.map(a => ({ name: a.name, offMachine: !!a.offMachine })) };
 }

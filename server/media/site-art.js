@@ -28,11 +28,11 @@ import { briefParts, isBigCity, scoreSettings, SETTING_LABELS, topLabel } from '
 // eurocity: a street of stone townhouses with mansard roofs, iron balconies and a café awning), "safari", "mara",
 // "serengeti", "ryokan", "onsen" win over the generic "lodge", and every property is drawn from its own country and
 // city (propertySetting): a property whose place the art does not know gets the neutral texture, never the group's.
-const SETTINGS = ['alpine', 'coastal', 'shore', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'city', 'desert', 'forest', 'texture', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
+const SETTINGS = ['alpine', 'coastal', 'shore', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'heritage', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'city', 'desert', 'forest', 'texture', 'urban-clinic', 'suburban-clinic', 'restaurant', 'studio', 'shop'];
 export const ART_SETTINGS = SETTINGS;
 export const SEASONS = ['winter', 'spring', 'summer', 'autumn'];
 /** The outdoor settings (a landscape that can be drawn as a hero, an exterior or the view from a window). */
-export const OUTDOOR_SETTINGS = ['alpine', 'coastal', 'shore', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'city', 'desert', 'forest', 'texture'];
+export const OUTDOOR_SETTINGS = ['alpine', 'coastal', 'shore', 'aegean', 'medina', 'canal', 'savanna', 'japan', 'eurocity', 'heritage', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'city', 'desert', 'forest', 'texture'];
 
 // Round 9 (2026-12-08): the R9 audit found a terracotta villa with cypresses drawn for a geothermal hotel in Iceland and
 // for villas among Bali's rice terraces, and a palm-and-minaret medina for an eco-lodge below Toubkal. Two scenes were
@@ -55,7 +55,7 @@ const SE_ASIA = new Set(['ID', 'TH', 'MY', 'PH', 'VN', 'LK', 'KH', 'LA', 'MM', '
 // waterfall, a timber hotel on a ledge) and gulf (glass towers and a sail tower behind a beach resort, a dhow, palms).
 export { COUNTRY_SETTING, REGION_SETTING, countrySetting, BIG_CITIES } from './site-classify.js';
 const SEASON_WORDS = { winter: /\b(ski\w*|snow\w*|winter|hiver|invierno|inverno|christmas|no[eë]l)\b/i, autumn: /\b(autumn|fall foliage|automne|oto[ñn]o|harvest)\b/i, spring: /\b(spring|printemps|primavera|blossom\w*|cherry)\b/i, summer: /\b(summer|[ée]t[ée]|verano|estate)\b/i };
-const LANDSCAPE = new Set(['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'forest', 'city']);
+const LANDSCAPE = new Set(['alpine', 'coastal', 'aegean', 'medina', 'canal', 'desert', 'savanna', 'japan', 'eurocity', 'heritage', 'vineyard', 'fjord', 'gulf', 'tropical', 'volcanic', 'forest', 'city']);
 
 /**
  * One property's own setting (round 7): its city, name and text, then its country/region. A property that names a
@@ -371,6 +371,35 @@ function beachHouse(r, x, y, s, accent) {
   o += windowsGrid(r, x - bw / 2, y - bh, bw, bh, Math.round(bw / (s * 0.22)), 2, '#ffe3a8', accent || '#2a3a4a', 0.4);
   return `<g class="beach-house">${o}</g>`;
 }
+// round 11 props: a heritage riverside town (Hoi An, Hue, Luang Prabang, Malacca, Gion). A paper lantern on its cord, a
+// wooden boat with a bamboo canopy, a row-house with ochre walls and a low tiled roof.
+function paperLantern(x, y, s, col) {
+  return `<g class="lantern"><circle cx="${f(x)}" cy="${f(y)}" r="${f(s * 1.5)}" fill="#ffb347" opacity=".18"/><line x1="${f(x)}" y1="${f(y - s * 1.05)}" x2="${f(x)}" y2="${f(y - s * 0.7)}" stroke="#3a2a20" stroke-width="${f(s * 0.07)}"/><ellipse cx="${f(x)}" cy="${f(y)}" rx="${f(s * 0.55)}" ry="${f(s * 0.7)}" fill="${col}"/><path d="M${f(x - s * 0.3)} ${f(y - s * 0.62)} Q ${f(x)} ${f(y - s * 0.3)} ${f(x + s * 0.3)} ${f(y - s * 0.62)}" stroke="#ffd98a" stroke-width="${f(s * 0.06)}" fill="none" opacity=".7"/><rect x="${f(x - s * 0.22)}" y="${f(y - s * 0.78)}" width="${f(s * 0.44)}" height="${f(s * 0.12)}" fill="#3a2a20"/><rect x="${f(x - s * 0.18)}" y="${f(y + s * 0.66)}" width="${f(s * 0.36)}" height="${f(s * 0.1)}" fill="#3a2a20"/><line x1="${f(x)}" y1="${f(y + s * 0.76)}" x2="${f(x)}" y2="${f(y + s * 1.05)}" stroke="#e8b04a" stroke-width="${f(s * 0.06)}"/></g>`;
+}
+function woodenBoat(r, x, y, s, lit) {
+  const hull = pick(r, ['#5a3a22', '#6a4428', '#4a3220']), roof = pick(r, ['#b9904a', '#a8803f', '#c9a05a']);
+  let o = `<path d="M${f(x - s * 0.52)} ${f(y - s * 0.1)} Q ${f(x - s * 0.3)} ${f(y + s * 0.16)} ${f(x)} ${f(y + s * 0.16)} Q ${f(x + s * 0.3)} ${f(y + s * 0.16)} ${f(x + s * 0.52)} ${f(y - s * 0.1)} Q ${f(x)} ${f(y - s * 0.03)} ${f(x - s * 0.52)} ${f(y - s * 0.1)} Z" fill="${hull}"/>`;
+  o += `<path d="M${f(x - s * 0.5)} ${f(y - s * 0.07)} Q ${f(x)} ${f(y - s * 0.01)} ${f(x + s * 0.5)} ${f(y - s * 0.07)}" stroke="#e8c27a" stroke-width="${f(s * 0.012)}" fill="none" opacity=".6"/>`;
+  o += `<path d="M${f(x - s * 0.2)} ${f(y - s * 0.07)} Q ${f(x - s * 0.2)} ${f(y - s * 0.3)} ${f(x + s * 0.02)} ${f(y - s * 0.3)} Q ${f(x + s * 0.24)} ${f(y - s * 0.3)} ${f(x + s * 0.24)} ${f(y - s * 0.07)} Z" fill="${roof}"/>`;
+  for (let k = 1; k < 4; k++) o += `<path d="M${f(x - s * 0.2 + k * s * 0.11)} ${f(y - s * 0.07)} L${f(x - s * 0.2 + k * s * 0.11)} ${f(y - s * 0.3 + Math.abs(k - 2) * s * 0.025)}" stroke="#000000" stroke-opacity=".18" stroke-width="${f(s * 0.008)}"/>`;
+  o += `<line x1="${f(x - s * 0.5)}" y1="${f(y - s * 0.09)}" x2="${f(x - s * 0.58)}" y2="${f(y - s * 0.2)}" stroke="${hull}" stroke-width="${f(s * 0.025)}" stroke-linecap="round"/>`;
+  if (lit) o += paperLantern(x - s * 0.5, y - s * 0.08, s * 0.07, pick(r, ['#d8322a', '#e8572a', '#f2a22a']));
+  o += `<ellipse cx="${f(x)}" cy="${f(y + s * 0.19)}" rx="${f(s * 0.62)}" ry="${f(s * 0.03)}" fill="#ffffff" opacity=".18"/>`;
+  return `<g class="wooden-boat">${o}</g>`;
+}
+function rowHouse(r, x, y, bw, bh, accent, hotel) {
+  const wall = hotel ? pick(r, ['#d9a441', '#e0b45a', '#cf9a3a']) : pick(r, ['#d9a441', '#c98f2e', '#e0b45a', '#c47f3a', '#d8a85c', '#e6c06a']);
+  const tile = pick(r, ['#8a4a2c', '#7a3f26', '#94512f', '#6e3a24']), rh = bh * (hotel ? 0.2 : 0.24), shutter = pick(r, ['#3f5a50', '#35504a', '#4a3a2a', '#5a4630']);
+  let o = `<rect class="ochre-wall" x="${f(x)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/>`;
+  o += `<rect x="${f(x)}" y="${f(y - bh * 0.5)}" width="${f(bw)}" height="${f(bh * 0.025)}" fill="#000000" opacity=".16"/>`;
+  o += `<path class="tiled-roof" d="M${f(x - bw * 0.06)} ${f(y - bh)} L${f(x + bw * 0.1)} ${f(y - bh - rh)} L${f(x + bw * 0.9)} ${f(y - bh - rh)} L${f(x + bw * 1.06)} ${f(y - bh)} Z" fill="${tile}"/>`;
+  for (let k = 1; k < 5; k++) o += `<path d="M${f(x - bw * 0.06 + (bw * 1.12 * k) / 5)} ${f(y - bh)} L${f(x + bw * 0.1 + (bw * 0.8 * k) / 5)} ${f(y - bh - rh)}" stroke="#000000" stroke-opacity=".2" stroke-width="${f(bw * 0.012)}"/>`;
+  o += windowsGrid(r, x + bw * 0.08, y - bh * 0.92, bw * 0.84, bh * 0.4, Math.max(2, Math.round(bw / (bh * 0.32))), 1, '#ffd58a', shutter, 0.55);
+  o += `<path d="M${f(x + bw * 0.38)} ${f(y)} L${f(x + bw * 0.38)} ${f(y - bh * 0.26)} Q ${f(x + bw * 0.5)} ${f(y - bh * 0.38)} ${f(x + bw * 0.62)} ${f(y - bh * 0.26)} L${f(x + bw * 0.62)} ${f(y)} Z" fill="#3a2a1e"/>`;
+  if (hotel) o += `<rect x="${f(x + bw * 0.04)}" y="${f(y - bh * 0.56)}" width="${f(bw * 0.92)}" height="${f(bh * 0.045)}" fill="${accent || '#8a2a2a'}"/>`;
+  return o;
+}
+
 function turfHotel(r, x, y, s, accent) {
   const wall = pick(r, ['#2f3236', '#f0ede6', '#7a2a24', '#3a3f3a']), bw = s * (1.6 + r() * 0.4), bh = s * 0.32;
   let o = `<rect x="${f(x - bw / 2)}" y="${f(y - bh)}" width="${f(bw)}" height="${f(bh)}" fill="${wall}"/>`;
@@ -416,7 +445,7 @@ function landscape(setting, { r, w, h, season, id, accent, subject, country }) {
   const cc = String(country || '').toUpperCase();
   // the Aegean and the medina are drawn in daylight (the R6 audit's Santorini was a skyline at night); canals and
   // texture keep the full range
-  const tod = setting === 'aegean' ? pick(r, ['morning', 'noon', 'noon']) : setting === 'medina' ? pick(r, ['morning', 'noon', 'golden']) : setting === 'savanna' ? pick(r, ['morning', 'golden', 'golden', 'dusk']) : pick(r, TIMES);
+  const tod = setting === 'aegean' ? pick(r, ['morning', 'noon', 'noon']) : setting === 'medina' ? pick(r, ['morning', 'noon', 'golden']) : setting === 'savanna' ? pick(r, ['morning', 'golden', 'golden', 'dusk']) : setting === 'heritage' ? pick(r, ['golden', 'dusk', 'dusk', 'noon']) : pick(r, TIMES);
   const hz = h * (0.5 + r() * 0.16), mirror = r() < 0.5;
   const snow = season === 'winter' ? '#f4f7fa' : null;
   const defs = [skyDefs(`${id}sky`, tod)];
@@ -623,6 +652,35 @@ function landscape(setting, { r, w, h, season, id, accent, subject, country }) {
     const vy = Math.min(gy + h * (terraces ? 0.2 + r() * 0.06 : 0.08 + r() * 0.04), h * 0.92);
     body += thatchedVilla(r, bx, vy, bs * 0.85, accent);
     for (let i = 0; i < 5 + Math.floor(r() * 3); i++) { const x = (i % 2 ? bx + bs * (0.8 + i * 0.12) : bx - bs * (0.8 + i * 0.12)); body += coconutPalm(x, vy + h * (0.02 + r() * 0.08), h * (0.26 + r() * 0.12), r); }
+  } else if (setting === 'heritage') {
+    // an old riverside town at golden hour: a row of ochre houses with tiled roofs along the far bank, silk lanterns on
+    // cords across the lane, a river with wooden boats and the lantern light on the water; the hotel is the biggest house
+    const bank = hz + h * 0.04, lanternCols = ['#d8322a', '#e8572a', '#f2a22a', '#e63a3a', '#f5b53a'];
+    const riverTop = mix('#4f8a86', SKIES[tod][2], 0.28), riverBot = mix('#243f40', SKIES[tod][0], 0.2);
+    defs.push(`<linearGradient id="${id}rv" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${riverTop}"/><stop offset="1" stop-color="${riverBot}"/></linearGradient>`);
+    for (let i = 0; i < 3; i++) { const tx = w * (0.08 + i * 0.4 + r() * 0.12); body += SE_ASIA.has(cc) ? coconutPalm(tx, bank - h * 0.02, h * (0.3 + r() * 0.1), r) : leafy(tx, bank - h * 0.01, h * 0.26, FOLIAGE[season], r, season === 'winter'); }
+    let x = -w * 0.02;
+    while (x < w) {
+      const bw = w * (0.075 + r() * 0.055), bh = h * (0.17 + r() * 0.1);
+      if (Math.abs(x + bw / 2 - bx) > bs * 0.85) body += rowHouse(r, x, bank, bw, bh, accent, false);
+      x += bw + w * 0.003;
+    }
+    body += rowHouse(r, bx - bs * 0.62, bank + h * 0.02, bs * 1.24, bs * 0.78, accent, true);
+    // two strings of lanterns across the lane, one low over the hotel's eaves
+    for (let k = 0; k < 2; k++) {
+      const y0 = bank - h * (0.22 + k * 0.1) + (r() - 0.5) * h * 0.02, y1 = bank - h * (0.2 + k * 0.08) + (r() - 0.5) * h * 0.02, sag = h * (0.05 + r() * 0.03);
+      const P = [[w * (-0.02 + k * 0.03), y0], [w * 0.5, (y0 + y1) / 2 + sag * 2], [w * (1.02 - k * 0.04), y1]];
+      body += `<path d="M${f(P[0][0])} ${f(P[0][1])} Q ${f(P[1][0])} ${f(P[1][1])} ${f(P[2][0])} ${f(P[2][1])}" stroke="#2a1f18" stroke-width="${f(h * 0.003)}" fill="none" opacity=".7"/>`;
+      const n = 8 + Math.floor(r() * 4);
+      for (let i = 1; i <= n; i++) { const t = i / (n + 1), px = (1 - t) * (1 - t) * P[0][0] + 2 * (1 - t) * t * P[1][0] + t * t * P[2][0], py = (1 - t) * (1 - t) * P[0][1] + 2 * (1 - t) * t * P[1][1] + t * t * P[2][1]; body += paperLantern(px, py + h * 0.03, h * (0.026 + r() * 0.012), pick(r, lanternCols)); }
+    }
+    for (let i = 0; i < 3; i++) body += paperLantern(bx - bs * 0.45 + i * bs * 0.45, bank + h * 0.02 - bs * 0.45, h * 0.024, pick(r, lanternCols));
+    // the river, the lantern light and the houses mirrored in it, then the boats
+    const ry = bank + h * 0.03;
+    body += `<rect class="river" y="${f(ry)}" width="${w}" height="${f(h - ry)}" fill="url(#${id}rv)"/>`;
+    for (let i = 0; i < 26; i++) body += `<rect class="reflection" x="${f(w * r())}" y="${f(ry + (h - ry) * 0.05 * r() + h * 0.01)}" width="${f(w * (0.002 + r() * 0.004))}" height="${f(h * (0.04 + r() * 0.12))}" fill="${pick(r, lanternCols)}" opacity="${f(0.15 + r() * 0.3)}"/>`;
+    body += Array.from({ length: 18 }, () => `<rect x="${f(w * r())}" y="${f(ry + (h - ry) * (0.1 + 0.85 * r() ** 1.3))}" width="${f(w * (0.02 + r() * 0.06))}" height="${f(2 + r() * 2)}" fill="#e8f2f6" opacity="${f(0.08 + r() * 0.2)}"/>`).join('');
+    for (let i = 0; i < 3; i++) { const t = (i + 0.4 + r() * 0.3) / 3.2, by = ry + (h - ry) * (0.12 + t * 0.7), bs2 = h * (0.16 + t * 0.2); body += woodenBoat(r, w * (0.1 + ((i * 0.37 + r() * 0.2) % 0.8)), by, bs2, i !== 1); }
   } else if (setting === 'volcanic') {
     // a lava field under a steaming cone, a milky-blue geothermal pool, a turf-roofed hotel; the aurora on dark evenings
     const aurora = season === 'winter' ? r() < 0.75 : r() < 0.3;

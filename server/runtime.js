@@ -106,6 +106,7 @@ import { createAudienceTools } from './audience/tools.js';
 import { installAudienceRoutes } from './audience/routes.js';
 import { createRepurposeTools } from './repurpose/tools.js';
 import { installRepurposeRoutes } from './repurpose/routes.js';
+import { installContentEngineRoutes } from './content-engine/routes.js';
 import { createChainTools } from './chain/tools.js';
 import { installChainRoutes } from './chain/routes.js';
 import { getObsBridge } from './streaming/overlay.js';
@@ -227,6 +228,9 @@ import { installContentNexusRoutes } from './intelligence/content-nexus-routes.j
 import { installNUDPRoutes } from './fraymus/protocol/nudp-routes.js';
 import { installBridgeRoutes } from './fraymus/protocol/bridge-routes.js';
 import { installImageRoutes } from './media/image-routes.js';
+import { installMediaProviderRoutes } from './media/providers/routes.js';
+import { installInpaintRoutes } from './media/inpaint.js';
+import { installTimelineRoutes } from './media/timeline-routes.js';
 import { installVideoRoutes } from './media/video-routes.js';
 import { installTTSRoutes } from './media/tts-routes.js';
 import { installSTTRoutes } from './media/stt-routes.js';
@@ -511,6 +515,9 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installNUDPRoutes(app);
   installBridgeRoutes(app);
   installImageRoutes(app);
+  installMediaProviderRoutes(app);
+  installInpaintRoutes(app);
+  installTimelineRoutes(app);
   installVideoRoutes(app);
   installTTSRoutes(app);
   installSTTRoutes(app);
@@ -585,6 +592,7 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installTrendRadarRoutes(app, { memoryBridge, broadcast });
   installAudienceRoutes(app, { memoryBridge, broadcast });
   installRepurposeRoutes(app, { memoryBridge, broadcast });
+  installContentEngineRoutes(app, { broadcast });   // voice note → a week of grounded drafts in the outbox; never posts
   installChainRoutes(app, { broadcast, memoryBridge });
   app.use(musicRouter);
   installStreamingRoutes(app, { broadcast, memoryBridge, db, obsBridge });

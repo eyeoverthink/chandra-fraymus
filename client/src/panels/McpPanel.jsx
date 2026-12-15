@@ -21,7 +21,7 @@ export default function McpPanel() {
   const [clients, setClients] = useState([]);
   const [envAdminToken, setEnvAdminToken] = useState(false);
   const [importForm, setImportForm] = useState({ name: '', url: '' });
-  const [tokenForm, setTokenForm] = useState({ name: 'my-token', scopes: ['read', 'run'], ttlDays: '' });
+  const [tokenForm, setTokenForm] = useState({ name: 'my-token', scopes: ['read', 'run'], ttlDays: '', person: '' });
   const [clientForm, setClientForm] = useState({ name: 'my-client', scopes: ['read', 'run'] });
   const [reveal, setReveal] = useState(null); // { title, rows: [[label, value]] } shown once
   const [copied, setCopied] = useState(null);
@@ -52,7 +52,7 @@ export default function McpPanel() {
   const createToken = () => run(async () => {
     if (!tokenForm.scopes.length) throw new Error('Pick at least one scope.');
     const ttl = Number(tokenForm.ttlDays);
-    const data = await sendJson('/api/access/tokens', 'POST', { name: tokenForm.name, scopes: tokenForm.scopes, ...(ttl > 0 ? { ttlDays: Math.min(365, ttl) } : {}) });
+    const data = await sendJson('/api/access/tokens', 'POST', { name: tokenForm.name, scopes: tokenForm.scopes, ...(tokenForm.person.trim() ? { person: tokenForm.person.trim() } : {}), ...(ttl > 0 ? { ttlDays: Math.min(365, ttl) } : {}) });
     setReveal({ title: 'New token (shown once)', rows: [['Token', data.token]] });
   });
   const createClient = () => run(async () => {
@@ -132,6 +132,7 @@ export default function McpPanel() {
         <div style={card}>
           <h3 style={{ fontSize: 15, fontWeight: 600, color: '#e0e0e8', marginBottom: 12 }}>Access Tokens</h3>
           <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
+            <input placeholder="For (a person's name; blank = shared)" title="The person this token is for. Two-admin approvals need two named people." value={tokenForm.person} onChange={e => setTokenForm(f => ({ ...f, person: e.target.value }))} style={{ ...inputStyle, width: 200 }} />
             <input placeholder="Token name" value={tokenForm.name} onChange={e => setTokenForm(f => ({ ...f, name: e.target.value }))} style={{ ...inputStyle, flex: 1 }} />
             <input placeholder="Days (blank = 90)" title="Valid for this many days, at most 365" value={tokenForm.ttlDays} onChange={e => setTokenForm(f => ({ ...f, ttlDays: e.target.value.replace(/[^0-9]/g, '') }))} style={{ ...inputStyle, width: 150 }} />
           </div>
@@ -140,7 +141,7 @@ export default function McpPanel() {
           {tokens.length === 0 && <div style={{ fontSize: 11, color: '#555' }}>No tokens yet.</div>}
           {tokens.map(t => (
             <div key={t.id} style={{ fontSize: 11, color: '#888', marginBottom: 6, display: 'flex', justifyContent: 'space-between', gap: 8, alignItems: 'center' }}>
-              <span>{t.name} · {t.kind} · {t.scopes} · {t.expires_at ? `expires ${when(t.expires_at)}` : 'no expiry'} · {t.last_used ? `used ${when(t.last_used)}` : 'never used'}</span>
+              <span>{t.name} · {t.person ? `for ${t.person}` : 'shared (local)'} · {t.kind} · {t.scopes} · {t.expires_at ? `expires ${when(t.expires_at)}` : 'no expiry'} · {t.last_used ? `used ${when(t.last_used)}` : 'never used'}</span>
               <Confirm id={`token:${t.id}`} label="Stops working at once." onYes={() => revoke('tokens', t.id)} />
             </div>
           ))}

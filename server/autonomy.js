@@ -5,6 +5,7 @@ import { kuramotoR, kuramotoStep } from './fraymus/protocol/v13.js';
 import { AGENTS, COMPUTE_NODES, PHI } from './fraymus/core/constants.js';
 import { neurogenesisCycle } from './intelligence/neurogenesis.js';
 import { getConsciousnessState, getAutonomyModifiers } from './intelligence/consciousness-gate.js';
+import { consolidateAffect } from './affect/dream.js';
 
 const AUTONOMY_INTERVAL_MS = 30_000;
 const EVOLUTION_INTERVAL_MS = 300_000;
@@ -118,6 +119,14 @@ export function createAutonomyEngine({ db, broadcast, agent, tasks, memoryBridge
   }
 
   async function runDreamConsolidation() {
+    // affect sleep: agents' somatic markers fade and the strongest becomes a dream line, once a day each (server/affect/dream.js)
+    try {
+      const sleep = consolidateAffect();
+      if (sleep.lines.length) {
+        log('affect.dream', `${sleep.lines.length} agent(s) dreamt over their feelings (${sleep.faded} markers faded)`);
+        ledger.record('affect.dream', { agents: sleep.agents, faded: sleep.faded, lines: sleep.lines.length }, 'autonomy');
+      }
+    } catch (e) { console.error('autonomy affect dream:', e.message); }
     try {
       const state = dreamer.feel();
       if (state.dreamCount < 3) return;

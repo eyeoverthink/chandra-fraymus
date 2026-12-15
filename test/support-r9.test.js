@@ -75,7 +75,8 @@ test('an unclear refund amount reaches a person and nothing is refunded; a clear
   const chat = async (msgs, opts) => (opts?.label === 'support:intent' ? JSON.stringify({ intent: 'refund', orderId: 'ORD-4001', amount: null }) : '{"lang":"en"}');
   const agent = createSupportAgent({ kb: { search: () => [], stats: () => ({}) }, actions, chat });
   const r = await agent.handle({ customerId: 'c1', text: 'refund 99 on ORD-4001' });
-  assert.equal(r.outcome, 'escalated'); assert.match(r.reply, /unclear/);
+  // round 20 follow-up: the customer reply no longer quotes the internal reason; staff get it in action.staffNote
+  assert.equal(r.outcome, 'escalated'); assert.doesNotMatch(r.reply, /unclear/); assert.match(r.action.staffNote, /unclear/);
   assert.equal(backend.snapshot().orders[0].refunded || 0, 0, 'nothing refunded');
   const ok = await agent.handle({ customerId: 'c1', text: 'please refund just 5 dollars on ORD-4001' });
   assert.equal(ok.outcome, 'refunded'); assert.equal(backend.snapshot().orders[0].refunded, 5);

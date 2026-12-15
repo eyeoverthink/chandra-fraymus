@@ -12,7 +12,7 @@ import { apiScopeFor } from '../server/mcp/auth.js';
 const SLUG = 'cms-harbor';
 let server, base, FIRST_RELEASE;
 before(async () => {
-  await createClinicSite(SLUG, { name: 'Harbor Health', city: 'Port Alder', region: 'OR', requestUrl: 'https://scheduling.harbor.example/request', baseUrl: 'https://www.harbor.example' });
+  await createClinicSite(SLUG, { name: 'Harbor Health', city: 'Port Alder', region: 'OR', requestUrl: 'https://scheduling.harbor-demo.com/request', baseUrl: 'https://www.harbor-health-clinics.com', email: 'appointments@harbor-health-clinics.com' });   // round 22: a reserved site address blocks publishing
   const app = express(); app.use(express.json({ limit: '6mb' }));
   app.use((req, _res, next) => { if (req.headers['x-test-principal']) req.principal = { name: req.headers['x-test-principal'] }; next(); });
   installSiteCmsRoutes(app);
@@ -72,7 +72,7 @@ test('publish rebuilds and gates, but nothing goes live until a person approves;
   const rec = JSON.parse(ok.body.deliverable);
   assert.equal(v.ok, true); assert.equal(rec.approver, 'dana@harbor');
   // the gate that let this build through is inside the signed statement
-  assert.equal(rec.gate.ok, true); assert.equal(rec.gate.pages, 9); assert.equal(rec.gate.axe.serious + rec.gate.axe.critical, 0); assert.match(rec.gate.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(rec.gate.ok, true); assert.equal(rec.gate.pages, 13);   // round 23: 9 + a page per clinic and language (2 × 2) assert.equal(rec.gate.axe.serious + rec.gate.axe.critical, 0); assert.match(rec.gate.sha256, /^[0-9a-f]{64}$/);
   assert.match(rec.site.siteJsonSha256, /^[0-9a-f]{64}$/);
   assert.equal(getSite(SLUG).live.id, pub.body.deploy.id);
   FIRST_RELEASE = pub.body.deploy.id;
@@ -101,10 +101,11 @@ test('pages: edit a section text per locale, add, reorder and remove sections fr
   assert.equal(r.status, 200, JSON.stringify(r.body));
   for (const [set, re] of [[{ 'action': 'https://evil.example' }, /not an editable field/], [{ 'title.de': 'x' }, /de is not one of this site's locales/], [{ 'title.en': 42 }, /text must be a string/]]) {
     const bad = await call('PATCH', `/api/sites/cms/${SLUG}/pages/home/sections/intro`, { set });
-    assert.equal(bad.status, 400); assert.match(bad.body.error, re);
+    assert.equal(bad.status, 400); assert.match(`${bad.body.error} ${bad.body.detail || ''}`, re);   // round 20 review: developer wording lives in detail
   }
   const src = await call('PATCH', `/api/sites/cms/${SLUG}/pages/clinics/sections/clinics`, { set: { 'items[0].name.en': 'x' } });
-  assert.match(src.body.error, /lists the clinics collection: edit it in the clinics tab/);
+  assert.match(src.body.detail, /lists the clinics collection: edit it in the clinics tab/);   // round 20 review: developer wording lives in detail
+  assert.match(src.body.error, /edited in the clinics tab/);
   r = await call('POST', `/api/sites/cms/${SLUG}/pages/home/sections`, { type: 'faq', after: 'top', data: { title: { en: 'Questions', es: 'Preguntas' }, items: [{ q: { en: 'Do you take walk-ins?', es: '¿Atienden sin cita?' }, a: { en: 'Yes, mornings.', es: 'Sí, por la mañana.' } }] } });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   assert.deepEqual(r.body.page.sections.map(s => s.id), ['top', 'faq', 'intro']);
@@ -132,9 +133,10 @@ test('machine translations show up for review; saving the text marks it reviewed
   const home = getSite(SLUG).collections.pages.find(p => p.id === 'home').data;
   home.sections.find(s => s.id === 'intro').text.es = { text: 'Su expediente le sigue.', needsReview: true };
   saveItem(SLUG, 'pages', 'home', home, { by: 'translator' });
-  assert.deepEqual(getSite(SLUG).review.map(x => `${x.collection}/${x.id}:${x.path}`), ['pages/home:sections[1].text.es']);
+  // round 24: the starter's drawings are placeholder art, so a non-blocking "no real photos yet" line leads the list
+  assert.deepEqual(getSite(SLUG).review.filter(x => x.kind !== 'photos').map(x => `${x.collection}/${x.id}:${x.path}`), ['pages/home:sections[1].text.es']);
   updateSection(SLUG, 'home', 'intro', { 'text.es': 'Su expediente le acompaña entre nuestras clínicas.' }, { by: 'dana' });
-  assert.equal(getSite(SLUG).review.length, 0);
+  assert.equal(getSite(SLUG).review.filter(x => x.kind !== 'photos').length, 0);
 });
 
 test('images: type, size and alt text are checked; an upload lands in the media folder and can be used in a section', async () => {
@@ -209,7 +211,7 @@ test('rollback: an earlier release goes back live only after approval, with its 
 });
 
 test('hotel group from a brief: properties are a collection; editing one shows in the booking picker', async () => {
-  const brief = { vertical: 'hospitality', brand: { name: 'Aurelia' }, locales: ['en', 'fr'], bookingUrl: 'https://reservations.aurelia.example/a', contact: { address: { street: 'Via del Mare 12', city: 'Positano', country: 'IT' } }, properties: [{ id: 'positano', name: 'Aurelia Positano', city: 'Positano', country: 'IT' }, { id: 'paris', name: 'Aurelia Paris', city: 'Paris', country: 'FR' }] };
+  const brief = { vertical: 'hospitality', brand: { name: 'Aurelia' }, locales: ['en', 'fr'], bookingUrl: 'https://reservations.aurelia-demo.com/a', contact: { address: { street: 'Via del Mare 12', city: 'Positano', country: 'IT' } }, properties: [{ id: 'positano', name: 'Aurelia Positano', city: 'Positano', country: 'IT' }, { id: 'paris', name: 'Aurelia Paris', city: 'Paris', country: 'FR' }] };
   const r = await call('POST', '/api/sites/cms', { slug: 'cms-aurelia', brief });
   assert.equal(r.status, 201, JSON.stringify(r.body));
   assert.equal(r.body.collections.properties.length, 2); assert.equal(r.body.brief.vertical, 'hospitality');

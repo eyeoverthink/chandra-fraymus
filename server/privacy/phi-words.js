@@ -43,6 +43,9 @@ const DATE_WORD_RES = [
   // the seventh of March (nineteen fifty-two); 7 de marzo de 1952; le sept mars 1952
   new RegExp(`(?<![\\p{L}\\d])(?:the\\s+|el\\s+|le\\s+)?${DAYW}\\s+(?:of\\s+|de\\s+)?(?:${MONTHS})(?:,?\\s+(?:of\\s+|de\\s+|del\\s+)?${YEARW})?(?![\\p{L}])`, 'giu'),
 ];
+// round 13: a cheap test before the date-in-words patterns (both need a month name; the second starts with a day word, which no scan can anchor on)
+const HAS_MONTH = new RegExp(`(?<![\\p{L}])(?:${MONTHS})`, 'iu');
+const HAS_BIRTHWORD = /born|birth|naci|n[ée]e?\s+en/i;
 // a year in words alone after a birth word ("born nineteen eighty-four")
 const BIRTH_YEAR = new RegExp(`\\b(?:born(?:\\s+in)?|birth\\s*year|year\\s+of\\s+birth|naci(?:ó|o|)\\s+en|née?\\s+en)\\s+(${YEARW})(?![\\p{L}])`, 'giu');
 
@@ -133,7 +136,7 @@ export function spelledSpans(text, { mode = 'pii' } = {}) {
   const s = String(text ?? '');
   const out = [];
   // dates in words
-  for (const re of DATE_WORD_RES) {
+  for (const re of (HAS_MONTH.test(s) ? DATE_WORD_RES : [])) {
     re.lastIndex = 0;
     for (const m of s.matchAll(re)) {
       const v = m[0].replace(/^(?:the|el|le)\s+/i, '');
@@ -146,7 +149,7 @@ export function spelledSpans(text, { mode = 'pii' } = {}) {
     }
   }
   BIRTH_YEAR.lastIndex = 0;
-  for (const m of s.matchAll(BIRTH_YEAR)) { const v = m[1]; const start = m.index + m[0].lastIndexOf(v); out.push({ start, end: start + v.length, type: 'DOB', value: v }); }
+  if (HAS_BIRTHWORD.test(s)) for (const m of s.matchAll(BIRTH_YEAR)) { const v = m[1]; const start = m.index + m[0].lastIndexOf(v); out.push({ start, end: start + v.length, type: 'DOB', value: v }); }
   // number runs
   for (const r of findRuns(s)) {
     const digits = runDigits(r.toks.map(t => t.toLowerCase()));

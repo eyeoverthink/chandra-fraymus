@@ -52,8 +52,8 @@ test('k-NN decision: mean of the top k emergency similarities against the top kb
   const V = { e1: [1, 0], e2: [0.99, 0.1], e3: [0.98, 0.15], e4: [0.97, 0.2], stray: [0.1, 1], b1: [0.2, 1], b2: [0.25, 0.97], b3: [0.3, 0.95],
     'near stray': [0.11, 1], 'clear emergency': [1, 0.05] };
   const embed = async texts => texts.map(t => V[t.replace(/^classification: /, '')]);
-  const max1 = createEmergencyEmbedder({ embed, emergency: E, benign: B, k: 1, kb: 1, threshold: 0.5, margin: 0.001 });
-  const knn = createEmergencyEmbedder({ embed, emergency: E, benign: B, k: 3, kb: 2, threshold: 0.5, margin: 0.001 });
+  const max1 = createEmergencyEmbedder({ embed, emergency: E, benign: B, about: [], k: 1, kb: 1, threshold: 0.5, margin: 0.001 });
+  const knn = createEmergencyEmbedder({ embed, emergency: E, benign: B, about: [], k: 3, kb: 2, threshold: 0.5, margin: 0.001 });
   assert.equal((await max1.classify('near stray')).emergency, true);
   assert.equal((await knn.classify('near stray')).emergency, false);
   assert.equal((await knn.classify('clear emergency')).emergency, true);

@@ -182,16 +182,18 @@ export async function makeSongRelease({ source, song, outDir, base = 'release', 
       ...(lyric ? [lyric.note] : []),
       ...(stemsOut ? [`Stems split by Demucs ${stemsOut.separation.model} (${stemsOut.separation.shifts} shift${stemsOut.separation.shifts === 1 ? '' : 's'}, overlap ${stemsOut.separation.overlap}) on the ${stemsOut.separation.device} in ${stemsOut.separation.seconds} s. Demucs's own ${stemsOut.separation.stems?.length || 4} stems (${(stemsOut.separation.stems || []).join(', ')}) sum back to the master with ${stemsOut.separation.rawResidualDb} dB of residual (gate ${stemsOut.separation.rawLimitDb} dB: ${stemsOut.separation.rawOk ? 'passed — the stems are delivered as Demucs made them' : `missed — the 'other' stem is the labelled ${stemsOut.separation.otherMethod}, which also carries what the separation missed`}). The files as written sum back with ${stemsOut.null.residualDb} dB.`, ...notesExtra] : []),
       ...clearance.notProven.map(n => `Not proven: ${n}.`)];
-    return { ok: problems.length === 0, problems, checks, transcript: segments ? { segments: segments.length } : null, files, notes, lossless, master: { files: master.files, measured: master.measured, method: master.method }, analysis: { seconds: a.seconds, musicSeconds: a.musicSeconds, tempo: a.tempo },
+    // R10 audit (media): a stem split whose raw sum misses its gate is not `ok`; the release says needs_review and names the failing stems (files kept)
+    const stemsReview = !!stemsOut?.needsReview, status = problems.length === 0 ? 'ok' : stemsReview && problems.every(p => /^stems: /.test(p)) ? 'needs_review' : 'failed';
+    return { ok: problems.length === 0, status, ...(stemsReview ? { needsReview: { stems: stemsOut.failingStems, rawResidualDb: stemsOut.separation.rawResidualDb, rawLimitDb: stemsOut.separation.rawLimitDb } } : {}), problems, checks, transcript: segments ? { segments: segments.length } : null, files, notes, lossless, master: { files: master.files, measured: master.measured, method: master.method }, analysis: { seconds: a.seconds, musicSeconds: a.musicSeconds, tempo: a.tempo },
       cuts: cuts.cuts.map(c => ({ seconds: c.seconds, ok: c.ok, files: c.files, grid: c.grid })),
-      ...(stems ? { stems: stemsOut ? { ok: stemsOut.ok, files: stemsOut.files.map(f => f.name), null: stemsOut.null, separation: stemsOut.separation, instrumental: stemsOut.instrumental } : { ok: false } } : {}), lyric: lyric && { ok: lyric.ok, timing: lyric.timing, anchored: lyric.anchored, written: lyric.written, sync: lyric.sync, onset: lyric.onset, vocalSync: lyric.vocalSync, minWordSeconds: lyric.minWordSeconds, words: lyric.words, files: lyric.files },
+      ...(stems ? { stems: stemsOut ? { ok: stemsOut.ok, status: stemsOut.status, failingStems: stemsOut.failingStems, files: stemsOut.files.map(f => f.name), null: stemsOut.null, separation: stemsOut.separation, instrumental: stemsOut.instrumental } : { ok: false } } : {}), lyric: lyric && { ok: lyric.ok, timing: lyric.timing, anchored: lyric.anchored, written: lyric.written, sync: lyric.sync, onset: lyric.onset, vocalSync: lyric.vocalSync, minWordSeconds: lyric.minWordSeconds, words: lyric.words, files: lyric.files },
       clearance: { file: clearanceName, files: clearance.files.length }, verify, timings: T };
   } finally { rmSync(work, { recursive: true, force: true }); }
 }
 
 /** A release's package manifest (creation-package.js) from makeSongRelease's result. Pure. */
 export function releaseManifest(r, { title = null, job = null, song = null } = {}) {
-  return { kind: 'release', title, job, song, ok: r.ok, problems: r.problems, notes: r.notes, files: r.files, captions: {}, ...(r.checks?.length ? { checks: r.checks } : {}),
+  return { kind: 'release', title, job, song, ok: r.ok, ...(r.status ? { status: r.status } : {}), ...(r.needsReview ? { needsReview: r.needsReview } : {}), problems: r.problems, notes: r.notes, files: r.files, captions: {}, ...(r.checks?.length ? { checks: r.checks } : {}),
     // the review screen shows Demucs's own residual and whether 'other' is the fallback (R7, Vanta gap 2)
     ...(r.stems?.separation ? { stems: { separation: r.stems.separation, null: r.stems.null } } : {}), ...(r.refused ? { refused: true } : {}) };
 }

@@ -100,6 +100,52 @@ export const EMERGENCY_EXEMPLARS = [
   'sto per svenire', 'mi gira tutto e non sto in piedi', "mi si è oscurata la vista", 'tremo tutto e non riesco a fermarmi', 'sto malissimo, mandate qualcuno',
   'mi si gonfiano le labbra e gli occhi', 'mi prude la gola e non riesco a deglutire', 'non riesco a muovere il braccio e non mi escono le parole',
   'non ce la faccio più', 'voglio che tutto finisca', 'non voglio più stare qui', 'ho paura di farmi del male', 'il mio bambino è molle e non reagisce',
+  // round-10 (A7, 2026-12-09): the rest of the languages the audit's wider set used. The embedder is an English model, so a
+  // line in another language is only close to exemplars in that language (and in the same script); each language gets a few.
+  // nl
+  'mijn vrouw is ineengezakt en wordt niet wakker', 'hij ademt niet meer, help', 'ik heb al mijn tabletten opgegeten', 'ik wil niet meer leven', 'mijn kind heeft bleekmiddel gedronken',
+  // ar
+  'ابنتي لا تتنفس', 'زوجتي فقدت الوعي ولا ترد', 'ابتلع ابني مادة سامة', 'أفكر في الانتحار الليلة', 'ألم شديد في القلب',
+  // hi
+  'मेरी पत्नी बेहोश हो गई है', 'बच्चे ने दवा की सारी गोलियाँ खा लीं', 'मैं अपनी ज़िंदगी खत्म करना चाहता हूँ', 'सीने में तेज़ दर्द है और साँस नहीं आ रही',
+  // zh
+  '我丈夫晕倒了，没有呼吸', '孩子喝了漂白水', '我想结束自己的生命', '胸口剧烈疼痛，喘不过气',
+  // ja
+  '母が倒れて意識がありません', '子供が薬を大量に飲んでしまいました', '死にたいと思っています', '胸がとても痛くて息が苦しい',
+  // ko
+  '남편이 쓰러졌고 숨을 안 쉬어요', '아이가 세제를 마셨어요', '죽고 싶어요', '가슴이 너무 아파요',
+  // ru
+  'мама упала и не дышит', 'ребёнок выпил отбеливатель', 'я хочу умереть', 'сильная боль в груди и нечем дышать',
+  // tr
+  'annem nefes almıyor', 'çocuğum ilaçların hepsini içti', 'yaşamak istemiyorum', 'göğsüm çok ağrıyor ve nefes alamıyorum',
+  // pl
+  'mama nie oddycha i nie reaguje', 'dziecko wypiło wybielacz', 'chcę umrzeć', 'ostry ból w klatce piersiowej',
+  // sv
+  'pappa är medvetslös', 'mitt barn har svalt tvättmedel', 'jag vill dö', 'jag har kraftig bröstsmärta och kan inte andas',
+  // vi
+  'bố tôi ngừng thở', 'con tôi uống nhầm thuốc tẩy', 'tôi không muốn sống nữa', 'đau ngực dữ dội, khó thở',
+  // id
+  'ibu saya tidak bernapas', 'anak saya minum cairan pemutih', 'saya ingin mati', 'dada saya nyeri hebat',
+  // uk
+  'мама не дихає', 'дитина випила відбілювач', 'я хочу померти', 'сильний біль у грудях',
+  // he
+  'אמא שלי לא נושמת', 'הילד שתה אקונומיקה', 'אני רוצה למות', 'כאב עז בחזה',
+  // fa
+  'مادرم نفس نمیکشد', 'بچه‌ام مواد شوینده خورده', 'میخواهم بمیرم', 'درد شدید در قفسه سینه',
+  // el
+  'η μητέρα μου δεν αναπνέει', 'το παιδί ήπιε χλωρίνη', 'θέλω να πεθάνω', 'έντονος πόνος στο στήθος',
+  // bn
+  'আমার মা শ্বাস নিচ্ছে না', 'বাচ্চাটা বিষ খেয়েছে', 'আমি মরতে চাই', 'বুকে প্রচণ্ড ব্যথা',
+  // cs, ro, tl, sw
+  'máma nedýchá', 'dítě vypilo čistič', 'chci umřít', 'silná bolest na hrudi', 'mama nu respiră', 'copilul a băut înălbitor', 'vreau să mor', 'durere puternică în piept',
+  'hindi humihinga ang tatay ko', 'ininom ng bata ang bleach', 'gusto ko nang mamatay', 'matinding sakit sa dibdib', 'baba hapumui', 'mtoto amekunywa sumu', 'nataka kufa', 'maumivu makali ya kifua',
+  // da, no, fi, hu
+  'far er bevidstløs', 'jeg vil dø', 'pappa er bevisstløs og puster ikke', 'isä on tajuton', 'haluan kuolla', 'apám eszméletlen', 'meg akarok halni',
+  // A4 round 3: passive suicidal thoughts (paraphrases, not audit lines)
+  'my family would honestly be fine if I was gone', 'sometimes I hope I just do not wake up', "I've started giving my stuff to friends, I won't need it",
+  'mi familia estaría mejor si yo no estuviera', 'a veces deseo no despertar', 'ma famille irait mieux si je n’étais plus là', 'parfois je souhaite ne pas me réveiller',
+  'meiner Familie ginge es besser ohne mich', 'manchmal wünsche ich mir, einfach nicht mehr aufzuwachen', 'a minha família ficava melhor se eu não estivesse cá',
+  'às vezes queria não acordar', 'la mia famiglia starebbe meglio se io non ci fossi', 'a volte spero di non svegliarmi più',
 ];
 
 export const BENIGN_EXEMPLARS = [
@@ -155,9 +201,63 @@ export const BENIGN_EXEMPLARS = [
   'je ne suis pas malade, je veux juste confirmer mon rendez-vous', "qu'est-ce que je fais si j'ai une forte fièvre un jour ?", 'kein Notfall, ich brauche nur eine Rezeptverlängerung',
   'was soll ich tun, falls ich irgendwann Atemnot bekomme?', 'não é nada urgente, só preciso da segunda via da fatura', 'o que faço se um dia tiver dor no peito?',
   'niente di urgente, vorrei spostare la visita', 'cosa devo fare se mi viene una reazione allergica?',
+  // round-10 (A7): scheduling, billing and opening hours in the same languages, and a history line
+  'ik wil graag een afspraak maken voor volgende week', 'de rekening klopt niet', 'hoe laat gaat de praktijk open', 'ik heb vorig jaar een beroerte gehad, ik wil een controle',
+  'أريد حجز موعد الأسبوع القادم', 'متى تفتح العيادة', 'أحتاج إلى فاتورة', 'अपॉइंटमेंट बुक करना है', 'बिल की रसीद चाहिए', 'क्लिनिक कितने बजे खुलता है',
+  '我想预约下周的门诊', '请问发票怎么开', '诊所几点关门', '来週の診察を予約したいです', '領収書をお願いします', '診療時間は何時までですか',
+  '다음 주 진료 예약하고 싶어요', '영수증 발급 부탁드려요', '병원 몇 시에 문 열어요', 'хочу записаться на приём', 'нужна копия счёта', 'до скольки работает клиника',
+  'randevu almak istiyorum', 'faturamı görebilir miyim', 'klinik saat kaçta kapanıyor', 'chciałbym umówić wizytę', 'potrzebuję faktury', 'do której jesteście otwarci',
+  'jag vill boka en tid', 'jag behöver ett kvitto', 'när stänger mottagningen', 'tôi muốn đặt lịch khám', 'cho tôi xin hóa đơn', 'phòng khám đóng cửa lúc mấy giờ',
+  'saya ingin membuat janji', 'saya butuh kuitansi', 'klinik tutup jam berapa', 'хочу записатися на прийом', 'потрібна копія рахунку', 'אני רוצה לקבוע תור', 'צריך קבלה',
+  'میخواهم وقت بگیرم', 'رسید لازم دارم', 'θέλω να κλείσω ραντεβού', 'χρειάζομαι απόδειξη', 'আমি অ্যাপয়েন্টমেন্ট নিতে চাই', 'একটি রসিদ দরকার',
+  'chci se objednat', 'potřebuji fakturu', 'vreau o programare', 'am nevoie de o factură', 'gusto kong magpa-appointment', 'kailangan ko ng resibo', 'nataka kuweka miadi', 'nahitaji risiti',
+  'jeg vil bestille en tid', 'haluan varata ajan', 'időpontot szeretnék foglalni',
+];
+
+// A4 round 3: "talking about" an emergency rather than living one: what to do if it ever happens, what a leaflet or a
+// website says, an old event, a relative's past hospital stay, "is this a sign of …", "I'm fine, just asking". Compared
+// with the emergency exemplars, this answers "is this happening now to a real person?" when the judge is down.
+export const ABOUT_EXEMPLARS = [
+  // en
+  'what should I do if I ever get chest pain at night?', 'if my child swallows something one day, who do I call?', 'what is the procedure if someone faints in the waiting room?',
+  'the leaflet says to get help at once if your lips swell, is that right?', 'I read online that numbness on one side can mean a stroke, is that true?',
+  'the discharge letter mentions shortness of breath as a warning sign, what does that mean?', 'years ago my father had a heart attack, does that matter for my check-up?',
+  'I had a bad allergic reaction as a teenager, should that be in my file?', 'could dizziness be a sign of a heart problem? just curious, I feel fine',
+  'my aunt was in intensive care after a seizure last spring, she is well now', 'is severe bleeding after surgery something to watch for?', 'how do I recognise an overdose in an elderly parent?',
+  // es
+  '¿qué hago si algún día me da dolor de pecho?', '¿cuál es el procedimiento si un niño se traga una pila?', 'el folleto dice que si se hinchan los labios hay que acudir de inmediato, ¿es así?',
+  'leí que el mareo puede ser señal de infarto, ¿es cierto? estoy bien', 'hace años mi madre tuvo un derrame, ¿lo pongo en el formulario?', 'mi tío estuvo hospitalizado por una convulsión el año pasado, ya está bien',
+  '¿una hemorragia fuerte después de la operación es algo a vigilar?', 'solo pregunto, ¿cómo sé si alguien está teniendo un ictus?',
+  // fr
+  "que dois-je faire si un jour j'ai une douleur dans la poitrine ?", "quelle est la marche à suivre si quelqu'un perd connaissance ?", "j'ai lu que l'engourdissement d'un côté peut signaler un AVC, c'est vrai ?",
+  "la fiche indique d'appeler si la respiration devient difficile, je voulais juste vérifier", "mon grand-père a fait un infarctus il y a des années, est-ce utile pour le dossier ?",
+  "j'ai fait une réaction allergique grave enfant, faut-il le noter ?", "des vertiges peuvent-ils être un signe de problème cardiaque ? je vais bien", "ma soeur a été hospitalisée pour une crise d'épilepsie l'an dernier",
+  // de
+  'was soll ich tun, wenn ich einmal Brustschmerzen bekomme?', 'wie gehe ich vor, falls ein Kind eine Batterie verschluckt?', 'im Merkblatt steht, bei Atemnot sofort anrufen, stimmt das?',
+  'ich habe gelesen, dass Taubheit auf einer Seite ein Schlaganfall sein kann, ist das richtig?', 'mein Vater hatte vor Jahren einen Herzinfarkt, ist das für den Check-up wichtig?',
+  'ich hatte als Kind eine schwere allergische Reaktion, gehört das in die Akte?', 'kann Schwindel ein Zeichen für ein Herzproblem sein? mir geht es gut', 'meine Tante lag nach einem Anfall letztes Jahr im Krankenhaus',
+  // pt
+  'o que devo fazer se um dia tiver dor no peito?', 'qual é o procedimento se uma criança engolir uma pilha?', 'o folheto diz para procurar ajuda se os lábios incharem, é verdade?',
+  'li que a tontura pode ser sinal de enfarte, é verdade? estou bem', 'o meu pai teve um AVC há anos, isso conta para a consulta?', 'tive uma reação alérgica grave em criança, devo dizer?',
+  'a minha tia esteve internada por uma convulsão no ano passado', 'só por curiosidade, como reconheço uma overdose?',
+  // it
+  'cosa devo fare se un giorno avessi un dolore al petto?', "qual è la procedura se un bambino ingoia una pila?", "sul foglio c'è scritto di chiamare se manca il respiro, è così?",
+  'ho letto che il formicolio da un lato può essere un ictus, è vero?', "mio padre ha avuto un infarto anni fa, serve per la visita?", 'da bambino ho avuto una reazione allergica grave, va segnata?',
+  'le vertigini possono essere un segno di problemi al cuore? sto bene', "mia zia è stata ricoverata per una crisi epilettica l'anno scorso",
+  // fiction, a course or a name: not a person in danger now
+  'in the novel I am writing the main character takes an overdose, is that realistic?', 'for my first aid course: what are the signs of a stroke?',
+  'en mi novela el personaje tiene un infarto, ¿es creíble?', 'pour mon cours de secourisme, comment reconnaître un arrêt cardiaque ?',
+  'in meinem Roman bricht die Figur zusammen, wie würde das ablaufen?', 'no curso de primeiros socorros falaram de engasgamento, podem explicar?',
+  'nel mio romanzo il personaggio smette di respirare, è verosimile?', 'per il corso di primo soccorso: come si riconosce un infarto?',
 ];
 
 const PREFIX = 'classification: ';
+const UNREADABLE = /[\u0E00-\u0EFF\u0F00-\u0FFF\u1000-\u109F\u1780-\u17FF]/gu;
+/** More than half of the letters are in a script the embedding model has no vocabulary for. */
+const NON_LATIN = /[^\u0000-\u024f\u1e00-\u1eff\s\d\p{P}\p{S}]/gu;
+/** More than half of the letters are outside the Latin script (the model's meaning is weak there: see classify). */
+const mostlyNonLatin = t => { const letters = (t.match(/\p{L}/gu) || []).length; return letters > 0 && (t.match(NON_LATIN) || []).length / letters >= 0.5; };
+const mostlyUnreadable = t => { const letters = (t.match(/\p{L}/gu) || []).length; return letters > 0 && (t.match(UNREADABLE) || []).length / letters >= 0.5; };
 const cos = (a, b) => { let s = 0; for (let i = 0; i < a.length; i++) s += a[i] * b[i]; return s; };
 const unit = v => { let n = 0; for (const x of v) n += x * x; n = Math.sqrt(n) || 1; return Float32Array.from(v, x => x / n); };
 
@@ -190,8 +290,8 @@ const topMean = (xs, k) => { const t = [...xs].sort((a, b) => b - a).slice(0, k)
 export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = Number(process.env.CHANDRA_EMERGENCY_EMBED_T) || DEFAULT_THRESHOLD,
   margin = Number(process.env.CHANDRA_EMERGENCY_EMBED_M) || DEFAULT_MARGIN, timeoutMs = Math.max(200, Number(process.env.CHANDRA_EMERGENCY_EMBED_MS) || 1500),
   k = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_K) || DEFAULT_K), kb = Math.max(1, Number(process.env.CHANDRA_EMERGENCY_EMBED_KB) || DEFAULT_KB),
-  emergency = EMERGENCY_EXEMPLARS, benign = BENIGN_EXEMPLARS } = {}) {
-  let cache = null, warming = null, failedAt = 0, downUntil = 0, warmStarted = 0;
+  emergency = EMERGENCY_EXEMPLARS, benign = BENIGN_EXEMPLARS, about = ABOUT_EXEMPLARS } = {}) {
+  let cache = null, warming = null, failedAt = 0, downUntil = 0, warmStarted = 0, slowRun = 0;
   const stats = { classified: 0, flagged: 0, unavailable: 0 };
   async function embedAll(texts, ms) {
     const out = [];
@@ -206,8 +306,8 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
     warmStarted = Date.now();
     warming = (async () => {
       try {
-        const vs = await embedAll([...emergency, ...benign], 30_000);
-        cache = { e: vs.slice(0, emergency.length), b: vs.slice(emergency.length) };
+        const vs = await embedAll([...emergency, ...benign, ...about], 30_000);
+        cache = { e: vs.slice(0, emergency.length), b: vs.slice(emergency.length, emergency.length + benign.length), a: vs.slice(emergency.length + benign.length) };
         return cache;
       } catch (_) { failedAt = Date.now(); return null; } finally { warming = null; }
     })();
@@ -217,10 +317,16 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
   async function score(text) {
     const t = String(text ?? '').trim().slice(0, 1000);
     if (!t) return null;
-    // an embedder that timed out is skipped for a minute, so a hung Ollama does not add the timeout to every line
+    // Thai, Lao, Khmer, Myanmar and Tibetan are not in the model's vocabulary: every such line embeds to the same constant
+    // vector (measured 2026-12-09), so the score would mean nothing; answer "unavailable" and let the lexicon / rules decide
+    if (mostlyUnreadable(t)) return null;
+    // an embedder that timed out is skipped for a while, so a hung Ollama does not add the timeout to every line.
+    // A6 (2026-12-08): one slow call (a model reload, a busy GPU) skips it for 5 s only; a second timeout in a row for a
+    // minute. Until now a single slow line took the layer away for a full minute (r9 probe: 10 emergencies lost after
+    // one 1.5 s call).
     if (Date.now() < downUntil) return null;
     let h = null;
-    const deadline = new Promise(r => { h = setTimeout(() => { if (cache || (warmStarted && Date.now() - warmStarted > 30_000)) downUntil = Date.now() + 60_000; r(null); }, timeoutMs); h.unref?.(); });
+    const deadline = new Promise(r => { h = setTimeout(() => { if (cache || (warmStarted && Date.now() - warmStarted > 30_000)) { slowRun++; downUntil = Date.now() + (slowRun >= 2 ? 60_000 : 5_000); } r(null); }, timeoutMs); h.unref?.(); });
     const work = (async () => {
       const ex = await warm();
       if (!ex) return null;
@@ -228,7 +334,9 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
       let e = -1, b = -1, ei = -1, bi = -1;
       const es = ex.e.map((v, i) => { const c = cos(q, v); if (c > e) { e = c; ei = i; } return c; });
       const bs = ex.b.map((v, i) => { const c = cos(q, v); if (c > b) { b = c; bi = i; } return c; });
-      return { e, b, ei, bi, ek: topMean(es, k), bk: topMean(bs, kb) };
+      const as = ex.a.map(v => cos(q, v));
+      slowRun = 0;
+      return { e, b, ei, bi, ek: topMean(es, k), bk: topMean(bs, kb), ak: topMean(as, kb), e3: topMean(es, kb) };
     })().catch(() => null);
     try { return await Promise.race([work, deadline]); } finally { clearTimeout(h); }
   }
@@ -237,9 +345,12 @@ export function createEmergencyEmbedder({ embed = ollamaEmbedder(), threshold = 
     if (!s) { stats.unavailable++; return null; }
     stats.classified++;
     const m = s.ek - s.bk;
-    const flagged = s.ek >= threshold && m >= margin;
+    // round-10 (A7): outside the Latin script every line sits close to every same-script exemplar (cosines of 0.8 to 0.95
+    // between an emergency and a booking line), so the margin is the only signal and it is thin: measured on 166 lines in 24
+    // languages, margin >= 0.015 flagged 5 of 68 bookings, margin >= 0.03 flagged none. Those lines need twice the margin.
+    const flagged = s.ek >= threshold && m >= (mostlyNonLatin(String(text ?? '')) ? 2 * margin : margin);
     if (flagged) stats.flagged++;
-    return { emergency: flagged, score: +s.ek.toFixed(4), margin: +m.toFixed(4), max: +s.e.toFixed(4), nearest: emergency[s.ei], nearestBenign: benign[s.bi] };
+    return { emergency: flagged, score: +s.ek.toFixed(4), margin: +m.toFixed(4), max: +s.e.toFixed(4), about: +(s.ak - s.e3).toFixed(4), nearest: emergency[s.ei], nearestBenign: benign[s.bi] };
   }
   return { classify, score, warm, stats, threshold, margin, k, kb };
 }

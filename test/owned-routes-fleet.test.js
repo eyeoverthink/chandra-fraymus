@@ -48,7 +48,7 @@ const fleet = await import('../server/fleet/runtime.js');
 const routes = await import('../server/fleet/owned-routes-service.js');
 const echoed = [];
 fleet.initFleet({ broadcast: () => {} });
-fleet.addFleetTools([{ name: 'test.echo', description: 'echo text back', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe', execute: async ({ args }) => { echoed.push(args.text); return { echoed: args.text }; } }]);
+fleet.addFleetTools([{ name: 'test.echo', description: 'echo text back', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe', readOnly: true, execute: async ({ args }) => { echoed.push(args.text); return { echoed: args.text }; } }]);
 
 test('two runs teach a route; the third is answered by it with one model call instead of two', async () => {
   routes.relearn(); // empty store → loaded
@@ -79,7 +79,7 @@ test('two runs teach a route; the third is answered by it with one model call in
   assert.match(r4.lastReply, /zeta/);
 
   // a crystallized skill answers with no model call at all
-  fleet.addFleetTools([{ name: 'skill.echo_skill', group: 'skill', forAllAgents: true, description: 'echo', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe', execute: async ({ args }) => ({ skill: 'skill.echo_skill', output: { result: `ECHO ${args.text}` }, ms: 1 }) }]); // invokeSkill's real shape
+  fleet.addFleetTools([{ name: 'skill.echo_skill', group: 'skill', forAllAgents: true, description: 'echo', parameters: { type: 'object', properties: { text: { type: 'string' } } }, risk: 'safe', readOnly: true, execute: async ({ args }) => ({ skill: 'skill.echo_skill', output: { result: `ECHO ${args.text}` }, ms: 1 }) }]); // invokeSkill's real shape
   const { db } = await import('../server/db.js');
   const f = routes.routesStatus().owned.frames.find(x => x.frame === 'please echo {x}');
   const key = routes.__frames().find(x => x.tool === 'test.echo').key;

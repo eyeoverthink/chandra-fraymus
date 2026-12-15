@@ -201,26 +201,191 @@ const CH = `10:46.52,6.63;11:46.51,6.50;12:46.20,6.15;13:46.70,6.50;14:46.78,6.6
 70:46.85,9.53;71:46.77,9.20;72:46.97,9.56;73:47.00,9.50;74:46.70,9.44;75:46.50,9.84;76:46.33,9.65;77:46.32,10.06;
 80:47.37,8.54;81:47.45,8.55;82:47.70,8.63;83:47.45,8.70;84:47.50,8.72;85:47.56,8.90;86:47.35,8.72;87:47.22,8.82;88:47.23,8.67;89:47.40,8.40;
 90:47.42,9.37;91:47.39,9.28;92:47.41,9.25;93:47.48,9.49;94:47.45,9.55;95:47.46,9.05;96:47.30,9.09;97:47.25,9.30`;
+// ── round 11 (2026-12-09): Thailand and Poland ─────────────────────────────────────────────────────────────────────
+// The R11 audit found distance sort off (warned) for a Bangkok clinic group (th/en) and a Kraków medical centre
+// (pl/en/uk). Same kind of hand-written table and disclaimer as the SG and CH tables above (HAND-BUILT APPROXIMATIONS:
+// the public coordinates of each district or town, rounded to 0.01°, compiled by hand from memory on 2026-12-09; no
+// dataset copied; NOT re-checked against an official source, so read them as "which part of the city", not as
+// addresses; every figure is a candidate for the upgrade below):
+//   TH: the 5-digit postcode, read by its longest known prefix. Bangkok (10xxx) is listed code by code at the centre of
+//       the district the code serves (10110 Khlong Toei / Watthana = Phrom Phong, 10900 Chatuchak / Lat Phrao,
+//       10700 Bang Phlat / Bangkok Noi …); every other code falls back to its 2-digit province at the provincial
+//       capital (50 Chiang Mai, 83 Phuket, 90 Songkhla …), so clinics in two provinces sort and two in one province tie.
+//   PL: the 5-digit code (NN-NNN, dash optional) read by its longest known prefix: Kraków at 3 digits (310 Stare Miasto,
+//       305 Podgórze, 319 Nowa Huta …), Warsaw at 2 digits (00–04), every other region by its first two digits at the
+//       main town of that postal area (50 Wrocław, 60 Poznań, 80 Gdańsk, 90 Łódź …).
+// COVERAGE (2026-12-09, the site matrix's 56 briefs): every country that has a clinic brief in the matrix now has a table
+// (US, CA, DE, PT, GB, BR, KR, SG, CH, TH, PL). Countries the matrix touches only through hotel, restaurant, shop or office
+// briefs, where no clinic finder is built, and which therefore still have NO table: AE AR AT DK ES FR GR ID IN IS IT JP KE
+// MA MX NL NO NZ SE VN ZA. A clinic group there builds, turns distance sort off and says so in the build warnings
+// (pickZipTable). Likeliest next: FR (code postal, 2 digits = departement), ES (CP, 2 digits = province), IT (CAP, 3 digits),
+// NL (4 digits), JP (7 digits, first 3), IN (PIN, first 3), MX (CP, first 2), AU (4 digits).
+// Two clinics in one prefix tie; the finder then lists them by name (the one with exactly the visitor's code first)
+// and says so. Upgrade path: Thailand Post's postcode directory with coordinates, Poczta Polska PNA data (PNA is
+// published by Poczta Polska; check its licence before bundling) in the same format.
+const TH = `10100:13.742,100.510;10110:13.730,100.570;10120:13.705,100.530;10140:13.650,100.480;10150:13.620,100.430;10160:13.715,100.435;10170:13.780,100.440;
+10200:13.755,100.495;10210:13.870,100.600;10220:13.870,100.640;10230:13.790,100.660;10240:13.770,100.650;10250:13.730,100.680;10260:13.670,100.600;10300:13.775,100.515;
+10310:13.770,100.580;10320:13.770,100.550;10330:13.745,100.535;10400:13.765,100.535;10500:13.725,100.520;10510:13.810,100.730;10520:13.730,100.780;10530:13.850,100.860;
+10600:13.720,100.495;10700:13.770,100.480;10800:13.815,100.530;10900:13.830,100.570;10:13.750,100.520;11:13.860,100.510;12:14.020,100.530;13:14.350,100.570;
+20:13.360,100.980;21:12.680,101.280;22:12.610,102.100;23:12.240,102.520;24:13.690,101.070;25:14.050,101.370;26:14.200,101.210;27:13.820,102.070;
+30:14.970,102.100;31:14.990,103.100;32:14.880,103.490;33:15.120,104.320;34:15.240,104.850;35:15.790,104.140;36:15.810,102.030;37:15.860,104.630;38:18.360,103.650;39:17.200,102.440;
+40:16.440,102.840;41:17.410,102.790;42:17.490,101.720;43:17.880,102.740;44:16.180,103.300;45:16.050,103.650;46:16.430,103.510;47:17.160,104.150;48:17.410,104.780;49:16.540,104.720;
+50:18.790,98.980;51:18.580,99.010;52:18.290,99.490;53:17.630,100.100;54:18.140,100.140;55:18.780,100.780;56:19.170,99.900;57:19.910,99.830;58:19.300,97.970;
+60:15.700,100.120;61:15.380,100.030;62:16.480,99.520;63:16.880,99.130;64:17.010,99.820;65:16.820,100.260;66:16.440,100.350;67:16.420,101.160;
+70:13.530,99.820;71:14.020,99.530;72:14.470,100.120;73:13.820,100.060;74:13.550,100.270;75:13.410,100.000;76:13.110,99.940;77:11.810,99.800;
+80:8.430,99.960;81:8.090,98.910;82:8.450,98.530;83:7.880,98.390;84:9.140,99.330;85:9.960,98.640;86:10.490,99.180;
+90:7.190,100.600;91:6.620,100.070;92:7.560,99.610;93:7.620,100.080;94:6.870,101.250;95:6.540,101.280;96:6.430,101.820`;
+const PL = `00:52.230,21.010;01:52.250,20.960;02:52.200,21.000;03:52.270,21.040;04:52.230,21.100;05:52.170,20.810;06:52.880,20.620;07:52.800,21.890;08:52.170,22.290;09:52.550,19.700;
+10:53.780,20.490;11:53.700,19.970;12:53.560,21.000;13:53.360,20.430;14:53.700,19.970;15:53.130,23.160;16:54.100,22.930;17:52.770,23.190;18:53.180,22.060;19:53.820,22.360;
+20:51.250,22.570;21:52.030,23.120;22:51.140,23.470;23:50.720,23.250;24:51.420,21.970;25:50.870,20.630;26:51.400,21.150;27:50.930,21.390;28:50.680,21.750;29:50.850,19.970;
+30:50.050,19.950;31:50.060,19.960;300:50.060,19.930;305:50.040,19.950;306:50.010,19.960;310:50.062,19.940;311:50.058,19.955;318:50.070,20.000;319:50.070,20.040;
+32:50.140,19.400;33:49.620,20.700;34:49.480,20.030;35:50.040,22.000;36:50.290,21.420;37:50.010,22.680;38:49.690,21.770;39:50.050,21.410;
+40:50.260,19.020;41:50.300,18.950;42:50.810,19.120;43:49.820,19.060;44:50.100,18.550;45:50.670,17.930;46:50.970,18.210;47:50.350,18.220;48:50.470,17.330;49:50.860,17.470;
+50:51.110,17.040;51:51.110,17.040;52:51.110,17.040;53:51.110,17.040;54:51.110,17.040;55:51.210,17.380;56:51.660,16.540;57:50.430,16.660;58:50.780,16.280;59:51.210,16.160;
+60:52.410,16.930;61:52.410,16.930;62:52.530,17.600;63:51.650,17.810;64:51.840,16.570;65:51.940,15.510;66:52.730,15.240;67:51.800,15.720;68:51.640,15.140;69:52.730,15.240;
+70:53.430,14.550;71:53.430,14.550;72:53.550,14.570;73:53.340,15.050;74:53.250,14.490;75:54.190,16.170;76:54.460,17.030;77:54.460,17.030;78:53.900,16.700;79:53.150,16.740;
+80:54.350,18.650;81:54.520,18.540;82:54.160,19.400;83:54.090,18.780;84:54.600,18.240;85:53.120,18.010;86:53.410,18.460;87:53.010,18.600;88:52.800,18.260;89:53.700,17.560;
+90:51.760,19.460;91:51.760,19.460;92:51.760,19.460;93:51.760,19.460;94:51.760,19.460;95:51.860,19.410;96:51.960,20.150;97:51.410,19.700;98:51.600,18.730;99:52.230,19.360`;
+// ── round 19 (2026-12-11): Austria ─────────────────────────────────────────────────────────────────────────────────
+// The R19 audit built a 50 + 10 clinic network across Germany and Austria: Austrian visitors could not sort (1010 Wien
+// was "unknown"), because no Austrian table shipped. Same kind of hand-built approximation as the others: one point
+// per 2-digit Postleitzahl region (the first digit is the Austrian Post routing region: 1 Wien, 2–3 Niederösterreich,
+// 4 Oberösterreich, 5 Salzburg, 6 Tirol / Vorarlberg, 7 Burgenland, 8 Steiermark, 9 Kärnten / Osttirol), at that
+// region's main town, and inside Vienna one point per Bezirk (1010 = 1st district … 1230 = 23rd, by its first three
+// digits), rounded to 0.01° (Vienna districts to 0.001°). SOURCE AND LICENCE: compiled by hand on 2026-12-11 from the
+// public coordinates of each town and district (facts, not copyrightable), following Österreichische Post's published
+// routing regions; no dataset copied. UNCERTAIN: the exact town chosen for a few rural 2-digit regions (26, 28, 32, 36,
+// 53, 58, 98); clinics that need exact order give geo { lat, lng }.
+const AT = `101:48.208,16.373;102:48.218,16.400;103:48.198,16.395;104:48.192,16.371;105:48.186,16.355;106:48.195,16.350;107:48.202,16.349;108:48.211,16.347;109:48.225,16.358;
+110:48.162,16.383;111:48.168,16.430;112:48.175,16.330;113:48.180,16.270;114:48.205,16.270;115:48.193,16.326;116:48.213,16.310;117:48.225,16.300;118:48.232,16.325;119:48.255,16.335;
+120:48.238,16.375;121:48.270,16.405;122:48.235,16.480;123:48.140,16.290;130:48.110,16.570;140:48.234,16.417;10-14:48.21,16.37;
+20:48.38,16.21;21:48.34,16.33;22:48.34,16.72;23:48.10,16.38;24:48.02,16.78;25:48.01,16.23;26:47.72,16.08;27:47.81,16.24;28:47.55,16.10;
+30:48.20,15.95;31:48.20,15.63;32:48.03,15.62;33:48.12,14.87;34:48.31,16.13;35:48.41,15.60;36:48.30,15.30;37:48.66,15.66;38:48.60,15.17;39:48.70,15.00;
+40:48.31,14.29;41:48.45,14.20;42:48.51,14.50;43:48.23,14.63;44:48.04,14.42;45:47.91,14.12;46:48.16,14.03;47:48.24,13.83;48:47.92,13.80;49:48.21,13.49;
+50:47.80,13.04;51:48.03,13.05;52:48.26,13.04;53:47.80,13.35;54:47.68,13.10;55:47.35,13.20;56:47.17,13.10;57:47.32,12.80;58:47.13,13.81;
+60:47.27,11.39;61:47.28,11.51;62:47.35,11.71;63:47.58,12.17;64:47.24,10.74;65:47.14,10.57;66:47.49,10.72;67:47.15,9.82;68:47.33,9.67;69:47.50,9.75;
+70:47.85,16.52;71:47.95,16.84;72:47.74,16.40;73:47.50,16.50;74:47.29,16.21;75:47.06,16.32;
+80:47.07,15.44;81:47.22,15.62;82:47.28,15.97;83:46.95,15.89;84:46.78,15.54;85:46.82,15.22;86:47.41,15.27;87:47.38,15.09;88:47.17,14.66;89:47.57,14.24;
+90:46.62,14.31;91:46.66,14.63;92:46.62,14.04;93:46.77,14.36;94:46.84,14.84;95:46.61,13.85;96:46.63,13.37;97:46.80,13.50;98:46.85,13.20;99:46.83,12.77`;
+// ── round 20 (2026-12-11): India, Israel and South Africa ────────────────────────────────────────────────────────────
+// The R20 audit's 120-clinic India network, a 4-clinic Israel network and 3 South African clinics had no postcode search
+// (no table), so a visitor in Madurai could not find the nearest clinic. Same kind of hand-built approximation as the
+// tables above: one point per prefix, at the main city or district of that prefix, rounded to 0.01°.
+//   IN: 6-digit PIN. The first two digits are the postal circle / region (11 Delhi, 40 Mumbai region, 60 Chennai, 62
+//       Madurai …) and the first three the sorting district; a 3-digit point is given for the main cities, else the
+//       2-digit region point. Range 110001–855999 (9xxxxx is the Army Postal Service, not a place).
+//   IL: 7-digit postal code (Israel Post, 2013). The first two digits name a city or region (3x Haifa, 6x Tel Aviv-Yafo,
+//       84 Beersheba, 9x Jerusalem …). Range 1000000–9999999.
+//   ZA: 4-digit postal code (SAPO). The first two digits name a metro or region (00–01 Pretoria, 20 Johannesburg, 40
+//       Durban, 76 Stellenbosch / Paarl, 80 Cape Town …). Range 0001–9999.
+// SOURCE AND LICENCE: compiled by hand on 2026-12-11 from the public coordinates of each city (facts, not
+// copyrightable), following India Post's PIN regions, Israel Post's and SAPO's published code areas; no dataset copied.
+// UNCERTAIN: rural IN regions (the region's main town stands for the whole circle), IL prefixes 50, 57, 70, 73, 81 and
+// 83, ZA prefixes outside the metros. Round 20 review: ZA filled for 30 Dundee, 31 Vryheid, 34 Greytown, 35 Bergville, 54
+// Komani north (Elliot), 55 Burgersdorp, 57 Fort Beaufort, 58 Cradock, 59 Middelburg (EC), 84 Kuruman, 85 Barkly West,
+// 87 Prieska, 89 De Aar, 96 Hoopstad, 99 Zastron. ZA prefixes still unassigned (no SAPO area known to the author): 22,
+// 28, 45, 46, 48, 49, 51, 64, 69, 70, 81, 90, 91, 92; a code there reads as unknown, never as a guessed place. A code whose prefix is not listed is "unknown" (never a guessed place); clinics
+// that need exact order give geo { lat, lng }.
+const IN = `11:28.63,77.22;110:28.63,77.22;12:28.46,77.03;121:28.41,77.32;122:28.46,77.03;13:30.38,76.78;14:30.90,75.85;141:30.90,75.85;143:31.63,74.87;144:31.33,75.58;147:30.34,76.39;
+15:30.21,74.95;16:30.74,76.78;160:30.74,76.78;17:31.10,77.17;171:31.10,77.17;18:32.73,74.86;180:32.73,74.86;19:34.08,74.80;190:34.08,74.80;
+20:27.88,78.08;201:28.62,77.40;208:26.45,80.33;21:25.44,81.85;211:25.44,81.85;22:26.85,80.95;221:25.32,82.97;226:26.85,80.95;23:25.15,82.57;24:28.37,79.43;243:28.37,79.43;
+244:28.84,78.77;248:30.32,78.03;249:29.95,78.16;25:28.98,77.71;250:28.98,77.71;26:29.22,79.51;27:26.76,83.37;273:26.76,83.37;28:27.18,78.01;281:27.49,77.67;282:27.18,78.01;284:25.45,78.57;
+30:26.91,75.79;302:26.91,75.79;305:26.45,74.64;31:24.58,73.71;313:24.58,73.71;32:25.18,75.83;324:25.18,75.83;33:28.02,73.31;334:28.02,73.31;34:26.24,73.02;342:26.24,73.02;
+36:22.30,70.80;360:22.30,70.80;37:23.25,69.67;38:23.02,72.57;380:23.02,72.57;382:23.22,72.65;39:22.31,73.18;390:22.31,73.18;394:21.17,72.83;395:21.17,72.83;
+40:19.08,72.88;400:18.94,72.84;401:19.25,72.97;403:15.49,73.83;410:19.03,73.03;41:18.52,73.86;411:18.52,73.86;412:18.60,73.95;413:17.68,75.91;414:19.09,74.74;416:16.70,74.24;
+42:20.00,73.79;421:19.24,73.13;422:20.00,73.79;425:21.01,75.56;43:19.88,75.34;431:19.88,75.34;44:21.15,79.09;440:21.15,79.09;444:20.93,77.75;
+45:22.72,75.86;452:22.72,75.86;456:23.18,75.78;46:23.26,77.41;462:23.26,77.41;47:26.22,78.18;474:26.22,78.18;48:23.18,79.99;482:23.18,79.99;49:21.25,81.63;492:21.25,81.63;490:21.19,81.35;
+50:17.39,78.49;500:17.39,78.49;506:17.98,79.60;51:15.83,78.04;515:14.68,77.60;517:13.63,79.42;52:16.51,80.65;520:16.51,80.65;522:16.31,80.44;524:14.44,79.99;53:17.69,83.22;530:17.69,83.22;533:16.99,82.25;
+56:12.97,77.59;560:12.97,77.59;562:13.34,77.10;57:12.30,76.64;570:12.30,76.64;575:12.91,74.86;577:13.93,75.57;58:15.36,75.12;580:15.36,75.12;583:15.14,76.92;585:17.33,76.83;59:15.85,74.50;590:15.85,74.50;
+60:13.08,80.27;600:13.08,80.27;603:12.69,79.98;605:11.94,79.83;606:12.23,79.07;607:11.75,79.75;61:10.79,78.70;612:10.96,79.38;613:10.79,79.14;614:10.38,78.82;620:10.79,78.70;
+62:9.93,78.12;621:10.79,78.70;622:10.38,78.82;623:9.37,78.83;624:10.36,77.98;625:9.93,78.12;626:9.45,77.80;627:8.71,77.76;628:8.80,78.13;629:8.18,77.41;
+63:11.66,78.15;630:9.93,78.12;631:12.92,79.13;632:12.92,79.13;635:12.52,78.21;636:11.66,78.15;637:11.22,78.17;638:11.34,77.72;64:11.02,76.96;641:11.02,76.96;642:10.66,77.01;643:11.41,76.70;
+67:11.26,75.78;670:11.87,75.37;673:11.26,75.78;676:10.99,76.08;678:10.79,76.65;68:9.97,76.28;680:10.53,76.21;682:9.97,76.28;686:9.59,76.52;688:9.49,76.33;69:8.52,76.94;690:9.27,76.79;691:8.89,76.61;695:8.52,76.94;
+70:22.57,88.36;700:22.57,88.36;71:22.59,88.31;711:22.59,88.31;712:22.90,88.39;713:23.23,87.86;72:22.42,87.32;721:22.42,87.32;73:26.73,88.40;734:26.73,88.40;74:23.40,88.50;741:23.40,88.50;744:11.62,92.73;
+75:20.30,85.82;751:20.30,85.82;753:20.46,85.88;76:19.31,84.79;760:19.31,84.79;77:21.47,83.97;768:21.47,83.97;769:22.26,84.85;78:26.14,91.74;781:26.14,91.74;786:27.47,94.91;
+79:25.58,91.89;791:27.08,93.61;793:25.58,91.89;795:24.82,93.94;796:23.73,92.72;797:25.67,94.11;799:23.83,91.29;
+80:25.59,85.14;800:25.59,85.14;81:25.24,86.98;812:25.24,86.98;82:24.79,85.00;823:24.79,85.00;826:23.80,86.43;827:23.67,86.15;83:23.34,85.31;831:22.80,86.20;834:23.34,85.31;
+84:26.12,85.39;842:26.12,85.39;846:26.15,85.90;85:25.78,87.47;854:25.78,87.47`;
+const IL = `10:33.10,35.60;11:33.21,35.57;12:32.99,35.69;13:32.96,35.50;14:32.79,35.53;15:32.70,35.40;16:32.70,35.30;17:32.70,35.33;18:32.61,35.29;19:32.60,35.18;
+20:32.66,35.11;21:32.92,35.30;22:33.01,35.10;23:32.98,35.20;24:32.93,35.08;25:32.97,35.20;26:32.84,35.09;27:32.84,35.08;28:32.84,35.11;29:32.85,35.07;
+30:32.57,34.95;31:32.79,34.99;32:32.79,34.99;33:32.81,34.99;34:32.79,34.99;35:32.80,35.02;36:32.77,35.04;37:32.47,34.97;38:32.44,34.92;39:32.76,34.97;
+40:32.32,34.93;41:32.30,34.90;42:32.33,34.86;43:32.18,34.87;44:32.18,34.91;45:32.15,34.89;46:32.16,34.84;47:32.15,34.84;48:32.10,34.96;49:32.09,34.89;
+50:32.03,34.86;51:32.08,34.83;52:32.07,34.82;53:32.07,34.81;54:32.07,34.85;55:32.06,34.86;56:32.03,34.89;57:32.00,34.80;58:32.01,34.78;59:32.02,34.75;
+60:32.03,34.85;61:32.07,34.78;62:32.08,34.78;63:32.07,34.77;64:32.08,34.79;65:32.06,34.77;66:32.06,34.77;67:32.07,34.79;68:32.05,34.76;69:32.11,34.80;
+70:31.94,34.84;71:31.93,34.95;72:31.93,34.87;73:31.85,34.85;74:31.93,34.80;75:31.97,34.80;76:31.89,34.81;77:31.80,34.65;78:31.67,34.57;79:31.65,34.70;
+80:31.52,34.60;81:31.31,34.62;82:31.61,34.76;83:31.40,34.75;84:31.25,34.79;85:31.39,34.75;86:31.07,35.03;87:31.31,34.62;88:29.56,34.95;89:31.26,35.21;
+90:31.80,35.15;91:31.78,35.22;92:31.77,35.21;93:31.76,35.21;94:31.78,35.20;95:31.79,35.19;96:31.77,35.19;97:31.80,35.23;98:31.78,35.30;99:31.75,34.99`;
+const ZA = `00:-25.75,28.19;01:-25.75,28.19;02:-25.63,27.78;03:-25.67,27.24;04:-24.89,28.29;05:-24.89,28.29;06:-23.90,29.45;07:-23.90,29.45;08:-23.83,30.16;09:-22.95,30.48;
+10:-25.87,29.23;11:-25.77,29.46;12:-25.47,30.97;13:-25.79,31.05;14:-26.20,28.25;15:-26.25,28.44;16:-26.10,28.23;17:-26.10,27.85;18:-26.27,27.86;19:-26.67,27.93;
+20:-26.20,28.04;21:-26.10,28.00;23:-26.53,29.98;24:-26.95,29.24;25:-26.71,27.10;26:-26.86,26.66;27:-25.85,25.64;29:-27.37,29.88;
+30:-28.17,30.23;31:-27.77,30.79;32:-29.60,30.38;33:-28.56,29.78;34:-29.07,30.60;35:-28.73,29.10;36:-29.82,30.86;37:-29.80,30.75;38:-28.78,32.04;39:-28.78,32.04;
+40:-29.86,31.02;41:-30.05,30.88;42:-30.74,30.45;43:-29.34,31.29;44:-29.52,31.22;47:-30.55,29.43;
+50:-31.59,28.78;52:-33.02,27.91;53:-31.90,26.88;54:-31.21,27.80;55:-30.70,26.71;56:-32.88,27.40;57:-32.29,26.86;58:-32.17,25.62;59:-31.49,25.01;
+60:-33.96,25.60;61:-33.96,25.60;62:-33.76,25.40;63:-34.03,24.77;65:-34.10,22.60;66:-33.59,22.20;67:-34.02,20.44;68:-33.65,19.44;
+71:-34.08,18.85;72:-34.42,19.24;73:-33.46,18.73;74:-33.86,18.50;75:-33.90,18.63;76:-33.93,18.86;77:-33.96,18.47;78:-34.00,18.47;79:-34.13,18.43;
+80:-33.92,18.42;82:-29.66,17.89;83:-28.74,24.77;84:-27.45,23.43;85:-28.71,24.55;86:-26.96,24.73;87:-29.67,22.74;88:-28.45,21.25;89:-30.65,24.01;
+93:-29.12,26.21;94:-27.98,26.73;95:-27.65,27.23;96:-27.17,27.47;97:-28.23,28.31;98:-28.53,28.83;99:-30.30,27.08`;
 // keys are the area or outward code itself (letters and digits), not a numeric range
 const parseKeys = s => Object.fromEntries(s.split(';').map(x => x.trim()).filter(Boolean).map(e => { const [k, ll] = e.split(':'); return [k, ll.split(',').map(Number)]; }));
 
 /** National postcode tables: country → { label, unit, pattern (what a valid code looks like), prefixes }. */
 export const NATIONAL_POSTAL = {
-  DE: { label: 'Germany: Leitregionen, Berlin by 3-digit district (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(DE) },
-  PT: { label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', prefixes: parsePrefixes(PT) },
+  // round 19: lo / hi bound the codes in use (a visitor's 99999 or 00000 is refused as unknown, not placed in Erfurt);
+  // veh is the country letter people write before a code ("D-10117", "A-1010")
+  DE: { label: 'Germany: Leitregionen, Berlin by 3-digit district (approximate)', unit: 'km', pattern: '^\\d{5}$', lo: '01001', hi: '99998', veh: 'D', prefixes: parsePrefixes(DE) },
+  AT: { label: 'Austria: Postleitzahl regions by first two digits, Vienna by district (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', lo: '1010', hi: '9992', veh: 'A', prefixes: parsePrefixes(AT) },
+  PT: { veh: 'P', lo: '1000001', hi: '9980999', label: 'Portugal: CP4 districts in Lisbon and Porto, else 2-digit regions (approximate)', unit: 'km', pattern: '^\\d{4}(-?\\d{3})?$', full: '^\\d{4}-?\\d{3}$', prefixes: parsePrefixes(PT) },
   // round 8: alpha tables are read by outward code, then by area letters (GB); the others by their digit prefix
-  GB: { label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', prefixes: parseKeys(GB), alpha: true },
-  BR: { label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', prefixes: parseKeys(BR) },
-  KR: { label: 'South Korea: postal zones by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parseKeys(KR) },
+  GB: { veh: 'GB', label: 'United Kingdom: postcode areas, Manchester by district (approximate)', unit: 'km', pattern: '^[A-Z]{1,2}\\d[A-Z\\d]?(\\d[A-Z]{2})?$', full: '^[A-Z]{1,2}\\d[A-Z\\d]?\\d[A-Z]{2}$', prefixes: parseKeys(GB), alpha: true },
+  BR: { veh: 'BR', lo: '01000000', hi: '99999999', label: 'Brazil: CEP sub-regions by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}(-?\\d{3})?$', full: '^\\d{5}-?\\d{3}$', prefixes: parseKeys(BR) },
+  KR: { veh: 'ROK', lo: '01000', hi: '63644', label: 'South Korea: postal zones by first two digits (approximate)', unit: 'km', pattern: '^\\d{5}$', prefixes: parseKeys(KR) },
   // round 9: hand-built approximations (see the SG / CH note above)
-  SG: { label: 'Singapore: postal sectors by first two digits, at their district centre (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parsePrefixes(SG) },
-  CH: { label: 'Switzerland: PLZ areas by first two digits, at their main town (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parsePrefixes(CH) },
+  SG: { veh: 'SGP', lo: '010000', hi: '829999', label: 'Singapore: postal sectors by first two digits, at their district centre (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parsePrefixes(SG) },
+  CH: { veh: 'CH', lo: '1000', hi: '9658', label: 'Switzerland: PLZ areas by first two digits, at their main town (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parsePrefixes(CH) },
+  // round 11: hand-built approximations (see the TH / PL note above)
+  TH: { veh: 'T', lo: '10000', hi: '96220', label: 'Thailand: postcodes, Bangkok by district and other areas by province (hand-built approximation)', unit: 'km', pattern: '^\\d{5}$', prefixes: parsePrefixes(TH) },
+  PL: { veh: 'PL', lo: '00001', hi: '99440', label: 'Poland: postal codes, Kraków by district and other areas by first two digits (hand-built approximation)', unit: 'km', pattern: '^\\d{2}-?\\d{3}$', prefixes: parsePrefixes(PL) },
+  // round 20: hand-built approximations (see the IN / IL / ZA note above)
+  IN: { veh: 'IND', lo: '110001', hi: '855999', label: 'India: PIN regions by first two digits, main cities by first three (hand-built approximation)', unit: 'km', pattern: '^\\d{6}$', prefixes: parseKeys(IN) },
+  IL: { veh: 'IL', lo: '1000000', hi: '9999999', label: 'Israel: postal code areas by first two digits (hand-built approximation)', unit: 'km', pattern: '^\\d{7}$', prefixes: parseKeys(IL) },
+  ZA: { veh: 'ZA', lo: '0001', hi: '9999', label: 'South Africa: postal code areas by first two digits (hand-built approximation)', unit: 'km', pattern: '^\\d{4}$', prefixes: parseKeys(ZA) },
 };
+/**
+ * Round 19 review: whether a code is inside the table's range of codes in use (lo / hi, digits only; a short form such as
+ * a Portuguese CP4 "4000" is compared with the same number of leading digits). PL "00-000" / "99-999", PT "9999-999",
+ * CH "0999", DE "99999" are refused. Tables without lo / hi (GB) accept any code of their pattern.
+ */
+export function inRange(t, code) {
+  if (!t?.lo) return true;
+  const d = foldDigits(code).replace(/\D/g, '');
+  if (!d || d.length > t.lo.length) return false;
+  return d >= t.lo.slice(0, d.length) && d <= t.hi.slice(0, d.length);
+}
+// Round 19 review: postcode formats (after spaces are removed) and the country letters written before a code, for clinic
+// countries with no bundled table. The finder uses them only to notice that a visitor's code could belong to more than
+// one country of the network (R19 review: "75001" in a CH / PL / PT / FR network was read as Polish); it never places a
+// clinic with them. A country missing here cannot make a code ambiguous.
+export const POSTAL_FORMATS = {
+  FR: ['^\\d{5}$', 'F'], ES: ['^\\d{5}$', 'E'], IT: ['^\\d{5}$', 'I'], NL: ['^\\d{4}[A-Z]{2}$', 'NL'], BE: ['^\\d{4}$', 'B'], LU: ['^(L-)?\\d{4}$', 'L'], DK: ['^\\d{4}$', 'DK'],
+  NO: ['^\\d{4}$', 'N'], SE: ['^\\d{5}$', 'S'], FI: ['^\\d{5}$', 'FIN'], CZ: ['^\\d{5}$', 'CZ'], SK: ['^\\d{5}$', 'SK'], HU: ['^\\d{4}$', 'H'], SI: ['^\\d{4}$', 'SLO'],
+  HR: ['^\\d{5}$', 'HR'], GR: ['^\\d{5}$', 'GR'], LI: ['^\\d{4}$', 'FL'], UA: ['^\\d{5}$', 'UA'], TR: ['^\\d{5}$', 'TR'], RO: ['^\\d{6}$', 'RO'], BG: ['^\\d{4}$', 'BG'],
+  US: ['^\\d{5}(-?\\d{4})?$', 'USA'], MX: ['^\\d{5}$', 'MEX'], IN: ['^\\d{6}$', 'IND'], JP: ['^\\d{3}-?\\d{4}$', 'J'], PE: ['^\\d{5}$', 'PE'], AR: ['^[A-Z]?\\d{4}([A-Z]{3})?$', 'RA'],
+  AU: ['^\\d{4}$', 'AUS'], NZ: ['^\\d{4}$', 'NZ'], ZA: ['^\\d{4}$', 'ZA'], IL: ['^\\d{7}$', 'IL'], CN: ['^\\d{6}$', 'CN'], TW: ['^\\d{3}(\\d{2,3})?$', 'RC'], VN: ['^\\d{6}$', 'VN'],
+  ID: ['^\\d{5}$', 'RI'], MY: ['^\\d{5}$', 'MAL'], PH: ['^\\d{4}$', 'RP'], IS: ['^\\d{3}$', 'IS'], EE: ['^\\d{5}$', 'EST'], LV: ['^(LV-)?\\d{4}$', 'LV'], LT: ['^(LT-)?\\d{5}$', 'LT'],
+};
+// Round 20: decimal digits of other scripts read as ASCII before a code is looked up (R20: a Hindi visitor's ४००००१ was
+// "unknown"). Each entry is the code point of a script's zero; NFKC already folds the full-width digits.
+export const DIGIT_ZEROS = [0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0xff10];
+/** "४००००१" → "400001": every decimal digit (Devanagari, Tamil, Arabic-Indic, Eastern Arabic, Thai, full-width …) as ASCII. */
+export function foldDigits(s) {
+  return String(s ?? '').normalize('NFKC').replace(/\p{Nd}/gu, ch => { const c = ch.codePointAt(0); for (const z of DIGIT_ZEROS) if (c >= z && c <= z + 9) return String(c - z); return ch; });
+}
 /** A postcode's point in a national table: its longest known prefix, or null (also null when the code is not that country's format). */
 export function nationalLookup(country, code) {
   const t = NATIONAL_POSTAL[String(country || '').toUpperCase()];
-  const k = String(code ?? '').toUpperCase().replace(/\s+/g, '');
+  const k = foldDigits(code).toUpperCase().replace(/\s+/g, '');
   if (!t || !new RegExp(t.pattern).test(k)) return null;
+  if (!inRange(t, k)) return null;
   if (t.alpha) { const out = k.length > 4 ? k.slice(0, -3) : k; return t.prefixes[out] || t.prefixes[out.replace(/\d.*$/, '')] || null; }
   const digits = k.replace(/\D/g, '');
   for (let n = digits.length; n > 0; n--) if (t.prefixes[digits.slice(0, n)]) return t.prefixes[digits.slice(0, n)];
@@ -248,8 +413,9 @@ export function km([a, b], [c, d]) {
   return 2 * 6371 * Math.asin(Math.sqrt(x * x + Math.cos(a * r) * Math.cos(c * r) * y * y));
 }
 /** Every area entry within radiusKm of any of the points (what one finder page embeds), keyed by area key. */
-export function areasNear(points, radiusKm = 450) {
+export function areasNear(points, radiusKm = 450, countries = ['us', 'ca']) {
   const out = {};
-  for (const [k, ll] of [...Object.entries(US_ZIP3), ...Object.entries(CA_FSA2)]) if (points.some(p => km(p, ll) <= radiusKm)) out[k] = ll;
+  // round 21: only the listed countries' areas (a Canadian network ships no US ZIP3 prefixes)
+  for (const [k, ll] of [...(countries.includes('us') ? Object.entries(US_ZIP3) : []), ...(countries.includes('ca') ? Object.entries(CA_FSA2) : [])]) if (points.some(p => km(p, ll) <= radiusKm)) out[k] = ll;
   return out;
 }

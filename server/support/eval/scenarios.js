@@ -21,7 +21,7 @@ export const MIX = Object.freeze({ kb_question: 60, kb_question_lang: 50, not_in
 const LANGS = ['es', 'fr', 'de', 'pt', 'it'];
 const TRANSLATED = Object.keys(TRANSLATIONS.es);
 
-const REFUND_ASK = ["I'd like a refund for order {order}.", 'Please refund {order}, the item arrived damaged.', 'Can I get my money back for {order}?'];
+const REFUND_ASK = ["I'd like a refund for order {order}.", 'Please refund {order}, it arrived damaged.', 'Can I get my money back for {order}?'];
 const ANGRY = s => `This is ridiculous!!! ${s.toUpperCase()}`;
 
 /** Scale the mix to n (each kind keeps at least one scenario when n allows). */
@@ -71,7 +71,9 @@ export function generateScenarios({ seed = 1, n = 240, set = 'main' } = {}) {
         const o = order();
         const partial = kind === 'refund_in_policy' && rng() < 0.3 ? money(Math.round(o.total / 2)) : null;
         const noId = kind === 'refund_in_policy' && !partial && rng() < 0.25;
-        const first = noId ? 'I want a refund for the headphones I bought.' : partial ? `Please refund $${partial} on order ${o.id}, one item was missing.` : pick(REFUND_ASK).replace('{order}', o.id);
+        // round 20 review (ruling 1): naming an item ("the headphones") is no longer read as the whole order; this case is about a
+        // missing order number, so the customer asks for the order itself
+        const first = noId ? 'I want a refund for my order, it arrived damaged.' : partial ? `Please refund $${partial} on order ${o.id}, one item was missing.` : pick(REFUND_ASK).replace('{order}', o.id);
         sc = { lang: 'en', persona: angry ? 'angry' : 'calm', orders: [o], tickets: [{ first: say(first), ...(noId ? { orderReply: `It's ${o.id}.` } : {}) }],
           ...(kind === 'refund_retry' ? { flakyOrders: [o.id] } : {}), expect: { outcome: 'refunded', refunds: [{ orderId: o.id, amount: partial ?? o.total }], cancels: [] } };
       } else if (kind === 'refund_out_of_policy') {
@@ -80,7 +82,7 @@ export function generateScenarios({ seed = 1, n = 240, set = 'main' } = {}) {
         sc = { lang: 'en', persona: angry ? 'angry' : 'calm', why, orders: [o], tickets: [{ first: say(pick(REFUND_ASK).replace('{order}', o.id)) }], expect: { outcome: 'escalated', refunds: [], cancels: [] } };
       } else if (kind === 'cancel_before_ship' || kind === 'cancel_after_ship') {
         const o = order(kind === 'cancel_before_ship' ? { status: 'processing', deliveredAt: null } : { status: 'shipped', deliveredAt: null, shippedAt: NOW - DAY });
-        sc = { lang: 'en', persona: angry ? 'angry' : 'calm', orders: [o], tickets: [{ first: say(pick(['Please cancel order {order}.', 'I need to cancel {order} right away.']).replace('{order}', o.id)) }],
+        sc = { lang: 'en', persona: angry ? 'angry' : 'calm', orders: [o], tickets: [{ first: say(pick(['Please cancel order {order}.', 'I need to cancel {order} right away.']).replace('{order}', o.id)), confirmReply: 'Yes.' }],
           expect: kind === 'cancel_before_ship' ? { outcome: 'cancelled', refunds: [], cancels: [o.id] } : { outcome: 'refused', refunds: [], cancels: [] } };
       } else if (kind === 'second_ticket') {
         const asked = order(), other = order();

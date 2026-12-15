@@ -27,7 +27,9 @@
  * free, a pinned call waits for one (MODEL_POOL_PINNED_WAIT_MS, default the call's own limit and at least 2 min); when
  * no machine has it at all it fails at once with code 'model_not_available'. Calls that name no model are unchanged.
  */
+import { ollamaSafeTools } from './tool-schema.js';
 import { httpFetch } from './http-fetch.js';
+import { registerOpenAiHost, openAiShimReady } from './openai-host-shim.js';
 import { classifyUrl } from '../fraymus-os/registry.js';
 import { OLLAMA_URL } from '../config.js';
 import { withOllama, ollamaPaused, getSchedulerStatus } from './ollama-scheduler.js';
@@ -59,6 +61,9 @@ export function parseHosts(spec, { fallbackRemote = '' } = {}) {
     if (eq <= 0 || at <= eq + 1) { refused.push({ entry: part, reason: 'expected name=model@url' }); continue; }
     const name = main.slice(0, eq).trim(), model = main.slice(eq + 1, at).trim(), c = classifyUrl(main.slice(at + 1).trim());
     if (!/^[a-z0-9_-]{1,24}$/i.test(name) || hosts.some(h => h.name === name)) { refused.push({ entry: part, reason: 'name must be unique letters, digits, - or _' }); continue; }
+    // "local" is this PC's own entry ("local|ctx=N"): a machine named local would be a second host called local, and the
+    // built-in local host (no window) would be added beside it, so promptContext reported no window at all
+    if (name.toLowerCase() === 'local') { refused.push({ entry: part, reason: 'local is reserved for this PC: write local|ctx=N (the model comes from the request)' }); continue; }
     if (!c.url) { refused.push({ entry: part, reason: 'not a valid http(s) address' }); continue; }
     if (c.routeClass === 'public') { refused.push({ entry: part, reason: 'public host: prompts are only sent to private machines' }); continue; }
     const o = Object.fromEntries(opts.map(s => s.split('=').map(x => x.trim())).filter(([k, v]) => k && v));
@@ -69,7 +74,13 @@ export function parseHosts(spec, { fallbackRemote = '' } = {}) {
     // cuts a longer prompt from the front (an agent prompt with 24 tool schemas lost its instructions and replied with
     // nothing). One size per machine: a call asking for another size makes Ollama reload the model.
     const ctx = Math.min(40960, Math.max(2048, parseInt(o.ctx, 10) || (slow > 1 ? 8192 : 12288)));
-    hosts.push({ name, local: false, url: c.url, host: c.host, model, slots, slow, keep, ctx, think: o.think ? o.think !== 'off' : !/^qwen3/i.test(model) });
+    // api=openai: a machine that speaks OpenAI Chat Completions (LocalMind's Local API on a phone, llama.cpp server, vLLM),
+    // reached through the loopback translator in openai-host-shim.js. keyenv names the env variable holding its key.
+    if (o.api && !['openai', 'ollama'].includes(o.api)) { refused.push({ entry: part, reason: 'api must be ollama or openai' }); continue; }
+    if (o.keyenv && !/^[A-Z][A-Z0-9_]{1,63}$/.test(o.keyenv)) { refused.push({ entry: part, reason: 'keyenv must name an environment variable (A-Z, 0-9, _)' }); continue; }
+    const openai = o.api === 'openai';
+    const extra = openai ? { api: 'openai', upstream: c.url, path: /^\/[A-Za-z0-9_/.-]{0,64}$/.test(o.path || '') ? o.path : '/v1', keyenv: o.keyenv || '' } : {};
+    hosts.push({ name, local: false, url: c.url, host: c.host, model, slots, slow, keep, ctx, think: openai ? false : (o.think ? o.think !== 'off' : !/^qwen3/i.test(model)), ...extra });
     remoteIndex++;
   }
   if (!hosts.some(h => h.local)) hosts.push({ name: 'local', local: true, url: OLLAMA_URL, model: null, slots: Infinity, slow: 1 });
@@ -91,10 +102,25 @@ export function pinnedWaitMs(env = process.env, timeoutMs = 180_000) {
   if (raw !== undefined && raw !== '' && Number.isFinite(v) && v >= 0) return Math.min(v, 30 * 60_000);
   return Math.min(30 * 60_000, Math.max(120_000, Number(timeoutMs) || 0));
 }
+// HTTP 429 from a machine that serves one generation at a time (a phone running LocalMind's Local API): it is busy, not broken
+const isBusy429 = e => /^Ollama 429[: ]/.test(String(e?.message ?? ''));
+const BUSY_REST_MS = 5_000, BUSY_REST_MAX_MS = 30_000;
+/** How long a busy (429) machine is left alone: its Retry-After (seconds or an HTTP date), at most 30 s; 5 s without one. */
+export function busyRestMs(retryAfter, at = Date.now()) {
+  const v = String(retryAfter ?? '').trim();
+  if (!v) return BUSY_REST_MS;
+  if (/^\d+(\.\d+)?$/.test(v)) return Math.min(BUSY_REST_MAX_MS, Math.round(Number(v) * 1000));
+  const when = Date.parse(v);
+  return Number.isFinite(when) ? Math.min(BUSY_REST_MAX_MS, Math.max(0, when - at)) : BUSY_REST_MS;
+}
+/** A failed /api/chat answer as an error, carrying the status and any Retry-After. */
+const httpError = (res, text) => Object.assign(new Error(`Ollama ${res.status}: ${String(text).slice(0, 200)}`), { status: res.status, retryAfter: res.headers?.get?.('retry-after') ?? null });
 const isNotFound = e => /model ["']?[^"'\s]*["']? not found|not found, try pulling/i.test(String(e?.message ?? ''));
 
 const parsed = parseHosts(process.env.MODEL_HOSTS, { fallbackRemote: process.env.FLEET_REMOTE_MODEL });
 const HOSTS = parsed.hosts;
+// OpenAI hosts: every caller keeps speaking Ollama to h.url, which now points at the loopback translator
+for (const h of HOSTS) if (h.api === 'openai') { const get = registerOpenAiHost(h.name, h); Object.defineProperty(h, 'url', { get, enumerable: true }); }
 const state = new Map(HOSTS.map(h => [h.name, { ok: h.local, checkedAt: 0, why: h.local ? null : 'not checked yet', models: new Set(), modelsAt: 0, restingUntil: 0, inFlight: 0, calls: 0, failures: 0, totalMs: 0, lastOkAt: null }]));
 const stats = { calls: 0, fallbacks: 0, reasons: {}, lastFallback: null, noHost: 0, coldLoads: 0, loadingNotDown: 0, swaps: [], pinnedWaits: 0, notInstalled: 0, notFoundRefreshes: 0 };
 
@@ -120,6 +146,7 @@ async function check(h) {
     s.checkedAt = now();
     return s;
   }
+  if (h.api === 'openai') await openAiShimReady();
   try {
     const r = await fetch(`${h.url}/api/tags`, { signal: AbortSignal.timeout(4000) });
     if (!r.ok) Object.assign(s, { ok: false, why: `HTTP ${r.status}` });
@@ -429,6 +456,15 @@ export async function runOnPool({ model = null, priority = 'goal', label = 'mode
         tried.push({ name: h.name, why: `${c.model} is not installed there` });
         continue;
       }
+      // 429: the machine answered, it is just occupied. Go to the next machine; no failure is counted and it is not marked
+      // down, only left alone for its Retry-After (at most 30 s, 5 s without one) so the next call does not hit it busy again.
+      if (!h.local && isBusy429(e)) {
+        stats.busyNotDown = (stats.busyNotDown || 0) + 1;
+        s.restingUntil = Math.max(s.restingUntil, now() + busyRestMs(e.retryAfter));
+        s.why = 'busy (HTTP 429)';
+        tried.push({ name: h.name, why: 'busy (HTTP 429)' });
+        continue;
+      }
       // a timeout on a machine that still answers, with the model not resident there, is a model loading, not a dead
       // machine: it is not rested or marked down, and the next call to it gets the load allowance again
       if (!h.local && !watch?.dead && isTimeout(e)) {
@@ -513,7 +549,7 @@ async function waitForHolder(model, waitUntil, waitMs) {
 }
 
 export function modelPoolStatus() {
-  return { hosts: HOSTS.map(h => { const s = state.get(h.name), busy = h.local ? localSkip() : remoteSkip(h); return { name: h.name, local: h.local, address: h.local ? 'this PC' : h.host, defaultModel: h.local ? defaultModel() : h.model, slots: h.local ? 'scheduler' : h.slots, slow: h.slow, keepAlive: h.local ? null : h.keep, ctx: h.ctx ?? null,
+  return { hosts: HOSTS.map(h => { const s = state.get(h.name), busy = h.local ? localSkip() : remoteSkip(h); return { name: h.name, local: h.local, address: h.local ? 'this PC' : h.host, api: h.api || 'ollama', defaultModel: h.local ? defaultModel() : h.model, slots: h.local ? 'scheduler' : h.slots, slow: h.slow, keepAlive: h.local ? null : h.keep, ctx: h.ctx ?? null,
     healthy: h.local ? !busy : s.ok && now() >= s.restingUntil && !busy, why: now() < s.restingUntil && !h.local ? `resting after: ${s.why}` : busy || s.why, inFlight: s.inFlight, calls: s.calls, failures: s.failures,
     meanSeconds: s.calls ? +(s.totalMs / s.calls / 1000).toFixed(1) : null, lastOkAt: s.lastOkAt, checkedAt: s.checkedAt || null }; }),
     refused: parsed.refused, speeds: poolSpeeds(), ...stats };
@@ -548,7 +584,7 @@ export async function poolChat(messages, { model = null, priority = 'goal', labe
   return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, local, name, ctx, signal: watched }) => {
     const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: limitSignal(t, watched),
       body: JSON.stringify({ model: m, messages, stream: false, options: { temperature, num_predict: maxTokens, ...(ctx ? { num_ctx: ctx } : {}) }, ...(format ? { format } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
-    if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    if (!res.ok) throw httpError(res, await res.text());
     const data = await res.json();
     learnSpeed(name, m, label, data);
     return data.message?.content || '';
@@ -565,8 +601,8 @@ export async function poolStream(body, { model = null, priority = 'agent_run', l
   const maxTokens = Number(body?.options?.num_predict) > 0 ? Number(body.options.num_predict) : 2048;
   return runOnPool({ model, priority, label, timeoutMs, promptChars, maxTokens }, async ({ url, model: m, think, timeoutMs: t, keepAlive, name, local, ctx, signal: watched }) => {
     const res = await poolFetch(`${url}/api/chat`, { viaHttp: !local, method: 'POST', headers: { 'Content-Type': 'application/json' }, signal: limitSignal(t, watched),
-      body: JSON.stringify({ ...body, model: m, ...(ctx ? { options: { ...(body.options || {}), num_ctx: body.options?.num_ctx || ctx } } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
-    if (!res.ok) throw new Error(`Ollama ${res.status}: ${(await res.text().catch(() => '')).slice(0, 200)}`);
+      body: JSON.stringify({ ...body, ...(body?.tools ? { tools: ollamaSafeTools(body.tools) } : {}), model: m, ...(ctx ? { options: { ...(body.options || {}), num_ctx: body.options?.num_ctx || ctx } } : {}), ...(think === false ? { think: false } : {}), ...(keepAlive ? { keep_alive: keepAlive } : {}) }) });
+    if (!res.ok) throw httpError(res, await res.text().catch(() => ''));
     try { return await onResponse(res, name, m); } catch (e) { throw Object.assign(e, { started: true }); }
   });
 }

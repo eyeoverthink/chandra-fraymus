@@ -8,13 +8,15 @@ import { assertPublicPageUrl } from '../server/browser/service.js';
 // approvals for effects outside Chandra, and a browser that cannot reach this machine or the LAN.
 
 test('approval can depend on the call: shopper.audit asks only when it would change the store', () => {
-  const audit = { name: 'shopper.audit', risk: 'safe', approvalWhen: args => !!args.autoApply };
+  const audit = { name: 'shopper.audit', risk: 'safe', callGated: true, approvalWhen: args => !!args.autoApply };
   assert.equal(needsApproval(audit, { autoApply: true }), true);
   assert.equal(needsApproval(audit, { storeUrl: 'x' }), false);
   assert.equal(needsApproval(audit), true, 'arguments unknown: assume the effectful case');
   assert.equal(needsApproval({ approvalWhen: () => { throw new Error('bad'); } }, {}), true, 'a check that throws asks');
   assert.equal(needsApproval({ risk: 'approval' }, {}), true);
-  assert.equal(needsApproval({ risk: 'safe' }, {}), false);
+  assert.equal(needsApproval({ risk: 'safe' }, {}), true, 'risk: safe is a label, not a read-only declaration (round 11)');
+  assert.equal(needsApproval({ risk: 'safe', readOnly: true }, {}), false);
+  assert.equal(needsApproval({ name: 'shopper.audit', risk: 'safe', approvalWhen: () => false }, {}), true, 'an approvalWhen that says no frees a tool only when it is callGated or read-only');
 });
 
 test('addresses that reach this machine or a private network are never public', () => {

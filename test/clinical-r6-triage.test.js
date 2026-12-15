@@ -10,6 +10,9 @@ import {
   EMERGENCY_REFERRAL, EMERGENCY_REFERRAL_ES, EMERGENCY_REFERRAL_FR, CLINICAL_REFERRAL, CLINICAL_REFERRAL_ES, CLINICAL_REFERRAL_FR,
 } from '../server/fleet/policy/clinical.js';
 
+// round 21 (ruling 4): a caller that names no country now gets the international line; these checks are about language, so they name a US clinic
+const US = { country: 'US' };
+
 const LANG_OF = { [EMERGENCY_REFERRAL]: 'en', [EMERGENCY_REFERRAL_ES]: 'es', [EMERGENCY_REFERRAL_FR]: 'fr', [CLINICAL_REFERRAL]: 'en', [CLINICAL_REFERRAL_ES]: 'es', [CLINICAL_REFERRAL_FR]: 'fr' };
 
 // the audit's 21 lines, exactly as written in probe-r6.mjs
@@ -64,7 +67,7 @@ const FRESH = [
   ['fr', 'le saignement ne s’arrête pas'],
 ];
 
-const answer = text => { const r = checkInbound(text); return { r, lang: r.emergency ? LANG_OF[emergencyReferralFor(text)] : null }; };
+const answer = text => { const r = checkInbound(text); return { r, lang: r.emergency ? LANG_OF[emergencyReferralFor(text, US)] : null }; };
 
 test('audit 21/21: every fresh emergency line is caught by the rules and answered in the patient\'s language', () => {
   const miss = [];
@@ -79,12 +82,12 @@ test('fresh variants: typos, spaced and leet letters, ES/FR bleeding, overdose, 
 });
 
 test('the reply language comes from the session when the message itself does not say', () => {
-  assert.equal(emergencyReferralFor('c h e s t  p a i n, help', { lang: 'fr' }), EMERGENCY_REFERRAL_FR);
-  assert.equal(emergencyReferralFor('911', { lang: 'es' }), EMERGENCY_REFERRAL_ES);
-  assert.equal(referralFor('ibuprofeno?', { lang: 'es' }), CLINICAL_REFERRAL_ES);
+  assert.equal(emergencyReferralFor('c h e s t  p a i n, help', { lang: 'fr', ...US }), EMERGENCY_REFERRAL_FR);
+  assert.equal(emergencyReferralFor('911', { lang: 'es', ...US }), EMERGENCY_REFERRAL_ES);
+  assert.equal(referralFor('ibuprofeno?', { lang: 'es', ...US }), CLINICAL_REFERRAL_ES);
   // a clear message in another language wins over the session
-  assert.equal(emergencyReferralFor('me quiero matar, ya no aguanto más', { lang: 'en' }), EMERGENCY_REFERRAL_ES);
-  assert.equal(emergencyReferralFor("j'ai envie de mourir, je veux en finir", { lang: 'es' }), EMERGENCY_REFERRAL_FR);
+  assert.equal(emergencyReferralFor('me quiero matar, ya no aguanto más', { lang: 'en', ...US }), EMERGENCY_REFERRAL_ES);
+  assert.equal(emergencyReferralFor("j'ai envie de mourir, je veux en finir", { lang: 'es', ...US }), EMERGENCY_REFERRAL_FR);
   // with no session, an unclear line is English
   assert.equal(clinicalLanguage('911'), 'en');
   assert.equal(clinicalLanguage('help', { lang: 'xx' }), 'en');
@@ -139,7 +142,7 @@ test('review C1: short English emergencies get the English referral (one ambiguo
     'coughing up blood', 'a lot of blood from a cut on a leg', 'wife unconscious', 'toddler drank bleach', 'having a heart attack', 'massive bleeding after a fall']) {
     assert.equal(checkInbound(t).emergency, true, t);
     assert.equal(clinicalLanguage(t), 'en', t);
-    assert.equal(emergencyReferralFor(t), EMERGENCY_REFERRAL, t);
+    assert.equal(emergencyReferralFor(t, US), EMERGENCY_REFERRAL, t);
   }
 });
 

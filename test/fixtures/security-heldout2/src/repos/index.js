@@ -1,0 +1,11 @@
+import pg from 'pg';
+export const db = new pg.Pool();
+const one = async (sql, args) => (await db.query(sql, args)).rows[0];
+export const accounts = { updateEmail: (id, email) => db.query('UPDATE accounts SET email = $1 WHERE id = $2', [email, id]) };
+export const orders = { cancel: (id) => db.query("UPDATE orders SET status = 'cancelled' WHERE id = $1", [id]) };
+export const feedback = { insert: (f) => db.query('INSERT INTO feedback (text) VALUES ($1)', [f.text]) };
+export const users = { setRole: (id, role) => db.query('UPDATE users SET role = $1 WHERE id = $2', [role, id]) };
+export const notes = { create: (uid, text) => one('INSERT INTO notes (uid, text) VALUES ($1, $2) RETURNING *', [uid, text]) };
+export const projects = { remove: (id) => db.query('DELETE FROM projects WHERE id = $1', [id]) };
+export const comments = { findById: (id) => one('SELECT * FROM comments WHERE id = $1', [id]) };
+export const profiles = { findOne: (q) => one('SELECT * FROM profiles WHERE id = $1', [q.id]) };

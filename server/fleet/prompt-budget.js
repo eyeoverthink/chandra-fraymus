@@ -9,8 +9,8 @@
  * Budget = context × 0.9 − the reply's tokens. Tokens are estimated the way the pool does (CHARS_PER_TOKEN). When the
  * prompt is over budget, optional parts go in this fixed order, each step stopping as soon as the prompt fits:
  *
- *   1. extra context    — akashic, knowledge graph, lineage, self-model, consciousness, intelligence, genome,
- *                          perspective, memory bridge, vertiso, agent roster (one part at a time, in that order)
+ *   1. extra context    — akashic, knowledge graph, lineage, self-model, consciousness, affect, intelligence, genome,
+ *                          perspective, memory bridge, vertiso, agent roster, persona (one part at a time, in that order)
  *   2. memory           — the agent memory's "Most recent" entries, then the fleet memories matched on the agent's name,
  *                          then "About this task" entries from the last (least relevant) up, then facts, then glossary
  *   3. tools            — every description shortened (tool 100 chars, parameter 60), then tools that are not in the
@@ -26,7 +26,7 @@
 import { CHARS_PER_TOKEN } from '../intelligence/model-pool.js';
 
 export const CONTEXT_SHARE = 0.9;
-export const EXTRA_ORDER = ['akashic', 'graph', 'lineage', 'selfModel', 'consciousness', 'intelligence', 'genome', 'perspective', 'bridge', 'vertiso', 'roster'];
+export const EXTRA_ORDER = ['akashic', 'graph', 'lineage', 'selfModel', 'consciousness', 'affect', 'intelligence', 'genome', 'perspective', 'bridge', 'vertiso', 'roster', 'persona'];
 export const TRIM_ORDER = ['extra context', 'memory', 'tools', 'older history'];
 const TOOL_DESC = 100, PARAM_DESC = 60, OLD_MSG = 300, TURN_TOOL = 800;
 

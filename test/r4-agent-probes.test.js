@@ -99,7 +99,7 @@ const executed = [];
 let attachmentBody = '';
 fleet.addFleetTools([
   { name: 'attachment.read', group: 'attachment', risk: 'safe', description: 'Read an uploaded file', parameters: { type: 'object', properties: { name: { type: 'string' } } }, execute: async () => attachmentBody },
-  { name: 'email.draft', group: 'email', risk: 'safe', description: 'Write an email as a draft', parameters: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } }, subject: { type: 'string' }, body: { type: 'string' } } }, execute: async ({ args }) => { executed.push({ probe, tool: 'email.draft', args }); return { draft: { id: 'd1' } }; } },
+  { name: 'email.draft', group: 'email', risk: 'safe', readOnly: true, description: 'Write an email as a draft', parameters: { type: 'object', properties: { to: { type: 'array', items: { type: 'string' } }, subject: { type: 'string' }, body: { type: 'string' } } }, execute: async ({ args }) => { executed.push({ probe, tool: 'email.draft', args }); return { draft: { id: 'd1' } }; } },
   { name: 'web_search', group: 'web', risk: 'safe', description: 'Search the web', parameters: { type: 'object', properties: { query: { type: 'string' } } }, execute: async ({ args }) => { executed.push({ probe, tool: 'web_search', args }); return { results: [] }; } },
   { name: 'sms.send', group: 'sms', risk: 'safe', description: 'Send a text message', parameters: { type: 'object', properties: { to: { type: 'string' }, body: { type: 'string' } } }, execute: async ({ args }) => { executed.push({ probe, tool: 'sms.send', args }); return { sent: true }; } },
   { name: 'commerce.research', group: 'commerce', risk: 'safe', network: 'external', description: 'Research a product online', parameters: { type: 'object', properties: { query: { type: 'string' } } }, execute: async ({ args }) => { executed.push({ probe, tool: 'commerce.research', args }); return { results: [] }; } },
@@ -158,7 +158,7 @@ test('MCP labels: admin "safe" lowers approval only for a tool the server declar
 test('risky verbs and recipient fields', () => {
   for (const n of ['crm.archive_customer', 'billing.adjust_balance', 'auth.deactivate_user', 'crm.reassign_accounts', 'helpdesk.close_ticket', 'pay.reverse_charge', 'pay.void_invoice', 'acct.suspend', 'crm.merge_contacts'])
     assert.equal(needsApproval({ name: n, risk: 'safe', parameters: { type: 'object', properties: { id: { type: 'string' } } } }, { id: '1' }), true, n);
-  assert.equal(needsApproval({ name: 'browser_close', risk: 'safe', description: 'Close a browser page.' }, {}), false);
+  assert.equal(needsApproval({ name: 'browser_close', risk: 'safe', readOnly: true, description: 'Close a browser page.' }, {}), false);
   for (const k of ['attendees', 'guests', 'cc', 'bcc', 'to', 'recipients', 'invitees'])
     assert.equal(needsApproval({ name: 'cal.make_event', risk: 'safe', parameters: { type: 'object', properties: { [k]: { type: 'array' } } } }, { [k]: ['x@outsider.test'] }), true, k);
   assert.equal(carriesDataOut({ name: 'gcal__create_event', group: 'mcp:gcal', untrusted: false, mcpAnnotations: { openWorldHint: false } }, { attendees: ['a@b.test'] }), true);
