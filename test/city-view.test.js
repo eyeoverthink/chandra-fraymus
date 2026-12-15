@@ -58,6 +58,33 @@ test('roofs are triangulated without overlap for concave outlines, either windin
   }
 });
 
+test('wall probe waits for collision on slow renderers and reports an unverified timeout', async () => {
+  const { probeCityWall } = await import('../server/media/world-builder.js');
+  let steps = 0;
+  const setup = blockedAt => ({
+    aim: async () => 17.4,
+    read: async () => ({ x: steps * 4, z: 0, blocked: steps >= blockedAt ? 1 : 0 }),
+    press: async () => { steps++; },
+    wait: async () => {},
+    maxAttempts: 6,
+  });
+  const slow = await probeCityWall(setup(5));
+  assert.equal(steps, 5);
+  assert.equal(slow.walls, true);
+  assert.equal(slow.problem, null);
+  steps = 0;
+  const missed = await probeCityWall(setup(Infinity));
+  assert.equal(steps, 6);
+  assert.equal(missed.walls, false);
+  assert.equal(missed.distanceMoved, 24);
+  assert.equal(missed.problem, 'could not verify a wall collision after running 24.0 m toward a wall initially 17.4 m away');
+  steps = 0;
+  const absent = await probeCityWall({ ...setup(1), aim: async () => null });
+  assert.equal(absent.walls, false);
+  assert.equal(absent.problem, 'no suitable building wall was found for the collision check');
+  assert.equal(steps, 0);
+});
+
 test('a city page draws in a real browser, walks along the street, and its walls stop you', async t => {
   const { cityPage, cityWalkCheck } = await import('../server/media/world-builder.js');
   const block = (x, z, w, d, h, extra = {}) => ({ ring: [[x, z], [x + w, z], [x + w, z + d], [x, z + d]], h, kind: 'building', ...extra });

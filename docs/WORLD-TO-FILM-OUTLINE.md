@@ -1,5 +1,43 @@
 # World → film: using Chandra's 3D worlds as the set for well-designed video
 
+## Chandra city → Mender interchange
+
+Build a new NOMAD city, record a camera take, and select **Show take JSON** in the city. Copy the selected text into
+**Creation Studio → Export a city take to Mender**, then download the interchange JSON. A saved take file can also be
+selected there. The copy path works under the site sandbox, which blocks the page's ordinary download link.
+
+The version 1 `chandra-mender-world` file contains static renderer-derived triangle meshes, the original
+`chandra-take` and the complete city snapshot. Coordinates are metres, x east, y up, z south; camera FOV is vertical
+in radians and samples retain their original timestamps. The SHA-256 on the take and site identifies the exact
+`city.json` snapshot bytes; it is not a signature or a hash of the exported mesh. The exporter also checks the city
+renderer revision and rejects unbound takes, older cities without a snapshot, mismatched snapshots and changed
+renderers. Rebuild the city and record a new take in those cases.
+
+This is a static interchange, not a native editable Mender scene or a lossless visual round trip. Traffic, figures,
+weather, live changes, signs and their text, shader details, lighting and textures are excluded. Ground colours are
+flattened per triangle and road centerlines are solid. Original map polygon holes were already omitted by Chandra,
+and some building heights are estimates. Attribution and these limitations accompany the export. Unsupported or
+over-limit geometry is rejected rather than silently truncated. Self-intersecting or self-touching map polygons use
+the renderer's existing fan fallback where needed; triangles can overlap or be degenerate, and the export reports
+the affected polygon and fallback counts. The recorded geographic centre is rounded to four decimal places and is
+not an exact georeferencing transform. Elevation grids, when present, come from AWS Open Data Terrain Tiles
+(Terrarium).
+
+**Real-data check (2026-12-08):** A San Francisco city from four NOMAD California z15 tiles and an elevation grid
+exported 1,512 buildings, 968 road pieces and a real camera take. The page and snapshot were assembled in isolated
+test storage from `cityData`; this did not exercise the complete world-job or model pipeline. Headless Chromium
+recorded the camera with automated movement and turning, yielding seven samples over 2.94 seconds with software
+WebGL. Mender imported the resulting 135,231 triangles and seven samples, then reproduced the midpoint viewport
+after save and reopen. This verifies interchange and camera replay, not pixel parity with Chandra or a human-operated
+recording. The export disclosed 161 intersecting or self-touching polygons and 25 renderer fan fallbacks.
+
+**Production-job check (2026-12-09):** An isolated Chandra server completed a normal San Francisco world job using
+the NOMAD California archive and Terrarium elevation (1,533 buildings, 926 road pieces). Its built-in browser checks
+passed. Automated Chromium keyboard input recorded a moving and turning take from the generated site; the HTTP export
+produced 135,114 triangles and 22 samples. Mender imported the artifact, checked the converted mesh coordinates and
+indices, retained the original handoff bytes, and reproduced its midpoint viewport after save and reopen. This does
+not verify pixel parity with Chandra, authenticate the original map bytes, or represent a human-operated recording.
+
 2026-12-04. Vaughn's question: Dan Kieft's method (Claude + Blender + an AI video model) uses a 3D scene as the
 *reference* for an AI video, so camera, layout and characters stay under control. Chandra now builds walkable
 worlds and cities, has Blender on fraymus-home, and several free models. Should Chandra absorb the method, free
