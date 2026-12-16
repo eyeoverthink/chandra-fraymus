@@ -68,6 +68,14 @@ test('session membership only counts docked active slots and clears when paused'
   assert.equal(publicSession(session).outsideScope.label, 'Outside AI scope');
 });
 
+test('dock/undock reject prototype-pollution slot keys', () => {
+  const session = createSession({ preset: 'dev' });
+  for (const bad of ['__proto__', 'constructor', 'prototype', 'toString']) {
+    assert.throws(() => dockSurface(session, { slotId: bad, surface: 'browser' }), /Unknown/);
+    assert.throws(() => undockSurface(session, bad), /Unknown/);
+  }
+});
+
 test('dock rejects unknown slots and inactive preset slots', () => {
   const session = createSession({ preset: 'dev' });
   assert.throws(() => dockSurface(session, { slotId: 'nope', surface: 'x' }), /Unknown/);
