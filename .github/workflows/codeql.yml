@@ -1,6 +1,6 @@
 # Static analysis (gauntlet r7 M-4, 2026-12-08): CodeQL's security-extended JavaScript queries over server/, client/ and
-# scripts/ on every push to master, every pull request and once a week. Results go to the repository's code-scanning
-# alerts. Actions are pinned by full commit SHA (version in the comment).
+# scripts/ on every push to master, every pull request and once a week (test/ harnesses are ignored). Results go to the
+# repository's code-scanning alerts. Actions are pinned by full commit SHA (version in the comment).
 name: codeql
 
 on:
@@ -37,6 +37,9 @@ jobs:
               - node_modules
               - '**/dist'
               - docs/archive
+              # Test harnesses (loopback Express apps) are not production attack surface; they trip
+              # js/missing-rate-limiting because CodeQL does not model server/gateway/rate-limiter.js.
+              - test
       - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934   # v4.39.5
         with:
           category: /language:javascript
