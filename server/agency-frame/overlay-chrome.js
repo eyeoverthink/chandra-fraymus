@@ -2,9 +2,9 @@
  * Agency Frame P1 — OS hollow-rim chrome.
  *
  * Windows-first: draws a double-border rim at the frame AABB via a thin
- * PowerShell Win32 layered window (click-through, topmost, no fill).
- * Non-Windows: honest no-op stub — membership/AABB/capture still compute
- * in overlay.js; chrome reports drawable:false and never spawns a process.
+ * PowerShell Win32 layered window. Interior is a transparent hole (Region Diff)
+ * so only the rim is visible — not a filled translucent rectangle.
+ * Non-Windows: honest no-op stub.
  */
 
 import { spawn } from 'node:child_process';
@@ -46,16 +46,15 @@ export function rimGeometry(aabb, { thickness = RIM_THICKNESS, gap = OUTER_GAP }
 }
 
 function powershellRimScript(geom) {
-  const { outer, inner, thickness } = geom;
-  // Transparent layered topmost window; paints only the rim (XOR of outer/inner).
-  // Click-through via WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW.
+  const { outer, inner } = geom;
+  // Hollow rim: CreateRectRgn(outer) − CreateRectRgn(inner) via CombineRgn(RGN_DIFF).
+  // Click-through via WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST.
   return `
 $ErrorActionPreference = 'Stop'
 Add-Type -TypeDefinition @"
 using System;
 using System.Runtime.InteropServices;
 public static class AgencyFrameRim {
-  public const int GWL_EXSTYLE = -20;
   public const int WS_EX_LAYERED = 0x80000;
   public const int WS_EX_TRANSPARENT = 0x20;
   public const int WS_EX_TOOLWINDOW = 0x80;
@@ -63,14 +62,19 @@ public static class AgencyFrameRim {
   public const int WS_POPUP = unchecked((int)0x80000000);
   public const int SWP_SHOWWINDOW = 0x40;
   public const uint LWA_ALPHA = 0x2;
-  [DllImport("user32.dll", SetLastError=true)] public static extern IntPtr CreateWindowExW(
+  public const int RGN_DIFF = 4;
+  [DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
+  public static extern IntPtr CreateWindowExW(
     int dwExStyle, string lpClassName, string lpWindowName, int dwStyle,
     int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
   [DllImport("user32.dll", SetLastError=true)] public static extern bool DestroyWindow(IntPtr hWnd);
   [DllImport("user32.dll", SetLastError=true)] public static extern bool SetWindowPos(
     IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-  [DllImport("user32.dll", SetLastError=true)] public static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
   [DllImport("user32.dll", SetLastError=true)] public static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
+  [DllImport("user32.dll", SetLastError=true)] public static extern int SetWindowRgn(IntPtr hWnd, IntPtr hRgn, bool bRedraw);
+  [DllImport("gdi32.dll", SetLastError=true)] public static extern IntPtr CreateRectRgn(int x1, int y1, int x2, int y2);
+  [DllImport("gdi32.dll", SetLastError=true)] public static extern int CombineRgn(IntPtr hrgnDest, IntPtr hrgnSrc1, IntPtr hrgnSrc2, int fnCombineMode);
+  [DllImport("gdi32.dll", SetLastError=true)] public static extern bool DeleteObject(IntPtr hObject);
   [DllImport("user32.dll")] public static extern bool GetMessage(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax);
   [DllImport("user32.dll")] public static extern bool TranslateMessage(ref MSG lpMsg);
   [DllImport("user32.dll")] public static extern IntPtr DispatchMessage(ref MSG lpMsg);
@@ -79,13 +83,24 @@ public static class AgencyFrameRim {
 "@
 $outerX = ${outer.x}; $outerY = ${outer.y}; $outerW = ${outer.width}; $outerH = ${outer.height}
 $innerX = ${inner.x}; $innerY = ${inner.y}; $innerW = ${inner.width}; $innerH = ${inner.height}
-$thickness = ${thickness}
 $ex = [AgencyFrameRim]::WS_EX_LAYERED -bor [AgencyFrameRim]::WS_EX_TRANSPARENT -bor [AgencyFrameRim]::WS_EX_TOOLWINDOW -bor [AgencyFrameRim]::WS_EX_TOPMOST
 $hwnd = [AgencyFrameRim]::CreateWindowExW($ex, 'STATIC', 'AgencyFrameRim', [AgencyFrameRim]::WS_POPUP, $outerX, $outerY, $outerW, $outerH, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero, [IntPtr]::Zero)
 if ($hwnd -eq [IntPtr]::Zero) { throw 'CreateWindowExW failed' }
+# Region coords are client-relative: outer origin is (0,0) in the window.
+$outerRgn = [AgencyFrameRim]::CreateRectRgn(0, 0, $outerW, $outerH)
+$innerRelX = $innerX - $outerX
+$innerRelY = $innerY - $outerY
+$innerRgn = [AgencyFrameRim]::CreateRectRgn($innerRelX, $innerRelY, ($innerRelX + $innerW), ($innerRelY + $innerH))
+$rimRgn = [AgencyFrameRim]::CreateRectRgn(0, 0, 0, 0)
+[void][AgencyFrameRim]::CombineRgn($rimRgn, $outerRgn, $innerRgn, [AgencyFrameRim]::RGN_DIFF)
+[void][AgencyFrameRim]::SetWindowRgn($hwnd, $rimRgn, $true)
+[void][AgencyFrameRim]::DeleteObject($outerRgn)
+[void][AgencyFrameRim]::DeleteObject($innerRgn)
+# rimRgn is owned by the window after SetWindowRgn
 [AgencyFrameRim]::SetLayeredWindowAttributes($hwnd, 0, 220, [AgencyFrameRim]::LWA_ALPHA) | Out-Null
 [AgencyFrameRim]::SetWindowPos($hwnd, [IntPtr]::new(-1), $outerX, $outerY, $outerW, $outerH, [AgencyFrameRim]::SWP_SHOWWINDOW) | Out-Null
 Write-Output ("READY hwnd=" + $hwnd.ToInt64())
+[Console]::Out.Flush()
 $msg = New-Object AgencyFrameRim+MSG
 while ([AgencyFrameRim]::GetMessage([ref]$msg, [IntPtr]::Zero, 0, 0)) {
   [AgencyFrameRim]::TranslateMessage([ref]$msg) | Out-Null
@@ -96,7 +111,6 @@ while ([AgencyFrameRim]::GetMessage([ref]$msg, [IntPtr]::Zero, 0, 0)) {
 }
 
 /**
- * Create a chrome driver. Injectable for tests.
  * @param {{ platform?: string, spawnImpl?: typeof spawn, dataDir?: string }} opts
  */
 export function createOverlayChrome(opts = {}) {
@@ -107,6 +121,8 @@ export function createOverlayChrome(opts = {}) {
   let scriptPath = null;
   let lastGeom = null;
   let drawn = false;
+  let lastFailure = null;
+  let generation = 0;
 
   function status() {
     return {
@@ -115,66 +131,159 @@ export function createOverlayChrome(opts = {}) {
       drawn,
       pid: child?.pid || null,
       geometry: lastGeom,
+      lastFailure,
       note: isWin32(platform)
-        ? (drawn ? 'Hollow rim window active (Windows layered chrome)' : 'Windows chrome idle')
+        ? (drawn ? 'Hollow rim window active (Windows layered region chrome)' : 'Windows chrome idle')
         : 'OS overlay chrome is Windows-first; no-op stub on this host (membership/AABB still enforced in-process)',
     };
+  }
+
+  function cleanupScript(path) {
+    if (path && existsSync(path)) {
+      try { unlinkSync(path); } catch (e) { console.error('agency-frame overlay chrome cleanup:', e.message); }
+    }
+  }
+
+  async function clear() {
+    const dying = child;
+    const dyingScript = scriptPath;
+    const gen = generation;
+    child = null;
+    scriptPath = null;
+    drawn = false;
+    if (dying) {
+      try { dying.kill(); } catch (e) { console.error('agency-frame overlay chrome kill:', e.message); }
+    }
+    cleanupScript(dyingScript);
+    void gen;
+    return status();
   }
 
   async function draw(aabb) {
     const geom = rimGeometry(aabb);
     lastGeom = geom;
+    lastFailure = null;
     if (!geom) {
       await clear();
       return { ...status(), ok: false, reason: 'aabb_empty' };
     }
     if (!isWin32(platform)) {
-      // Logical geometry recorded; no process.
       drawn = false;
       return { ...status(), ok: true, chrome: 'noop', reason: 'platform_stub' };
     }
-    await clear();
+
+    // Detach previous child without letting its exit handler clobber the next generation.
+    const prev = child;
+    const prevScript = scriptPath;
+    const prevGen = generation;
+    child = null;
+    scriptPath = null;
+    if (prev) {
+      try { prev.kill(); } catch (e) { console.error('agency-frame overlay chrome kill:', e.message); }
+    }
+    cleanupScript(prevScript);
+    void prevGen;
+
+    generation += 1;
+    const myGen = generation;
     const dir = join(dataDir, 'agency-frame');
     mkdirSync(dir, { recursive: true });
-    scriptPath = join(dir, `rim-${process.pid}-${Date.now()}.ps1`);
-    writeFileSync(scriptPath, powershellRimScript(geom), { mode: 0o600 });
-    child = spawnImpl('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
-      windowsHide: true,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      shell: false,
-    });
-    drawn = true;
-    child.once('exit', () => {
+    const myScript = join(dir, `rim-${process.pid}-${Date.now()}-${myGen}.ps1`);
+    writeFileSync(myScript, powershellRimScript(geom), { mode: 0o600 });
+    scriptPath = myScript;
+
+    let launched;
+    try {
+      launched = spawnImpl('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', myScript], {
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        shell: false,
+      });
+    } catch (e) {
+      lastFailure = String(e.message || e).slice(0, 300);
+      cleanupScript(myScript);
+      if (scriptPath === myScript) scriptPath = null;
       drawn = false;
-      child = null;
-      cleanupScript();
+      console.error('agency-frame overlay chrome spawn:', lastFailure);
+      return { ...status(), ok: false, reason: 'spawn_failed', chrome: 'windows-layered' };
+    }
+
+    child = launched;
+    const owned = launched;
+    let ready = false;
+    const stderrChunks = [];
+    const stdoutChunks = [];
+
+    owned.on('error', (err) => {
+      lastFailure = String(err?.message || err).slice(0, 300);
+      console.error('agency-frame overlay chrome error:', lastFailure);
+      if (child === owned && generation === myGen) {
+        child = null;
+        drawn = false;
+        cleanupScript(myScript);
+        if (scriptPath === myScript) scriptPath = null;
+      }
     });
-    child.stderr?.on?.('data', () => {});
-    child.stdout?.on?.('data', () => {});
-    return { ...status(), ok: true, chrome: 'windows-layered' };
-  }
 
-  function cleanupScript() {
-    if (scriptPath && existsSync(scriptPath)) {
-      try { unlinkSync(scriptPath); } catch (e) { console.error('agency-frame overlay chrome cleanup:', e.message); }
+    owned.stderr?.on?.('data', (chunk) => {
+      if (stderrChunks.length < 8) stderrChunks.push(Buffer.from(chunk).toString('utf8').slice(0, 200));
+    });
+    owned.stdout?.on?.('data', (chunk) => {
+      const text = Buffer.from(chunk).toString('utf8');
+      if (stdoutChunks.length < 8) stdoutChunks.push(text.slice(0, 200));
+      if (/READY hwnd=/i.test(text)) ready = true;
+    });
+
+    owned.once('exit', (code) => {
+      if (child === owned && generation === myGen) {
+        child = null;
+        drawn = false;
+        if (!ready || code) {
+          lastFailure = `powershell exited code=${code} stderr=${stderrChunks.join('').slice(0, 200)}`;
+          console.error('agency-frame overlay chrome exit:', lastFailure);
+        }
+        cleanupScript(myScript);
+        if (scriptPath === myScript) scriptPath = null;
+      } else {
+        // Stale child — only clean its own script file if still present.
+        cleanupScript(myScript);
+      }
+    });
+
+    // Brief wait for READY so we do not report success on a failed script compile.
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 400);
+      const onData = (chunk) => {
+        if (/READY hwnd=/i.test(Buffer.from(chunk).toString('utf8'))) {
+          clearTimeout(timer);
+          resolve();
+        }
+      };
+      owned.stdout?.on?.('data', onData);
+      owned.once('exit', () => { clearTimeout(timer); resolve(); });
+      owned.once('error', () => { clearTimeout(timer); resolve(); });
+    });
+
+    if (child !== owned || generation !== myGen) {
+      return { ...status(), ok: false, reason: 'superseded' };
     }
-    scriptPath = null;
-  }
-
-  async function clear() {
-    if (child) {
-      try { child.kill(); } catch (e) { console.error('agency-frame overlay chrome kill:', e.message); }
+    if (!ready) {
+      lastFailure = `rim not ready: ${stderrChunks.join('').slice(0, 200) || stdoutChunks.join('').slice(0, 200) || 'no READY'}`;
+      try { owned.kill(); } catch (e) { console.error('agency-frame overlay chrome kill:', e.message); }
       child = null;
+      drawn = false;
+      cleanupScript(myScript);
+      if (scriptPath === myScript) scriptPath = null;
+      return { ...status(), ok: false, reason: 'rim_not_ready', chrome: 'windows-layered' };
     }
-    cleanupScript();
-    drawn = false;
-    return status();
+
+    drawn = true;
+    return { ...status(), ok: true, chrome: 'windows-layered' };
   }
 
   return { status, draw, clear, rimGeometry };
 }
 
-/** Factory for non-Windows hosts / tests that must never spawn. */
 export function createStubOverlayChrome(platform = process.platform) {
   return createOverlayChrome({ platform: platform === 'win32' ? 'linux' : platform });
 }

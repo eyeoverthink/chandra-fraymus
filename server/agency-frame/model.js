@@ -82,7 +82,7 @@ export const PRIVACY_CONTRACT = Object.freeze({
   defaultDeny: 'Undocked Nexus chrome, drawer panels, and personal workspace outside the rim are out of AI scope.',
   osOverlay: 'P1 Windows-first OS hollow rim: membership = granted HWNDs via the desktop broker; capture limited to the frame AABB. Linux/macOS chrome is an honest no-op; logical AABB + capture bounds still apply when broker-backed.',
   seals: 'Frame membership composes with existing PHI seal and untrusted-observation envelopes; it does not replace them.',
-  enforcement: 'When an Agency Frame session exists and agency is active, fleet tools for desktop/browser/MCP/vision (and similar cast/carbon) run only if a matching surface is docked; paused agency refuses those actions. OS overlay capture is refused outside the docked HWND AABB.',
+  enforcement: 'When an Agency Frame session exists and agency is active, fleet tools for desktop/browser/MCP/vision (and similar cast/carbon) run only if a matching surface is docked; paused agency refuses those actions. OS overlay capture (when started) is refused outside docked HWND bounds — AABB gaps are not authorized.',
 });
 
 function clampLimit(n, fallback = 24) {
@@ -313,8 +313,8 @@ export function contractDoc() {
     overlay: {
       enabled: true,
       docking: 'desktop-broker HWND grants (revoke/expiry reused)',
-      capture: 'frame AABB / docked membership only',
-      chrome: 'Windows layered rim; non-Windows no-op stub',
+      capture: 'docked HWND bounds only (AABB gaps refused); per-grant screenshots; per-principal state',
+      chrome: 'Windows hollow layered rim (RGN_DIFF); non-Windows no-op stub',
       requireBroker: true,
     },
     nonGoals: [

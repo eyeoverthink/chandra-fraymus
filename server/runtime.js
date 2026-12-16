@@ -596,8 +596,8 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installChainRoutes(app, { broadcast, memoryBridge });
   app.use(musicRouter);
   installStreamingRoutes(app, { broadcast, memoryBridge, db, obsBridge });
-  // P0+P1 Agency Frame: in-app hollow rim + Windows-first OS overlay (HWND grants / AABB capture)
-  installAgencyFrameRoutes(app, {
+  // P0+P1 Agency Frame: in-app hollow rim + Windows-first OS overlay (HWND grants / bounds capture)
+  const agencyFrameApi = installAgencyFrameRoutes(app, {
     desktopBroker: desktop,
     health: () => desktop.health(),
     listTools: () => {
@@ -655,6 +655,12 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
       }
     },
   });
+  // Enforce overlay docked-window capture bounds on desktop image paths.
+  try {
+    desktop.setBeforeImageCapture?.((args) => agencyFrameApi.overlay.checkDesktopCapture(args));
+  } catch (e) {
+    console.error('agency-frame overlay capture gate:', e.message);
+  }
   installDeployRoutes(app, { broadcast, memoryBridge });
   installWorkspaceRoutes(app, { broadcast });
   installCommandRouter(app, { broadcast });

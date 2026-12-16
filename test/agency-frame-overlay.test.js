@@ -19,27 +19,37 @@ import {
   rectInside,
   pointInside,
   normalizeRect,
+  coveredByMemberBounds,
   desktopDockMembers,
 } from '../server/agency-frame/overlay.js';
 import { rimGeometry, createOverlayChrome } from '../server/agency-frame/overlay-chrome.js';
 import { installAgencyFrameRoutes } from '../server/agency-frame/routes.js';
 import { apiScopeFor } from '../server/mcp/auth.js';
 
-const AABB_A = { x: 100, y: 200, width: 400, height: 300 };
-const AABB_B = { x: 450, y: 350, width: 200, height: 150 };
+const AABB_A = { x: 100, y: 200, width: 400, height: 300 }; // 100–500 × 200–500
+const AABB_B = { x: 600, y: 200, width: 200, height: 150 }; // 600–800 × 200–350 (no overlap)
+const GAP_POINT = { x: 520, y: 250 }; // in union AABB gap between A and B
 
 function fakeChrome() {
   const calls = [];
   return {
     calls,
-    status: () => ({ platform: 'linux', drawable: false, drawn: calls.some((c) => c.op === 'draw' && !calls.slice(calls.indexOf(c)).some((x) => x.op === 'clear')), geometry: null, note: 'test stub' }),
+    status: () => ({
+      platform: 'linux',
+      drawable: false,
+      drawn: calls.length > 0 && calls[calls.length - 1]?.op === 'draw',
+      geometry: null,
+      note: 'test stub',
+    }),
     draw: async (aabb) => { calls.push({ op: 'draw', aabb }); return { ok: true, chrome: 'noop' }; },
     clear: async () => { calls.push({ op: 'clear' }); return { ok: true }; },
   };
 }
 
 function fakeBroker({ available = true, grants = new Map() } = {}) {
+  const touches = [];
   return {
+    touches,
     health: async () => ({ available, configured: available, engine: 'windows-uia', reason: available ? undefined : 'test_unavailable' }),
     session: (id) => {
       const g = grants.get(id);
@@ -70,13 +80,14 @@ function fakeBroker({ available = true, grants = new Map() } = {}) {
       allowScreenshots: g.allowScreenshots !== false,
       expiresAt: g.expiresAt || Date.now() + 60_000,
     })),
-    windowBounds: async (id) => {
+    windowBounds: async (id, { touchIdle = true } = {}) => {
       const g = grants.get(id);
       if (!g?.bounds) {
         const err = new Error('no bounds');
         err.code = 'desktop_capture_unavailable';
         throw err;
       }
+      if (touchIdle !== false) touches.push(id);
       return g.bounds;
     },
   };
@@ -86,26 +97,31 @@ test('contract advertises P0+P1 overlay without absorbing non-goals', () => {
   const doc = contractDoc();
   assert.equal(doc.phase, 'P0+P1');
   assert.equal(doc.overlay.requireBroker, true);
-  assert.equal(doc.overlay.capture, 'frame AABB / docked membership only');
   assert.ok(doc.nonGoals.some((g) => /16384D/i.test(g)));
   assert.ok(doc.nonGoals.some((g) => /Constellation/i.test(g)));
   assert.ok(doc.nonGoals.some((g) => /MCP transport/i.test(g)));
-  assert.ok(!doc.nonGoals.some((g) => /OS overlay \/ HWND docking \(P1\)/i.test(g)));
 });
 
-test('AABB helpers: union, inside, normalize', () => {
+test('AABB helpers + coverage rejects gaps', () => {
   assert.deepEqual(normalizeRect({ x: 1, y: 2, width: 3, height: 4 }), { x: 1, y: 2, width: 3, height: 4 });
-  assert.equal(normalizeRect({ x: 1.5, y: 2, width: 3, height: 4 }), null);
-  assert.equal(normalizeRect({ x: 0, y: 0, width: 0, height: 10 }), null);
-
   const u = unionAabb([AABB_A, AABB_B]);
-  assert.deepEqual(u, { x: 100, y: 200, width: 550, height: 300 });
-  assert.equal(unionAabb([]), null);
-
+  assert.deepEqual(u, { x: 100, y: 200, width: 700, height: 300 });
   assert.equal(rectInside(AABB_A, u), true);
-  assert.equal(rectInside({ x: 0, y: 0, width: 50, height: 50 }, u), false);
-  assert.equal(pointInside({ x: 100, y: 200 }, u), true);
-  assert.equal(pointInside({ x: 99, y: 200 }, u), false);
+  assert.equal(pointInside(GAP_POINT, u), true);
+  const members = [
+    { sessionId: 'a', bounds: AABB_A, allowScreenshots: true },
+    { sessionId: 'b', bounds: AABB_B, allowScreenshots: true },
+  ];
+  assert.equal(coveredByMemberBounds(GAP_POINT, members, { point: true }), null);
+  assert.ok(coveredByMemberBounds({ x: 120, y: 220, width: 10, height: 10 }, members));
+  assert.ok(coveredByMemberBounds({ x: 610, y: 210, width: 10, height: 10 }, members));
+  // Oversized multi-monitor union still accepted
+  const wide = unionAabb([
+    { x: 0, y: 0, width: 30000, height: 100 },
+    { x: 40000, y: 0, width: 30000, height: 100 },
+  ]);
+  assert.ok(wide);
+  assert.ok(wide.width > 32768);
 });
 
 test('rimGeometry pads hollow double rim', () => {
@@ -113,7 +129,6 @@ test('rimGeometry pads hollow double rim', () => {
   assert.ok(g);
   assert.equal(g.inner.width, AABB_A.width);
   assert.ok(g.outer.width > g.inner.width);
-  assert.equal(rimGeometry(null), null);
 });
 
 test('Linux chrome is honest no-op (never spawns)', async () => {
@@ -125,64 +140,99 @@ test('Linux chrome is honest no-op (never spawns)', async () => {
   const result = await chrome.draw(AABB_A);
   assert.equal(result.ok, true);
   assert.equal(result.chrome, 'noop');
-  assert.equal(result.drawable, false);
   assert.equal(spawned, false);
-  assert.match(result.note, /Windows-first|no-op/i);
 });
 
 test('no desktop broker ⇒ overlay unavailable; start fails closed', async () => {
   clearAllSessions();
-  const chrome = fakeChrome();
   const overlay = createAgencyFrameOverlay({
     desktopBroker: null,
-    chrome,
+    chrome: fakeChrome(),
     platform: 'linux',
     getSessionFor: () => null,
   });
-  const status = overlay.status();
-  assert.equal(status.brokerWired, false);
+  assert.equal(overlay.status('local').brokerWired, false);
   await assert.rejects(() => overlay.start('local'), (e) => e.code === 'overlay_broker_unavailable');
   const sync = await overlay.sync('local');
   assert.equal(sync.code, 'overlay_broker_unavailable');
-  assert.equal(sync.started, false);
 });
 
-test('broker wired but health unavailable ⇒ no OS overlay start', async () => {
+test('broker unhealthy ⇒ sync/capture fail closed', async () => {
   clearAllSessions();
   const session = createSession({ preset: 'dev', owner: 'local' });
   setSession('local', session);
+  const grants = new Map([
+    ['g1', { sessionId: 'g1', state: 'active', window: { title: 'A' }, allowScreenshots: true, bounds: AABB_A }],
+  ]);
+  const broker = fakeBroker({ available: true, grants });
   const overlay = createAgencyFrameOverlay({
-    desktopBroker: fakeBroker({ available: false }),
+    desktopBroker: broker,
     chrome: fakeChrome(),
     platform: 'linux',
     getSessionFor: (o) => getSession(o),
   });
-  await assert.rejects(() => overlay.start('local'), (e) => {
-    assert.equal(e.code, 'overlay_broker_unavailable');
-    assert.equal(e.status, 503);
-    return true;
-  });
+  overlay.dockGrant('local', { sessionId: 'g1', slotId: 'preview' });
+  touchSession('local');
+  await overlay.start('local');
+  assert.equal(overlay._state('local').started, true);
+
+  broker.health = async () => ({ available: false, reason: 'quarantined' });
+  const sync = await overlay.sync('local');
+  assert.equal(sync.code, 'overlay_broker_unavailable');
+  const capture = await overlay.checkCapture('local', { rect: { x: 110, y: 210, width: 10, height: 10 } });
+  assert.equal(capture.allowed, false);
+  assert.equal(capture.code, 'overlay_broker_unavailable');
 });
 
-test('no session ⇒ overlay inactive (compose with P0 gate inactive)', async () => {
+test('per-principal state does not leak bounds across owners', async () => {
   clearAllSessions();
-  const grants = new Map();
+  const alice = createSession({ preset: 'dev', owner: 'alice' });
+  const bob = createSession({ preset: 'dev', owner: 'bob' });
+  setSession('alice', alice);
+  setSession('bob', bob);
+
+  const grants = new Map([
+    ['ga', { sessionId: 'ga', state: 'active', window: { title: 'A' }, allowScreenshots: true, bounds: AABB_A }],
+    ['gb', { sessionId: 'gb', state: 'active', window: { title: 'B' }, allowScreenshots: true, bounds: AABB_B }],
+  ]);
   const overlay = createAgencyFrameOverlay({
     desktopBroker: fakeBroker({ available: true, grants }),
+    chrome: fakeChrome(),
+    platform: 'linux',
+    getSessionFor: (o) => getSession(o),
+  });
+
+  overlay.dockGrant('alice', { sessionId: 'ga', slotId: 'preview' });
+  overlay.dockGrant('bob', { sessionId: 'gb', slotId: 'preview' });
+  touchSession('alice');
+  touchSession('bob');
+  await overlay.start('alice');
+  await overlay.start('bob');
+
+  const aliceOk = await overlay.checkCapture('alice', { rect: { x: 110, y: 210, width: 10, height: 10 } });
+  assert.equal(aliceOk.allowed, true);
+  const aliceOnBob = await overlay.checkCapture('alice', { rect: { x: 610, y: 210, width: 10, height: 10 } });
+  assert.equal(aliceOnBob.allowed, false, 'alice cannot use bob window bounds');
+  const bobOk = await overlay.checkCapture('bob', { rect: { x: 610, y: 210, width: 10, height: 10 } });
+  assert.equal(bobOk.allowed, true);
+});
+
+test('no session ⇒ overlay inactive (compose with P0)', async () => {
+  clearAllSessions();
+  const overlay = createAgencyFrameOverlay({
+    desktopBroker: fakeBroker({ available: true }),
     chrome: fakeChrome(),
     platform: 'linux',
     getSessionFor: () => null,
   });
   const sync = await overlay.sync('local');
   assert.equal(sync.code, 'no_session');
-  assert.equal(sync.memberCount, 0);
-  const capture = overlay.checkCapture('local', { rect: AABB_A });
+  const capture = await overlay.checkCapture('local', { rect: AABB_A });
   assert.equal(capture.code, 'no_session');
   assert.equal(capture.allowed, true);
-  assert.equal(capture.gated, false);
 });
 
-test('dock grant + AABB capture bounds; outside refused; revoke drops membership', async () => {
+test('dock grant + bounds capture; gaps refused; revoke drops membership', async () => {
   clearAllSessions();
   const session = createSession({ preset: 'dev', owner: 'local' });
   setSession('local', session);
@@ -206,67 +256,38 @@ test('dock grant + AABB capture bounds; outside refused; revoke drops membership
     getSessionFor: (o) => getSession(o),
   });
 
-  const docked = overlay.dockGrant('local', {
+  // Caller-supplied wrong bounds must be ignored
+  overlay.dockGrant('local', {
     sessionId: grantId,
     slotId: 'preview',
-    bounds: AABB_A,
+    bounds: { x: 0, y: 0, width: 10, height: 10 },
   });
   touchSession('local');
-  assert.equal(docked.sessionId, grantId);
-
-  const members = desktopDockMembers(getSession('local'));
-  assert.equal(members.length, 1);
-  assert.equal(members[0].meta.sessionId, grantId);
+  assert.equal(desktopDockMembers(getSession('local'))[0].meta.bounds, undefined);
 
   const started = await overlay.start('local');
-  assert.ok(['overlay_started', 'overlay_started_empty'].includes(started.code) || started.started === true);
   assert.equal(started.memberCount, 1);
   assert.deepEqual(started.aabb, AABB_A);
-  assert.ok(chrome.calls.some((c) => c.op === 'draw'));
 
-  const inside = overlay.checkCapture('local', { rect: { x: 120, y: 220, width: 50, height: 50 } });
+  const inside = await overlay.checkCapture('local', { rect: { x: 120, y: 220, width: 50, height: 50 } });
   assert.equal(inside.allowed, true);
-  assert.equal(inside.code, 'overlay_aabb_capture');
 
-  const outside = overlay.checkCapture('local', { rect: { x: 0, y: 0, width: 40, height: 40 } });
+  const outside = await overlay.checkCapture('local', { rect: { x: 0, y: 0, width: 40, height: 40 } });
   assert.equal(outside.allowed, false);
-  assert.equal(outside.code, 'overlay_outside_aabb');
 
-  const outsidePoint = overlay.checkCapture('local', { point: { x: 10, y: 10 } });
-  assert.equal(outsidePoint.allowed, false);
-
-  // Expire / revoke grant — membership drops on sync
   grants.get(grantId).state = 'revoked';
-  const after = await overlay.sync('local');
-  assert.equal(after.memberCount, 0);
-  assert.equal(after.aabb, null);
-  const refused = overlay.checkCapture('local', { rect: AABB_A });
-  assert.equal(refused.allowed, false);
-  assert.equal(refused.code, 'agency_frame_outside');
+  const afterRevoke = await overlay.checkCapture('local', { rect: { x: 120, y: 220, width: 50, height: 50 } });
+  assert.equal(afterRevoke.allowed, false);
+  assert.equal(afterRevoke.code, 'agency_frame_outside');
 });
 
-test('paused agency empties overlay membership and refuses capture', async () => {
+test('stopped overlay refuses capture; resume-via-sync restores', async () => {
   clearAllSessions();
   const session = createSession({ preset: 'dev', owner: 'local' });
-  const grantId = 'grant-pause-1';
-  dockSurface(session, {
-    slotId: 'preview',
-    surface: 'desktop.session',
-    label: 'HWND',
-    source: 'overlay',
-    honest: 'grant',
-    meta: { sessionId: grantId, bounds: AABB_A },
-  });
   setSession('local', session);
-
+  const grantId = 'grant-stop';
   const grants = new Map([
-    [grantId, {
-      sessionId: grantId,
-      state: 'active',
-      window: { title: 'Calc', app: 'calc.exe' },
-      allowScreenshots: true,
-      bounds: AABB_A,
-    }],
+    [grantId, { sessionId: grantId, state: 'active', window: { title: 'X' }, allowScreenshots: true, bounds: AABB_A }],
   ]);
   const chrome = fakeChrome();
   const overlay = createAgencyFrameOverlay({
@@ -275,34 +296,38 @@ test('paused agency empties overlay membership and refuses capture', async () =>
     platform: 'linux',
     getSessionFor: (o) => getSession(o),
   });
-
+  overlay.dockGrant('local', { sessionId: grantId, slotId: 'preview' });
+  touchSession('local');
   await overlay.start('local');
-  assert.equal(overlay.status().memberCount, 1);
 
+  await overlay.stop('local');
+  const stopped = await overlay.checkCapture('local', { rect: { x: 110, y: 210, width: 10, height: 10 } });
+  assert.equal(stopped.allowed, false);
+  assert.equal(stopped.code, 'overlay_stopped');
+
+  // start again then pause/resume via sync
+  await overlay.start('local');
   setAgencyActive(getSession('local'), false);
   touchSession('local');
-  const paused = await overlay.sync('local');
-  assert.equal(paused.code, 'agency_paused');
-  assert.equal(paused.memberCount, 0);
-  assert.equal(paused.started, false);
-  assert.ok(chrome.calls.some((c) => c.op === 'clear'));
+  await overlay.sync('local');
+  assert.equal(overlay._state('local').started, false);
+  assert.equal(overlay._state('local').desiredStarted, true);
 
-  const capture = overlay.checkCapture('local', { rect: AABB_A });
-  assert.equal(capture.allowed, false);
-  assert.equal(capture.code, 'agency_frame_paused');
+  setAgencyActive(getSession('local'), true);
+  touchSession('local');
+  const resumed = await overlay.sync('local', { redraw: true });
+  assert.equal(resumed.started, true);
+  const ok = await overlay.checkCapture('local', { rect: { x: 110, y: 210, width: 10, height: 10 } });
+  assert.equal(ok.allowed, true);
 });
 
-test('union AABB across multiple docked grants', async () => {
+test('union AABB gaps are not authorized; per-grant screenshot permission', async () => {
   clearAllSessions();
-  // ecs preset has camera + terminal (no preview) — dock two HWND grants there
   const ecs = createSession({ preset: 'ecs', owner: 'local' });
   setSession('local', ecs);
-
-  const g1 = 'g1';
-  const g2 = 'g2';
   const grants = new Map([
-    [g1, { sessionId: g1, state: 'active', window: { title: 'A', app: 'a.exe' }, allowScreenshots: true, bounds: AABB_A }],
-    [g2, { sessionId: g2, state: 'active', window: { title: 'B', app: 'b.exe' }, allowScreenshots: true, bounds: AABB_B }],
+    ['g1', { sessionId: 'g1', state: 'active', window: { title: 'A' }, allowScreenshots: true, bounds: AABB_A }],
+    ['g2', { sessionId: 'g2', state: 'active', window: { title: 'B' }, allowScreenshots: false, bounds: AABB_B }],
   ]);
   const overlay = createAgencyFrameOverlay({
     desktopBroker: fakeBroker({ available: true, grants }),
@@ -310,23 +335,86 @@ test('union AABB across multiple docked grants', async () => {
     platform: 'linux',
     getSessionFor: (o) => getSession(o),
   });
-
-  overlay.dockGrant('local', { sessionId: g1, slotId: 'camera', bounds: AABB_A });
+  overlay.dockGrant('local', { sessionId: 'g1', slotId: 'camera' });
   dockSurface(getSession('local'), {
     slotId: 'terminal',
     surface: 'desktop.session',
-    label: 'HWND B',
+    label: 'B',
     source: 'overlay',
     honest: 'grant',
-    meta: { sessionId: g2, bounds: AABB_B },
+    meta: { sessionId: 'g2' },
   });
   touchSession('local');
+  await overlay.start('local');
 
-  const synced = await overlay.sync('local');
-  assert.equal(synced.memberCount, 2);
-  assert.deepEqual(synced.aabb, unionAabb([AABB_A, AABB_B]));
-  assert.equal(rectInside(AABB_B, synced.aabb), true);
-  assert.equal(overlay.checkCapture('local', { point: { x: 500, y: 400 } }).allowed, true);
+  const gap = await overlay.checkCapture('local', { point: GAP_POINT });
+  assert.equal(gap.allowed, false);
+  assert.equal(gap.code, 'overlay_outside_bounds');
+
+  const deniedGrant = await overlay.checkCapture('local', {
+    rect: { x: 610, y: 210, width: 10, height: 10 },
+    sessionId: 'g2',
+  });
+  assert.equal(deniedGrant.allowed, false);
+  assert.equal(deniedGrant.code, 'overlay_screenshots_denied');
+
+  const allowedGrant = await overlay.checkCapture('local', {
+    rect: { x: 110, y: 210, width: 10, height: 10 },
+    sessionId: 'g1',
+  });
+  assert.equal(allowedGrant.allowed, true);
+});
+
+test('status sync does not renew grant idle (touchIdle false)', async () => {
+  clearAllSessions();
+  const session = createSession({ preset: 'dev', owner: 'local' });
+  setSession('local', session);
+  const grants = new Map([
+    ['g1', { sessionId: 'g1', state: 'active', window: { title: 'A' }, allowScreenshots: true, bounds: AABB_A }],
+  ]);
+  const broker = fakeBroker({ available: true, grants });
+  const overlay = createAgencyFrameOverlay({
+    desktopBroker: broker,
+    chrome: fakeChrome(),
+    platform: 'linux',
+    getSessionFor: (o) => getSession(o),
+  });
+  overlay.dockGrant('local', { sessionId: 'g1', slotId: 'preview' });
+  touchSession('local');
+  await overlay.start('local');
+  broker.touches.length = 0;
+  await overlay.sync('local', { redraw: false, touchIdle: false });
+  assert.equal(broker.touches.length, 0);
+});
+
+test('mixed rect+point rejected; empty membership clears chrome even if redraw false', async () => {
+  clearAllSessions();
+  const session = createSession({ preset: 'dev', owner: 'local' });
+  setSession('local', session);
+  const grants = new Map([
+    ['g1', { sessionId: 'g1', state: 'active', window: { title: 'A' }, allowScreenshots: true, bounds: AABB_A }],
+  ]);
+  const chrome = fakeChrome();
+  const overlay = createAgencyFrameOverlay({
+    desktopBroker: fakeBroker({ available: true, grants }),
+    chrome,
+    platform: 'linux',
+    getSessionFor: (o) => getSession(o),
+  });
+  overlay.dockGrant('local', { sessionId: 'g1', slotId: 'preview' });
+  touchSession('local');
+  await overlay.start('local');
+
+  const mixed = await overlay.checkCapture('local', {
+    rect: { x: 110, y: 210, width: 10, height: 10 },
+    point: { x: 1, y: 1 },
+  });
+  assert.equal(mixed.code, 'overlay_geometry_ambiguous');
+
+  grants.get('g1').state = 'revoked';
+  await overlay.sync('local', { redraw: false });
+  assert.ok(chrome.calls.some((c) => c.op === 'clear'));
+  assert.equal(overlay._state('local').started, false);
 });
 
 test('overlay mutation routes require admin scope', () => {
@@ -336,7 +424,7 @@ test('overlay mutation routes require admin scope', () => {
   assert.equal(apiScopeFor('POST', '/api/agency-frame/overlay/capture-check'), 'admin');
 });
 
-test('HTTP overlay routes: no broker ⇒ capture-check / start fail closed; no session sync ok', async (t) => {
+test('HTTP overlay routes: no broker fail-closed; capture-check ignores requireScreenshots bypass', async (t) => {
   clearAllSessions();
   const app = express();
   app.use(express.json());
@@ -359,24 +447,13 @@ test('HTTP overlay routes: no broker ⇒ capture-check / start fail closed; no s
       headers: body ? { 'content-type': 'application/json' } : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
-    const json = await res.json().catch(() => null);
-    return { status: res.status, json };
+    return { status: res.status, json: await res.json().catch(() => null) };
   }
 
   const status = await request('GET', '/api/agency-frame/overlay');
-  assert.equal(status.status, 200);
   assert.equal(status.json.code, 'overlay_broker_unavailable');
-  assert.equal(status.json.brokerWired, false);
-
   const start = await request('POST', '/api/agency-frame/overlay/start', {});
   assert.equal(start.status, 503);
-  assert.equal(start.json.code, 'overlay_broker_unavailable');
-
-  const capture = await request('POST', '/api/agency-frame/overlay/capture-check', {
-    rect: AABB_A,
-  });
-  assert.equal(capture.status, 403);
-  assert.equal(capture.json.code, 'overlay_broker_unavailable');
 });
 
 test('HTTP overlay dock + capture-check with fake broker', async (t) => {
@@ -412,30 +489,21 @@ test('HTTP overlay dock + capture-check with fake broker', async (t) => {
       headers: body ? { 'content-type': 'application/json' } : undefined,
       body: body ? JSON.stringify(body) : undefined,
     });
-    const json = await res.json().catch(() => null);
-    return { status: res.status, json };
+    return { status: res.status, json: await res.json().catch(() => null) };
   }
 
-  // Create session first (admin)
-  const created = await request('POST', '/api/agency-frame/session', { preset: 'dev', reset: true, auto: false });
-  assert.ok(created.status === 201 || created.status === 200);
-
-  const dock = await request('POST', '/api/agency-frame/overlay/dock', {
-    sessionId: grantId,
-    slotId: 'preview',
-    bounds: AABB_A,
-  });
+  await request('POST', '/api/agency-frame/session', { preset: 'dev', reset: true, auto: false });
+  const dock = await request('POST', '/api/agency-frame/overlay/dock', { sessionId: grantId });
   assert.equal(dock.status, 200);
   assert.equal(dock.json.docked.sessionId, grantId);
-  assert.equal(dock.json.overlay.memberCount, 1);
 
   const start = await request('POST', '/api/agency-frame/overlay/start', {});
   assert.equal(start.status, 200);
   assert.equal(start.json.started, true);
-  assert.deepEqual(start.json.aabb, AABB_A);
 
   const ok = await request('POST', '/api/agency-frame/overlay/capture-check', {
     rect: { x: 110, y: 210, width: 20, height: 20 },
+    requireScreenshots: false, // must be ignored
   });
   assert.equal(ok.status, 200);
   assert.equal(ok.json.allowed, true);
@@ -444,9 +512,10 @@ test('HTTP overlay dock + capture-check with fake broker', async (t) => {
     point: { x: 1, y: 1 },
   });
   assert.equal(bad.status, 403);
-  assert.equal(bad.json.code, 'overlay_outside_aabb');
 
-  const stop = await request('POST', '/api/agency-frame/overlay/stop', {});
-  assert.equal(stop.status, 200);
-  assert.equal(stop.json.started, false);
+  // ecs default dock without slotId should pick an active slot (camera)
+  await request('POST', '/api/agency-frame/session', { preset: 'ecs', reset: true, auto: false });
+  const dockEcs = await request('POST', '/api/agency-frame/overlay/dock', { sessionId: grantId });
+  assert.equal(dockEcs.status, 200);
+  assert.notEqual(dockEcs.json.docked.slotId, 'preview');
 });

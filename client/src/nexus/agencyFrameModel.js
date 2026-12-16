@@ -60,8 +60,11 @@ export const DOCKABLE_SURFACES = Object.freeze([
   { surface: 'cast', label: 'Cast ECS props', slotHint: 'ecs', honest: 'bound' },
   { surface: 'streaming.identity', label: 'Streaming DNA identity', slotHint: 'dna', honest: 'bound' },
   { surface: 'carbon.status', label: 'Carbon DNA catalog', slotHint: 'dna', honest: 'catalog' },
-  { surface: 'desktop.session', label: 'Desktop grant (HWND)', slotHint: 'preview', honest: 'grant' },
+  { surface: 'desktop.session', label: 'Desktop grant (HWND) — OS overlay dock', slotHint: 'preview', honest: 'grant' },
 ]);
+
+/** Honest client copy: P1 OS overlay is Windows-first; non-Windows chrome is a no-op. */
+export const OVERLAY_PLATFORM_NOTE = 'OS hollow-rim overlay is Windows-first. On Linux/macOS the rim chrome is a no-op; docked HWND membership and capture bounds still apply when the desktop broker is available.';
 
 export function formatFrameClock(date = new Date(), timeZone = undefined) {
   const d = date instanceof Date ? date : new Date(date);

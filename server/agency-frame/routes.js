@@ -254,8 +254,9 @@ export function installAgencyFrameRoutes(app, deps = {}) {
   // ── P1 OS overlay ──────────────────────────────────────────────────────────
   app.get('/api/agency-frame/overlay', route(async (req, res) => {
     const owner = principalKey(req);
-    // Read-only status; sync membership without forcing chrome start.
-    const status = await overlay.sync(owner, { redraw: false });
+    // Read-only status: sync membership without renewing grant idle expiry.
+    // Still clears chrome when membership becomes empty (even with redraw:false).
+    const status = await overlay.sync(owner, { redraw: false, touchIdle: false });
     res.json(status);
   }));
 
@@ -274,7 +275,8 @@ export function installAgencyFrameRoutes(app, deps = {}) {
 
   app.post('/api/agency-frame/overlay/sync', route(async (req, res) => {
     const redraw = req.body?.redraw !== false;
-    res.json(await overlay.sync(principalKey(req), { redraw }));
+    // Resume-via-sync restores chrome when desiredStarted was set by a prior start.
+    res.json(await overlay.sync(principalKey(req), { redraw, touchIdle: true }));
   }));
 
   app.post('/api/agency-frame/overlay/dock', route(async (req, res) => {
@@ -283,12 +285,12 @@ export function installAgencyFrameRoutes(app, deps = {}) {
     try {
       const docked = overlay.dockGrant(owner, {
         sessionId: body.sessionId,
-        slotId: body.slotId || 'preview',
+        slotId: body.slotId, // default chosen from active preset slots
         label: body.label,
-        bounds: body.bounds,
+        // caller bounds ignored — broker is source of truth
       });
       touchSession(owner);
-      const status = await overlay.sync(owner, { redraw: true });
+      const status = await overlay.sync(owner, { redraw: true, touchIdle: true });
       res.json({ docked, overlay: status, session: publicSession(getSession(owner)) });
     } catch (e) {
       res.status(e.status || 400).json({ error: e.message, code: e.code || 'overlay_error' });
@@ -299,9 +301,9 @@ export function installAgencyFrameRoutes(app, deps = {}) {
     const owner = principalKey(req);
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
     try {
-      const undocked = overlay.undockGrant(owner, { slotId: body.slotId || 'preview' });
+      const undocked = overlay.undockGrant(owner, { slotId: body.slotId });
       touchSession(owner);
-      const status = await overlay.sync(owner, { redraw: true });
+      const status = await overlay.sync(owner, { redraw: true, touchIdle: true });
       res.json({ undocked, overlay: status, session: publicSession(getSession(owner)) });
     } catch (e) {
       res.status(e.status || 400).json({ error: e.message, code: e.code || 'overlay_error' });
@@ -310,10 +312,11 @@ export function installAgencyFrameRoutes(app, deps = {}) {
 
   app.post('/api/agency-frame/overlay/capture-check', route(async (req, res) => {
     const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
-    const decision = overlay.checkCapture(principalKey(req), {
+    // Screenshot permission is always enforced — callers cannot disable it.
+    const decision = await overlay.checkCapture(principalKey(req), {
       rect: body.rect,
       point: body.point,
-      requireScreenshots: body.requireScreenshots !== false,
+      sessionId: typeof body.sessionId === 'string' ? body.sessionId : undefined,
     });
     res.status(decision.allowed ? 200 : 403).json(decision);
   }));
