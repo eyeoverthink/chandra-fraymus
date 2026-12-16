@@ -1,8 +1,8 @@
 # App-builder real-model bench
 
-**As of:** 2026-12-07 (America/Los_Angeles)
+**As of:** 2026-12-16 (America/Los_Angeles)
 
-The hidden-acceptance app-builder bench grades whether a **real** local/pool model can turn a short Node ESM spec into a multi-file app whose behaviour matches tests the model never sees. Product status tracked this at **0/5** on `qwen3:14b` before the reliability pass (stronger plan/milestone prompts, ESM `package.json` seed, write-protocol hints, glossary pin for `app.propose`).
+The hidden-acceptance app-builder bench grades whether a **real** local/pool model can turn a short Node ESM spec into a multi-file app whose behaviour matches tests the model never sees. Product status previously tracked this at **0/5** on `qwen3:14b` (historical gauntlet) before the reliability pass. On 2026-12-16 the in-repo fixture harness (`test/fixtures/app-bench`, 3 specs) was re-scored live on **Node 25.9.0** + local Ollama **`qwen2.5-coder:1.5b`** after empty-milestone / route-rewrite fixes: **1/3** hidden acceptance (hello-api pass; invoice-payments 0/10; team-board 4/10 individual tests, still fail as a row). Hidden acceptance was not weakened.
 
 ## What CI measures without a GPU
 

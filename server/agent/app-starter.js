@@ -117,7 +117,41 @@ import { createApp } from './${path.posix.relative('src', entry)}';
 const port = Number(process.env.PORT) || 3000;
 createApp().listen(port, () => console.log(\`listening on http://localhost:\${port}\`));
 `;
-const httpTest = entry => `// Example test written by the app builder. Tests run with "node --test" (node:test, not jest).
+/**
+ * HTTP routes named in the SPEC (e.g. `GET /health`, `POST /api/items`). Used so the starter's own tests fail until
+ * the model implements those routes (live bench: a 404-only starter test "passed" while hidden acceptance needed /health).
+ */
+export function httpRoutesFromSpec(spec, { max = 3 } = {}) {
+  const seen = new Set(), out = [];
+  for (const m of String(spec ?? '').matchAll(/\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*)/gi)) {
+    const method = m[1].toUpperCase(), pathName = m[2].replace(/[.,;:)\]}'"]+$/, '');
+    if (!pathName || pathName === '/') continue;
+    const key = `${method} ${pathName}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ method, path: pathName });
+    if (out.length >= max) break;
+  }
+  return out;
+}
+const httpTest = (entry, routes = []) => {
+  const routeTests = routes.map(({ method, path: routePath }) => {
+    const name = `${method} ${routePath} is implemented (starter expects a non-404; edit src/app.js)`;
+    if (method === 'GET' && /\/health$/i.test(routePath)) {
+      return `
+test('${name}', async () => {
+  const res = await fetch(\`\${base}${routePath}\`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), { ok: true });
+});`;
+    }
+    return `
+test('${name}', async () => {
+  const res = await fetch(\`\${base}${routePath}\`, { method: '${method}' });
+  assert.notEqual(res.status, 404, 'implement ${method} ${routePath} in createApp()');
+});`;
+  }).join('\n');
+  return `// Example test written by the app builder. Tests run with "node --test" (node:test, not jest).
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createApp } from '../${entry}';
@@ -132,7 +166,8 @@ test('an unknown route is 404 with a JSON error', async () => {
   assert.equal(res.status, 404);
   assert.ok((await res.json()).error);
 });
-`;
+${routeTests}`;
+};
 const libraryTest = entry => `// Example test written by the app builder. Tests run with "node --test" (node:test, not jest).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -181,7 +216,7 @@ export function starterFiles(request, { name } = {}) {
   else {
     files[entry] = kind === 'express' ? EXPRESS_APP : NODE_HTTP_APP;
     if (entry !== 'src/server.js') files['src/server.js'] = serverScript(entry);
-    files['test/app.test.js'] = httpTest(entry);
+    files['test/app.test.js'] = httpTest(entry, httpRoutesFromSpec(request?.spec));
   }
   return { kind, entry, files };
 }
@@ -628,7 +663,7 @@ export function fixPromptCap({ configured = null, ctx = null, env = process.env 
   if (Number.isFinite(window) && window > 0) cap = Math.min(cap, Math.floor(window * 2.5 * 0.4));
   return Math.max(MIN_PROMPT_CHARS, Math.floor(cap));
 }
-export const REWRITE_SYSTEM = 'You rewrite ONE source file of a small Node.js app. Reply with ONLY the complete new content of that file inside one fenced code block (```js ... ``` or ```json ... ```). No explanation before or after. Keep everything that already works; write complete code with no placeholders or "..." elisions.';
+export const REWRITE_SYSTEM = 'You rewrite ONE source file of a small Node.js app. Reply with ONLY the complete new content of that file inside one fenced code block (```js ... ``` or ```json ... ```). No explanation before or after. Keep everything that already works; write complete executable code with no placeholders, TODO comments, or "..." elisions. When WHY lists REQUIRED CODE, that code must appear as real statements in the file (not comments).';
 /**
  * The builder's whole-file rewrite step (no tools): one model reply with the complete new file. Used when the previous
  * attempt left a file that does not parse (restored before this) or a workspace.replace on it failed, and the file is
