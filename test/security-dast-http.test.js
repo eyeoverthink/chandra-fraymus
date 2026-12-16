@@ -89,6 +89,7 @@ const dast = { runner: createFakeDastRunner({ app: goodApp }), codeHashNow: null
 const web = express();
 web.use(globalRateLimiter());   // as in server/runtime.js: the global limiter runs before every route
 web.use(express.json());
+// codeql[js/missing-rate-limiting]: loopback test harness only; globalRateLimiter() is mounted above (CodeQL does not model it). Production mounts the same limiter in server/runtime.js.
 web.use('/api', requireScopedApiAuth());
 installAccessRoutes(web);
 installSecurityRoutes(web, { dast });
