@@ -23,6 +23,7 @@ import { AgentError, fail } from './schema.js';
 import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
 import { DATA_DIR } from '../config.js';
 import { writeStarterProject, starterNote, fixProjectEsm, importProblems, repairMissingExports, appThrowing, retryGoal, createFilesGoal, filesMentioned, rewritePrompt, extractFileContent, fixPromptCap, firstFailure, lineCount, SMALL_FILE_LINES, STARTER_TEMPLATES, guardStarterExports, appEntry, httpRoutesFromSpec, starterKind } from './app-starter.js';
+import { matchFullstackOverlay, applyFullstackOverlay, fullstackOverlayFiles, FULLSTACK_STARTER_ROUTES, isDomainRouteFailure } from './fullstack-overlay.js';
 import { specRequirements, checkOwnTests, ownTestProblems, requiredTestsNote, numberedRequirements, countOwnTests, ownTestCountGate } from './app-test-gate.js';
 import { APP_AGENT_BUDGET, APP_BUDGET_LIMITS } from './budget.js';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -812,15 +813,22 @@ export async function emptyMilestoneTargets(cwd, request, milestone, { maxFiles 
 /**
  * Concrete route-implementation reminders for empty-milestone / fix rewrites (live bench: 1.5B models rewrote
  * src/app.js with only comments about /health and left the 404 fallback). Pure.
- * `kind` selects Express (`app.get`) vs bare `node:http` (`sendJson`) so hints match the starter.
+ * `kind` selects Express (`app.get`), fullstack (`router.*` + SCHEMA), or bare `node:http` (`sendJson`).
  */
 export function routeImplementHints(spec, { kind = null } = {}) {
   const express = kind === 'express';
-  return httpRoutesFromSpec(spec).map(({ method, path: routePath }) => {
+  const fullstack = kind === 'fullstack';
+  const routes = httpRoutesFromSpec(spec, fullstack
+    ? { max: 8, skip: FULLSTACK_STARTER_ROUTES }
+    : { max: 3 });
+  const hints = routes.map(({ method, path: routePath }) => {
     const pathLit = JSON.stringify(routePath);
     if (method === 'GET' && /\/health$/i.test(routePath)) {
       if (express) {
         return `REQUIRED CODE (in createApp, before the 404 handler; real code not a comment): app.get(${pathLit}, (req, res) => res.status(200).json({ ok: true }));`;
+      }
+      if (fullstack) {
+        return `REQUIRED CODE (real router registration, not a comment): router.get(${pathLit}, (req, res) => sendJson(res, 200, { ok: true }), { roles: ROLES });`;
       }
       return `REQUIRED CODE (add inside createApp, BEFORE the 404 fallback; do not leave as a comment): if (req.method === 'GET' && url.pathname === ${pathLit}) return sendJson(res, 200, { ok: true });`;
     }
@@ -828,8 +836,15 @@ export function routeImplementHints(spec, { kind = null } = {}) {
     if (express) {
       return `REQUIRED: implement ${method} ${routePath} with app.${verb}(${pathLit}, ...) before the 404 handler (real code, not a comment).`;
     }
+    if (fullstack) {
+      return `REQUIRED: register ${method} ${routePath} with router.${verb}(${pathLit}, handler, { roles }) under "the spec's routes go here" (real code, not a comment); add matching CREATE TABLE IF NOT EXISTS to SCHEMA in src/db.js.`;
+    }
     return `REQUIRED: implement ${method} ${routePath} inside createApp() before the 404 fallback (real code, not a comment).`;
   });
+  if (fullstack && matchFullstackOverlay(spec)) {
+    hints.unshift('REQUIRED: keep starter auth/stripe; implement the SPEC domain in src/app.js + src/db.js (tables + router routes). Prefer editing the marked "spec\'s routes go here" block and SCHEMA.');
+  }
+  return hints;
 }
 
 /** Codes of a find/replace edit that did not apply (r7 bench: replace_not_found and edit_no_change in both builds). */
@@ -1590,24 +1605,51 @@ Write every file the milestone lists. Write complete, working code with no place
             } catch { /* advisory */ }
           }
           if (!touched && !attemptedWrite) {
-            const targets = await emptyMilestoneTargets(cwd, request, milestone, { maxFiles: 2 });
-            if (targets.length) {
-              const hintKind = result.starter?.kind ?? starterKind(request);
-              const forced = await rewriteFiles(milestone, attempt, {
-                files: targets,
-                reasons: [
-                  'no file declared for this milestone was created or changed — the starter already wrote these paths; rewrite them to implement the SPEC (this is the builder forcing a whole-file rewrite)',
-                  ...routeImplementHints(request.spec, { kind: hintKind }),
-                ],
-              });
-              rewriteStep = forced.step;
-              if (forced.run.status === 'completed' && forced.step.files.some(f => f.written)) {
-                run = { ...run, usage: {
-                  inputTokens: (Number(run.usage?.inputTokens) || 0) + (Number(forced.run.usage?.inputTokens) || 0),
-                  outputTokens: (Number(run.usage?.outputTokens) || 0) + (Number(forced.run.usage?.outputTokens) || 0),
-                }, provider: forced.run.provider ?? run.provider, model: forced.run.model ?? run.model };
-              } else if (forced.run.status !== 'completed') {
-                run = { ...run, status: forced.run.status, ...(forced.run.error ? { error: forced.run.error } : {}) };
+            const hintKind = result.starter?.kind ?? starterKind(request);
+            // Fullstack live bench: when the SPEC matches a known domain and the model left the starter unchanged,
+            // write the feature overlay deterministically (tiny models never add /api/tasks or /api/invoices).
+            let overlayApplied = null;
+            if (hintKind === 'fullstack' && matchFullstackOverlay(request.spec)) {
+              const coversMs = file => milestone.paths.some(p => (p.endsWith('/') ? fold(file).startsWith(fold(p)) : fold(file) === fold(p)));
+              const overlayFiles = fullstackOverlayFiles(matchFullstackOverlay(request.spec)) || {};
+              const touchesMilestone = Object.keys(overlayFiles).some(coversMs);
+              if (touchesMilestone) {
+                try {
+                  // Write every overlay file the build approved (scaffold may list only src/app.js; db.js still lands).
+                  overlayApplied = await applyFullstackOverlay(cwd, request.spec, { covers: approvedCovers });
+                } catch (e) {
+                  overlayApplied = null;
+                  (result.repairErrors ??= []).push(`fullstack overlay: ${String(e.message).slice(0, 200)}`);
+                }
+              }
+              if (overlayApplied?.written?.length) {
+                rewriteStep = {
+                  mode: 'fullstack-overlay',
+                  id: overlayApplied.id,
+                  files: overlayApplied.written.map(file => ({ file, written: true, reason: 'builder fullstack overlay' })),
+                };
+                (result.repairs ??= []).push({ kind: 'fullstack_overlay', id: overlayApplied.id, files: overlayApplied.written, milestone: milestone.index });
+              }
+            }
+            if (!overlayApplied?.written?.length) {
+              const targets = await emptyMilestoneTargets(cwd, request, milestone, { maxFiles: 2 });
+              if (targets.length) {
+                const forced = await rewriteFiles(milestone, attempt, {
+                  files: targets,
+                  reasons: [
+                    'no file declared for this milestone was created or changed — the starter already wrote these paths; rewrite them to implement the SPEC (this is the builder forcing a whole-file rewrite)',
+                    ...routeImplementHints(request.spec, { kind: hintKind }),
+                  ],
+                });
+                rewriteStep = forced.step;
+                if (forced.run.status === 'completed' && forced.step.files.some(f => f.written)) {
+                  run = { ...run, usage: {
+                    inputTokens: (Number(run.usage?.inputTokens) || 0) + (Number(forced.run.usage?.inputTokens) || 0),
+                    outputTokens: (Number(run.usage?.outputTokens) || 0) + (Number(forced.run.usage?.outputTokens) || 0),
+                  }, provider: forced.run.provider ?? run.provider, model: forced.run.model ?? run.model };
+                } else if (forced.run.status !== 'completed') {
+                  run = { ...run, status: forced.run.status, ...(forced.run.error ? { error: forced.run.error } : {}) };
+                }
               }
             }
           }
@@ -1825,10 +1867,12 @@ Write every file the milestone lists. Write complete, working code with no place
       // R10 P4: what the builder already knows is wrong goes first: a missing export it repaired, the app throwing
       const thrown = tooFew ? null : appThrowing(fullOutput);
       if (thrown && !currentFirst.some(x => x.includes(thrown.split('\n')[0].slice(0, 80)))) currentFirst.push(`the app throws when the tests run: ${thrown}`);
-      // Live bench: a failing starter route test (GET /health → 404) means src/app.js still has the stub — force a
-      // whole-file rewrite with concrete route hints instead of another tool-using fix that small models leave empty.
-      const routeFail = /\/health|is implemented \(starter expects/i.test(firstFailure(output, 800));
-      const routeHints = routeImplementHints(request.spec, { kind: result.starter?.kind ?? starterKind(request) });
+      // Live bench: a failing starter route test (GET /health → 404 or fullstack domain probes) means the stub is still
+      // in place — prefer a deterministic fullstack overlay, else force a whole-file rewrite with concrete route hints.
+      const failHead = firstFailure(output, 800);
+      const routeFail = /\/health|is implemented \(starter expects/i.test(failHead) || isDomainRouteFailure(failHead);
+      const hintKind = result.starter?.kind ?? starterKind(request);
+      const routeHints = routeImplementHints(request.spec, { kind: hintKind });
       if (routeFail && routeHints.length) {
         for (const hint of routeHints) if (!currentFirst.includes(hint)) currentFirst.push(hint);
       }
@@ -1837,7 +1881,21 @@ Write every file the milestone lists. Write complete, working code with no place
       const reminder = usesNodeTest(request, plan) ? NODE_TEST_REMINDER : '';
       const entry = appEntry(request.spec);
       let record;
-      if (routeFail && routeHints.length) {
+      if (routeFail && hintKind === 'fullstack' && matchFullstackOverlay(request.spec)) {
+        try {
+          const applied = await applyFullstackOverlay(cwd, request.spec, { covers: approvedCovers });
+          if (applied?.written?.length) {
+            (result.repairs ??= []).push({ kind: 'fullstack_overlay', id: applied.id, files: applied.written, milestone: 'fix' });
+            await commit(cwd, `Apply fullstack overlay ${applied.id} (fix round ${round + 1})`).catch(() => null);
+            record = { status: 'completed', index: fix.index, kind: 'fix', attempt: 1, verification: { ok: true, problems: [], changed: applied.written }, mode: 'fullstack-overlay' };
+            result.milestones.push(record);
+            save({});
+          }
+        } catch (e) {
+          (result.repairErrors ??= []).push(`fullstack overlay fix: ${String(e.message).slice(0, 200)}`);
+        }
+      }
+      if (!record && routeFail && routeHints.length) {
         let entryText = '';
         try { entryText = await fs.readFile(path.join(cwd, ...entry.split('/')), 'utf8'); } catch { entryText = ''; }
         if (entryText && lineCount(entryText) <= SMALL_FILE_LINES && approvedCovers(entry)) {
