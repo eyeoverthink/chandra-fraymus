@@ -20,6 +20,10 @@ import { scanRepo } from '../server/security/scan.js';
 import * as F from '../server/security/findings.js';
 import * as H from '../server/security/hipaa.js';
 import { cardSummary, hipaaStatusMeta } from '../client/src/panels/securityFindings.js';
+// round 29 (ruling 1): a Google sign-off counts only for an account the owner bound to a named person
+const prevSigners29 = process.env.GOOGLE_OIDC_SIGNERS;
+process.env.GOOGLE_OIDC_SIGNERS = 'g-carol=Bound Person g-carol';
+after(() => { if (prevSigners29 === undefined) delete process.env.GOOGLE_OIDC_SIGNERS; else process.env.GOOGLE_OIDC_SIGNERS = prevSigners29; });
 
 const SCRATCH = mkdtempSync(join(tmpdir(), 'sec-r19-'));
 after(() => rmSync(SCRATCH, { recursive: true, force: true }));
@@ -94,7 +98,9 @@ test('r19 F1 store: a wrong-context wrapper keeps the SQLi counted; a sanitizer 
   F.setFindingStatus(g.fingerprint, { status: 'fixed', note: 'the id is cast with Number() before it reaches the query' }, { by: 'alice' });
   assert.equal(F.findingsSummary({ root }).openBySeverity.high, high0, 'one admin is not enough');
   F.setFindingStatus(g.fingerprint, { status: 'fixed', note: 'reviewed: Number() makes the value numeric, no quotes possible' }, { by: 'bob' });
-  assert.equal(F.findingsSummary({ root }).openBySeverity.high, high0 - 1, 'a different named admin confirms');
+  assert.equal(F.findingsSummary({ root }).openBySeverity.high, high0, 'round 28: a second admin of this install is the same administrator lineage');
+  F.setFindingStatus(g.fingerprint, { status: 'fixed', note: 'reviewed: Number() makes the value numeric, no quotes possible' }, { by: 'carol', google: { sub: 'g-carol', email: 'carol@clinic.example' }, googleNonce: F.issueSignoffNonce(F.statusBinding(g.fingerprint, 'fixed')).nonce });
+  assert.equal(F.findingsSummary({ root }).openBySeverity.high, high0 - 1, 'an independent (Google-verified) person confirms');
 });
 
 // ── F2: coverage-honest HIPAA map and headline ──────────────────────────────────────────────────────────────────────

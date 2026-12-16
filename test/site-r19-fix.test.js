@@ -236,9 +236,15 @@ test('the Seoul pages: "Meridian 의원이 … 동의합니다" in the consent l
 // ── 4. scale: 60 clinics across Germany and Austria ─────────────────────────────────────────────────────────────────
 test('rhein (60 clinics, DE + AT): brief to built site in under 60 s, under 3 MB, one shared drawing per few clinics', async () => {
   const { ms, out } = await build('rhein');
-  const bytes = filesIn(out).reduce((a, f) => a + statSync(f).size, 0);
+  // round 23: the site holds a page per clinic and language now; the budget stays 3 MB for the rest, and each location
+  // page stays small (shared stylesheet, no images)
+  const isLoc = f => f.endsWith('.html') && /^<!doctype html>\s*<html[^>]*\sdata-location[\s=>]/i.test(readFileSync(f, 'utf8').slice(0, 400));
+  const files = filesIn(out), locs = files.filter(isLoc);
+  const bytes = files.filter(f => !locs.includes(f)).reduce((a, f) => a + statSync(f).size, 0);
   assert.ok(ms <= 60000, `took ${ms} ms`);
   assert.ok(bytes < 3 * 1024 * 1024, `${Math.round(bytes / 1024)} KB`);
+  assert.equal(locs.length, 60 * built.rhein.spec.locales.length);
+  for (const f of locs) assert.ok(statSync(f).size < 24 * 1024, `${f}: ${statSync(f).size} bytes`);
   const imgs = new Set(built.rhein.spec.pages.flatMap(p => p.sections).filter(s => s.type === 'clinicFinder').flatMap(s => s.items.map(c => c.image.src)));
   assert.ok(imgs.size <= 12, `${imgs.size} distinct clinic drawings`);
   // each clinic keeps its own alt text

@@ -23,12 +23,14 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, r
 import { extname, join, relative, resolve, isAbsolute } from 'node:path';
 import { db } from '../db.js';
 import { DATA_DIR } from '../config.js';
-import { buildSite, cellText, DEFAULT_SECTION_ID, defaultClinicSpec, eachLocalised, emergencyCheckOf, englishForNowOf, FIELD_LABELS, formTargets, hiddenLocalesOf, isUntranslated, ownerProblems, placeholderImages, runQualityGate, SECTION_TYPES, UI_STRINGS, uiTable } from '../media/site-builder.js';
+import { buildSite, cellText, crossGroupPlaceholders, DEFAULT_SECTION_ID, defaultClinicSpec, eachLocalised, emergencyCheckOf, englishForNowOf, FIELD_LABELS, formTargets, groupedSampleWords, hiddenLocalesOf, isUntranslated, ownerProblems, placeholderImages, REVIEW_NOTES, runQualityGate, SECTION_TYPES, UI_STRINGS, uiTable } from '../media/site-builder.js';
 import { BUILDER_WRITTEN_LOCALES } from '../media/site-ui-strings.js';
 import { bidiControlIn, bidiFields, bidiMessage, codePointOf } from '../media/bidi.js';
 import { isPlaceholderHost, placeholderHostsIn, publicUrlPlain, publicUrlProblem, siteUrlNormal, siteUrlPlain } from '../media/public-url.js';
 import { foldDigits } from '../media/digits.js';
-import { parseCsv, parseXliff, toCsv, toXliff, TranslationFileError } from './translations.js';
+import { aliasProblems, ALIASES_MAX, PLACE_NAME_MAX, placeNameProblems } from '../media/city-names.js';
+import { parseCsv, parseCsvTable, parseXliff, toCsv, toCsvTable, toXliff, TranslationFileError } from './translations.js';
+import { hoursText, parseHoursText } from './hours.js';
 import { withSitesSandbox } from '../sites-sandbox.js';
 import { validateImage } from '../image-validation.js';
 import { KEYS_DIR, sealSecret, unsealSecret, writeSecretFile } from '../key-store.js';
@@ -172,7 +174,7 @@ function reviewList(slug) {
     if (typeof node.text === 'string' && node.needsTranslation === true) return out.push({ ...where, path, kind: 'translate', from: node.from || null, text: node.text.slice(0, 300) });
     if (typeof node.text === 'string' && node.needsReview === true) return out.push({ ...where, path, kind: 'review' });
     const f = placeholderFields(node);
-    if (f.length) out.push({ ...where, path, kind: 'placeholder', fields: f, label: first(node.title) || first(node.name) || first(node.q) || node.id || '' });
+    if (f.length) out.push({ ...where, path, kind: 'placeholder', fields: f, label: first(node.title) || first(node.name) || first(node.q) || node.id || '', ...(typeof node.reviewNote === 'string' ? { note: node.reviewNote } : {}) });
     for (const [k, v] of Object.entries(node)) if (k !== 'ui' && v && typeof v === 'object') walk(v, path ? `${path}.${k}` : k, where);
   };
   for (const c of COLLECTIONS) for (const it of items(slug, c)) walk(it.data, '', { collection: c, id: it.id });
@@ -219,12 +221,42 @@ function reviewList(slug) {
     out.push({ collection: 'site', id: slug, path: `language.${l}`, kind: 'language', locale: l, englishForNow: true, blocking: false,
       message: `${langEn(l)} is published in English for now (your choice${rec.by ? `, recorded by ${rec.by}` : ''}${rec.at ? ` on ${new Date(rec.at).toISOString().slice(0, 10)}` : ''}). Those pages stay out of the language menu until every text is translated.` });
   }
+  // round 23: a language with many texts still to translate is one line, not one per text (R23: Nigeria's first list
+  // had 1,379 lines, 681 starter phrases × 2 languages). The language line (translation file, or "Publish in English
+  // for now") carries how many and a sample of them, each with its place, so one can still be typed in the editor.
+  const lineLocale = r => String(r.locale || /\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)$/.exec(r.path || '')?.[1] || '').toLowerCase();
+  const toFold = new Map();
+  for (const r of out) if (r.kind === 'translate') { const l = lineLocale(r); if (!toFold.has(l)) toFold.set(l, []); toFold.get(l).push(r); }
+  const folded = new Set();
+  for (const [l, rs] of toFold) {
+    const line = rs.length > TRANSLATE_LINES_MAX && out.find(r => r.kind === 'language' && String(r.locale).toLowerCase() === l);
+    if (!line) continue;
+    line.texts = rs.slice(0, 50).map(r => ({ collection: r.collection, id: r.id, path: r.path, text: r.text, from: r.from }));
+    line.textCount = rs.length;
+    folded.add(l);
+  }
+  if (folded.size) out.splice(0, out.length, ...out.filter(r => !((r.kind === 'translate' || r.kind === 'ui') && folded.has(lineLocale(r)))));
   // photos first: while the site still shows generated placeholder art, "add real photos" heads the list (it changes
   // the look more than anything else on it); it names where the placeholders are. Not a publish blocker.
   const pics = placeholderImages(spec);
-  if (pics.placeholders) { const label = pics.onlyPlaceholders ? `Add real photos: all ${pics.placeholders} pictures are placeholder art` : `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art`; out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label, message: `${label}. Upload them in the Images tab and pick them for each section.` }); }
+  if (pics.placeholders) { const n = photosNotice(pics); out.unshift({ collection: 'site', id: slug, path: 'images', kind: 'photos', blocking: false, placeholders: pics.placeholders, real: pics.real, onlyPlaceholders: pics.onlyPlaceholders, where: pics.where.slice(0, 20), label: n.label, message: n.message }); }
   for (const r of out) r.action = reviewAction(r);
   return out;
+}
+
+/**
+ * Round 24: what the owner reads about the pictures (the Review line, and the publish result). Placeholder art is
+ * decoration on a live page (alt="", no link-preview picture), so publishing with it is allowed, knowingly: the line
+ * says plainly that the site has no real photos yet. null when every picture is a real photo.
+ */
+export function photosNotice(pics) {
+  if (!pics?.placeholders) return null;
+  if (pics.onlyPlaceholders) {
+    const label = `Your site has no real photos yet: all ${pics.placeholders} pictures are drawn placeholder art`;
+    return { onlyPlaceholders: true, placeholders: pics.placeholders, label, message: `${label}. You can publish it like this: the drawings stay as decoration, screen readers skip them and shared links show no picture. Or upload your own photos in the Images tab first and pick them for each section.` };
+  }
+  const label = `Add real photos: ${pics.placeholders} of ${pics.total} pictures are still placeholder art`;
+  return { onlyPlaceholders: false, placeholders: pics.placeholders, label, message: `${label}. Upload them in the Images tab and pick them for each section. Until then those drawings stay as decoration (screen readers skip them).` };
 }
 
 /** Round 22 ruling: where each CMS document writes host as a web or email address: [{ collection, id, path }]. */
@@ -255,7 +287,12 @@ export function problemAction(p) {
 export function reviewAction(r) {
   switch (r.kind) {
     case 'photos': return { type: 'images', label: 'Open Images' };
-    case 'placeholder': return { type: 'confirm', label: r.group ? `Confirm all ${r.items?.length ?? ''}`.trim() : 'Confirm' };
+    case 'placeholder': {
+      const n = r.items?.length || 0;
+      // round 24: a big group asks for the count to be typed; clinics' opening hours can come from the hours file instead
+      return { type: 'confirm', label: r.group ? `Confirm all ${n || ''}`.trim() : 'Confirm', ...(r.group && n > GROUP_CONFIRM_TYPED_MAX ? { typeCount: n } : {}),
+        ...(r.group && r.field === 'hours' && n && r.items.every(x => x.collection === 'clinics') ? { hoursFile: { type: 'hoursFile', label: 'Import opening hours' } } : {}) };
+    }
     case 'native': return { type: 'confirm', label: 'Confirm' };
     case 'translate': case 'review': return { type: 'text', label: 'Type it' };
     case 'bidi': return { type: 'text', label: 'Retype it' };
@@ -283,9 +320,11 @@ function reviewMessage(r) {
     case 'photos': return `${r.label}.`;
     case 'placeholder': {
       const fields = andEn((r.fields || []).map(fieldEn));
-      if (r.group) return `The ${fields} of ${r.items.length} items are samples we filled in. Change them, or press "Confirm all ${r.items.length}" if they are true for every one of them.`;
+      // round 23 (R23: "The all details of 8 items …", "The description of 4 items … are"): the count is the subject
+      if (r.group && r.items.length > GROUP_CONFIRM_TYPED_MAX) return `${groupedSampleWords(r.field, r.items.length)} Change them${r.field === 'hours' && r.items.every(x => x.collection === 'clinics') ? ' or import each clinic\'s own hours from a file' : ''}; if they really are true for every one of them, type ${r.items.length} and press "Confirm all ${r.items.length}".`;
+      if (r.group) return `${groupedSampleWords(r.field, r.items.length)} Change them, or press "Confirm all ${r.items.length}" if they are true for every one of them.`;
       const many = (r.fields || []).length > 1 || r.fields?.[0] === '*';
-      return `${r.label ? `"${String(r.label).slice(0, 80)}": the ` : 'The '}${fields} ${many ? 'are samples' : 'is a sample'} we filled in. Change ${many ? 'them' : 'it'}, or press Confirm if ${many ? 'they are' : 'it is'} true for your business.`;
+      return `${r.label ? `"${String(r.label).slice(0, 80)}": the ` : 'The '}${fields} ${many ? 'are samples' : 'is a sample'} we filled in.${REVIEW_NOTES[r.note] ? ` ${REVIEW_NOTES[r.note]}` : ''} Change ${many ? 'them' : 'it'}, or press Confirm if ${many ? 'they are' : 'it is'} true for your business.`;
     }
     case 'translate': return `Not yet in ${lang}: "${String(r.text || '').slice(0, 80)}" is shown in ${r.from ? langEn(r.from) : 'another language'} for now. Type the ${lang} text in the editor.`;
     case 'ui': return `The ${lang} pages still have their menu, buttons and form labels in English. Add the ${lang} wording for them.`;
@@ -301,6 +340,8 @@ function reviewMessage(r) {
  * Items in a collection group by collection and path; the base spec's list items by their list.
  */
 const REVIEW_GROUP_MIN = 3;
+// round 23: past this many untranslated texts in one language, the Review list shows them as that language's one line
+const TRANSLATE_LINES_MAX = 12;
 function groupReview(out) {
   const listOf = path => { const m = /^(.*)\[\d+\]$/.exec(path || ''); return m ? m[1] : null; };
   // a list item (path ending in [n]) groups with its siblings in the same document; a whole collection item (path '')
@@ -309,7 +350,7 @@ function groupReview(out) {
   const by = new Map();
   for (const r of out) if (r.kind === 'placeholder') for (const f of r.fields) { const k = keyOf(r, f); if (k == null) continue; if (!by.has(k)) by.set(k, []); by.get(k).push(r); }
   const big = [...by].filter(([, rs]) => rs.length >= REVIEW_GROUP_MIN);
-  if (!big.length) return out;
+  if (!big.length) return crossGroup(out);
   const taken = new Set(big.map(([k]) => k));
   const kept = [];
   for (const r of out) {
@@ -321,6 +362,33 @@ function groupReview(out) {
     const field = k.slice(k.lastIndexOf('|') + 1);
     const items = rs.map(r => ({ collection: r.collection, id: r.id, path: r.path, label: r.label }));
     kept.push({ collection: rs[0].collection, id: listOf(rs[0].path) != null ? rs[0].id : null, path: listOf(rs[0].path) ?? rs[0].path, kind: 'placeholder', group: true, field, fields: [field], items, label: `${items.length} items: ${items.map(x => x.label || x.id).join(', ')}` });
+  }
+  out.splice(0, out.length, ...kept);
+  crossGroup(out);
+  return out;
+}
+
+/**
+ * Round 23: the same sample field left on items of different pages and collections (three page descriptions, say)
+ * becomes one "Confirm all" line too, the way publishing groups them (crossGroupPlaceholders). A line with a review
+ * note (the privacy text's "have it reviewed") stays on its own, so its advice is read.
+ */
+function crossGroup(out) {
+  const singles = out.filter(r => r.kind === 'placeholder' && !r.group && !r.note);
+  const { groups } = crossGroupPlaceholders(singles.map((r, i) => ({ i, fields: r.fields })));
+  if (!groups.length) return out;
+  const drop = new Map();
+  for (const g of groups) for (const x of g.items) { if (!drop.has(x.i)) drop.set(x.i, new Set()); drop.get(x.i).add(g.field); }
+  const kept = [];
+  for (const r of out) {
+    const i = singles.indexOf(r);
+    if (i < 0 || !drop.has(i)) { kept.push(r); continue; }
+    const rest = r.fields.filter(f => !drop.get(i).has(f));
+    if (rest.length) kept.push({ ...r, fields: rest });
+  }
+  for (const g of groups) {
+    const items = g.items.map(x => ({ collection: singles[x.i].collection, id: singles[x.i].id, path: singles[x.i].path, label: singles[x.i].label }));
+    kept.push({ collection: null, id: null, path: null, kind: 'placeholder', group: true, cross: true, field: g.field, fields: [g.field], items, label: `${items.length} items: ${items.map(x => x.label || x.id).join(', ')}` });
   }
   out.splice(0, out.length, ...kept);
   return out;
@@ -353,6 +421,11 @@ function settlePlaceholders(oldData, data) {
   return data;
 }
 
+/** Round 24: a grouped confirm of more than this many items needs the owner to type the count. */
+export const GROUP_CONFIRM_TYPED_MAX = 20;
+// the typed count: the number itself, or its digits as typed (any script's digits; no other characters)
+const countMatches = (count, n) => (typeof count === 'number' ? count === n : typeof count === 'string' && /^\p{Nd}+$/u.test(count) && Number(foldDigits(count)) === n);
+
 /** Who confirmed which sample fact, newest first (red-team r5 R5-3: site-level confirms left no record before). */
 export function listConfirmations(slug, limit = 200) {
   return db.prepare('SELECT collection, item, path, field, confirmed_by AS "by", confirmed_at AS "at" FROM site_cms_confirmations WHERE site = ? ORDER BY confirmed_at DESC, rowid DESC LIMIT ?').all(slugOf(slug), limit);
@@ -363,11 +436,17 @@ export function listConfirmations(slug, limit = 200) {
  * Admin scope over HTTP; `by` is the authenticated principal or 'local' (the route never reads a name from the body).
  * Every confirm, site-level ones included, is recorded in site_cms_confirmations.
  */
-export function confirmPlaceholder(slug, { collection, id, path = '', field = null, items: many = null } = {}, { by = 'local' } = {}) {
+export function confirmPlaceholder(slug, { collection, id, path = '', field = null, items: many = null, count = null } = {}, { by = 'local' } = {}) {
   // round 19: "Confirm all" on a grouped review line confirms one field on every listed item (each recorded on its own)
   if (Array.isArray(many)) {
     if (!many.length || many.length > 500) throw err('Choose between 1 and 500 items to confirm at once.', 400, 'items must list 1 to 500 { collection, id, path } entries');
     if (!field) throw err('Say which detail to confirm for these items (for example the opening hours).', 400, 'a grouped confirm names the field (e.g. "hours")');
+    // round 24 (R24: one click made 168 clinics' invented opening hours the business's own): past
+    // GROUP_CONFIRM_TYPED_MAX items the owner types how many they are confirming, so the number is read, not clicked past
+    if (many.length > GROUP_CONFIRM_TYPED_MAX && !countMatches(count, many.length)) {
+      const what = fieldEn(field);
+      throw err(`You are confirming the ${what} of ${many.length} places at once. They are samples we filled in, so type ${many.length} to confirm they are true for every one of them${field === 'hours' ? ', or import a file with each clinic\'s own opening hours' : ', or change them one by one'}.`, 400, `a grouped confirm of ${many.length} items (more than ${GROUP_CONFIRM_TYPED_MAX}) needs count: ${many.length}${count == null ? '' : ` (got ${JSON.stringify(count).slice(0, 40)})`}`);
+    }
     // all or nothing (round 19 review): one item that cannot be confirmed rolls every other back
     const done = db.transaction(() => many.map(x => confirmPlaceholder(slug, { collection: x?.collection, id: x?.id, path: x?.path || '', field }, { by }).confirmed))();
     return { confirmed: done, field, by: String(by || 'local').slice(0, 120) };
@@ -816,6 +895,82 @@ export function importTranslations(slug, locale, { format = 'csv', content = '',
   return { ...preview, applied: true, missingAfter: translationUnits(r.slug, l).filter(u => !u.current).length };
 }
 
+// ── round 24: opening hours per clinic from a file ─────────────────────────────────────────────────────────────────
+// R24: 168 clinics got sample opening hours, and one click confirmed them all. The owner exports one line per clinic
+// (its sample hours shown beside an empty "hours" column), fills the column in a spreadsheet, previews the import and
+// applies it: each clinic gets its own hours and its sample mark for them goes. The round trip follows the translation
+// file's: the key column is never edited, a bad line is listed with its line number and reason while the good lines
+// still import, and a file with nothing usable is refused as a whole. Editing the hours is 'run' scope, like setText.
+export const HOURS_COLUMNS = ['key', 'clinic', 'address', 'sample', 'hours'];
+const isSampleHours = d => d.placeholder === true || (Array.isArray(d.placeholder) && (d.placeholder.includes('hours') || d.placeholder.includes('*')));
+const clinicRows = slug => items(slug, 'clinics').map(it => ({ id: it.id, data: it.data }));
+const clinicName = d => first(d.name) || d.id || '';
+const clinicPlace = d => [first(d.address?.street), first(d.address?.city)].filter(Boolean).join(', ');
+
+/** One line per clinic: { filename, mime, content, count, missing } (missing: clinics whose hours are still a sample). */
+export function exportHours(slug) {
+  const r = siteRow(slug);
+  const rows = clinicRows(r.slug).map(({ id, data }) => {
+    const sample = isSampleHours(data);
+    return { key: `clinics/${id}`, clinic: clinicName(data), address: clinicPlace(data), sample: sample ? hoursText(data.hours) : '', hours: sample ? '' : hoursText(data.hours) };
+  });
+  if (!rows.length) throw err('This site has no clinics, so there are no opening hours to export.', 400, 'no clinics collection items');
+  return { filename: `${r.slug}-opening-hours.csv`, mime: 'text/csv; charset=utf-8', content: toCsvTable(HOURS_COLUMNS, rows), count: rows.length, missing: rows.filter(x => !x.hours).length };
+}
+
+/**
+ * Read a filled hours file back. apply: false (the default) previews: { rows, changes: [{ key, clinic, before, after }],
+ * changed, unchanged, skipped, refused: [{ line, key, message }], refusedMessage, missingAfter }; apply: true writes the
+ * changes and records them as the owner's word.
+ */
+export function importHours(slug, { content = '', apply = false } = {}, { by = 'staff' } = {}) {
+  const r = siteRow(slug);
+  if (typeof content !== 'string' || content.length > 2_000_000) throw err('Choose the filled opening hours file (at most 2 MB).', 400, 'content must be a string of at most 2 MB');
+  let table;
+  try { table = parseCsvTable(content); } catch (e) { if (e instanceof TranslationFileError) throw err(e.message, 400, 'hours file refused'); throw e; }
+  if (!table.columns.includes('key') || !table.columns.includes('hours')) throw err('This is not an opening hours file from this site: its first line must name the columns key, clinic, address, sample and hours. Export the file again and type each clinic\'s hours in the "hours" column.', 400, 'hours file: no key/hours columns');
+  const clinics = new Map(clinicRows(r.slug).map(c => [c.id, c]));
+  const refused = [], changes = [], skipped = [], same = [], seen = new Set();
+  const refuse = (x, key, message) => refused.push({ line: x.line, key: String(key).slice(0, 200), message: `Line ${x.line} ("${String(key || '(empty)').slice(0, 80)}"): ${message}` });
+  for (const x of table.rows) {
+    const key = String(x.cells.key || '').trim();
+    const id = /^clinics\/(.+)$/.exec(key)?.[1];
+    const c = id != null ? clinics.get(id) : null;
+    if (!c) { refuse(x, key, 'this site does not have this clinic. Do not change the key column; export a fresh file from this site and fill that one.'); continue; }
+    if (seen.has(id)) { refuse(x, key, 'this clinic appears twice in the file; only its first line is used. Keep one line for each clinic.'); continue; }
+    seen.add(id);
+    const typed = String(x.cells.hours || '').trim();
+    if (!typed) { skipped.push(key); continue; }
+    const got = parseHoursText(typed);
+    if (got.problem) { refuse(x, key, `${clinicName(c.data)}: ${got.problem}`); continue; }
+    const before = isSampleHours(c.data) ? '' : hoursText(c.data.hours);
+    if (before && JSON.stringify(got.hours) === JSON.stringify(c.data.hours)) { same.push(key); continue; }
+    changes.push({ key, clinic: clinicName(c.data), before, after: hoursText(got.hours), id, hours: got.hours });
+  }
+  const listed = xs => `${xs.slice(0, 10).map(x => x.message).join(' ')}${xs.length > 10 ? ` And ${xs.length - 10} more lines.` : ''}`;
+  if (refused.length && !changes.length) {
+    const e = err(`The file was not imported: ${refused.length === 1 ? 'its line' : `${refused.length} of its lines`} could not be used, and no other line changes anything. ${listed(refused)}`, 400, `${refused.length} line(s) refused`);
+    e.refused = refused; e.messages = refused.map(x => x.message);
+    throw e;
+  }
+  if (!changes.length && !same.length) throw err('The file has no opening hours filled in. Type each clinic\'s hours in the "hours" column (the "sample" column only shows what the site says now), then import it again.', 400, 'hours file: every hours cell is empty');
+  const stillSample = [...clinics.values()].filter(c => isSampleHours(c.data) && !changes.some(x => x.id === c.id)).length;
+  const preview = { rows: table.rows.length, changes: changes.slice(0, 500).map(({ id, hours, ...c }) => c), changed: changes.length, unchanged: same.length, skipped: skipped.length, refused, refusedMessage: refused.length ? `${refused.length} line${refused.length > 1 ? 's' : ''} will not be imported: ${listed(refused)}` : null, missingAfter: stillSample };
+  if (!apply || !changes.length) return preview;
+  db.transaction(() => {
+    for (const ch of changes) {
+      const data = clinics.get(ch.id).data;
+      data.hours = ch.hours;
+      delete data.hoursText;
+      // the owner typed these hours: they are no longer a sample (as when the hours are edited in the CMS)
+      if (Array.isArray(data.placeholder)) { data.placeholder = data.placeholder.filter(f => f !== 'hours'); if (!data.placeholder.length) delete data.placeholder; }
+      writeItem(r, 'clinics', ch.id, data, by);
+    }
+    recordOwner(r, 'hours', `${changes.length} clinics imported from the hours file${refused.length ? `, ${refused.length} line(s) refused` : ''}`, by);
+  })();
+  return { ...preview, applied: true, missingAfter: clinicRows(r.slug).filter(c => isSampleHours(c.data) || !Array.isArray(c.data.hours) || !c.data.hours.length).length };
+}
+
 export function getSite(slug) {
   const r = siteRow(slug);
   const deploys = listDeploys({ limit: 200 }).filter(d => d.meta?.cmsSite === r.slug);
@@ -861,6 +1016,16 @@ function validateItem(collection, data) {
     if (!first(data.name)) p.push('a clinic needs a name');
     if (!data.address?.street || !data.address?.city) p.push('a clinic needs a street address and a city');
   }
+  // round 23: the town and district are a name, or one name per language; other names are a list of names
+  if (collection === 'clinics' || collection === 'properties') {
+    const what = collection === 'clinics' ? 'clinic' : 'hotel';
+    for (const [f, word] of [['city', 'town'], ['district', 'district']]) {
+      const why = placeNameProblems(data.address?.[f]);
+      if (why.includes('tooLong')) p.push(`the ${what}'s ${word} is too long (80 characters at most)`);
+      else if (why.length) p.push(`the ${what}'s ${word} must be a name, or one name for each language of the site`);
+    }
+    if (aliasProblems(data.aliases).length) p.push(`the ${what}'s other names must be a list of names (at most ${ALIASES_MAX}, each up to ${PLACE_NAME_MAX} characters)`);
+  }
   if ((collection === 'providers' || collection === 'properties') && !first(data.name)) p.push(`a ${collection === 'providers' ? 'provider' : 'property'} needs a name`);
   if (collection === 'pages') {
     if (!first(data.title)) p.push('a page needs a title');
@@ -873,6 +1038,27 @@ function validateItem(collection, data) {
   return p;
 }
 
+/**
+ * Round 23: a town or district typed for one language only keeps the name it had in the other languages (the clinic
+ * editor has one City field per site language); one name for every language is stored as a plain name. Other names
+ * are trimmed, emptied ones dropped.
+ */
+function settlePlaceNames(data, was, codes) {
+  const out = { ...data, address: data.address ? { ...data.address } : data.address };
+  for (const f of ['city', 'district']) {
+    const v = out.address?.[f];
+    if (!v || typeof v !== 'object') continue;
+    const old = was?.address?.[f];
+    const given = Object.fromEntries(Object.entries(v).map(([k, x]) => [k.toLowerCase(), String(x).trim()]).filter(([, x]) => x));
+    const fallback = typeof old === 'string' ? old : null;
+    const full = Object.fromEntries(codes.map(l => [l, given[l] || (old && typeof old === 'object' ? cellText(old[l]) : '') || fallback || Object.values(given)[0]]));
+    for (const [k, x] of Object.entries(given)) if (!codes.includes(k)) full[k] = x;   // a language the site may add later
+    out.address[f] = new Set(Object.values(full)).size === 1 && Object.keys(full).every(k => codes.includes(k)) ? Object.values(full)[0] : full;
+  }
+  if (Array.isArray(out.aliases)) { const a = [...new Set(out.aliases.map(x => String(x).trim()).filter(Boolean))]; if (a.length) out.aliases = a; else delete out.aliases; }
+  return out;
+}
+
 /** Create or replace one item. The id in the URL wins over data.id. */
 export function saveItem(slug, collection, id, data, { by = 'staff', position = null } = {}) {
   const r = siteRow(slug);
@@ -882,10 +1068,11 @@ export function saveItem(slug, collection, id, data, { by = 'staff', position = 
   data = foldNumberFields(data);   // round 22: phone, postcode, hours and prices in ASCII digits
   const problems = validateItem(collection, data);
   if (problems.length) throw err(problems.join('; '));
+  const existing = db.prepare('SELECT position, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
+  if (collection === 'clinics' || collection === 'properties') data = settlePlaceNames(data, existing ? JSON.parse(existing.data) : null, localesOf(r));
   const row = { ...data, id };
   if (collection === 'pages') ensureSectionIds(row);
   const t = Date.now();
-  const existing = db.prepare('SELECT position, data FROM site_cms_items WHERE site = ? AND collection = ? AND id = ?').get(r.slug, collection, id);
   if (existing) settlePlaceholders(JSON.parse(existing.data), row);
   const pos = position ?? existing?.position ?? ((db.prepare('SELECT MAX(position) m FROM site_cms_items WHERE site = ? AND collection = ?').get(r.slug, collection)?.m ?? -1) + 1);
   db.prepare(`INSERT INTO site_cms_items (site, collection, id, data, position, updated_at, updated_by) VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1209,7 +1396,9 @@ export async function publish(slug, { gate = { lighthouse: true }, requestedBy =
   writeFileSync(`${outDir}.gate.json`, JSON.stringify(gateResult, null, 1));   // beside the release, not inside it (it is not a site file)
   const deploy = requestDeploy({ siteDir: outDir, target: target || { adapter: 'folder', path: join(SITES_ROOT, r.slug), zip: false }, requestedBy, note: `CMS publish of ${r.slug}`, meta: { cmsSite: r.slug, pages: build.pages.length, needsReview: build.translations?.needsReview || 0 }, gate: gateResult });
   pruneReleases(r.slug);
-  return { deploy, build: { pages: build.pages.length, ms: build.ms, warnings: build.warnings }, gate: deploy.meta.gate };
+  // round 24: publishing with placeholder art is allowed, and the result says so in the owner's words
+  const photos = photosNotice(placeholderImages(assembleSpec(r.slug)));
+  return { deploy, build: { pages: build.pages.length, ms: build.ms, warnings: build.warnings }, gate: deploy.meta.gate, ...(photos ? { photos } : {}) };
 }
 
 /** Round 22 ruling: [{ file, host }] for every built text file that writes a placeholder host as an address. */
@@ -1323,9 +1512,17 @@ export function installSiteCmsRoutes(app) {
   }));
   app.post('/api/sites/cms/:slug/translations/:locale/import', route((req, res) => res.json(importTranslations(req.params.slug, req.params.locale, { format: req.body?.format, content: req.body?.content, apply: req.body?.apply === true }, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/review/confirm', route((req, res) => {
-    const { collection, id, path, field, items: many } = req.body || {};
-    res.json(confirmPlaceholder(req.params.slug, { collection, id, path, field, items: Array.isArray(many) ? many.map(x => ({ collection: x?.collection, id: x?.id, path: x?.path })) : null }, { by: who(req) }));
+    const { collection, id, path, field, items: many, count } = req.body || {};
+    res.json(confirmPlaceholder(req.params.slug, { collection, id, path, field, items: Array.isArray(many) ? many.map(x => ({ collection: x?.collection, id: x?.id, path: x?.path })) : null, count: typeof count === 'number' || typeof count === 'string' ? count : null }, { by: who(req) }));
   }));
+  // round 24: opening hours per clinic as a file ('run' scope, like the translation file: it edits the hours)
+  app.get('/api/sites/cms/:slug/hours/export', route((req, res) => {
+    const x = exportHours(req.params.slug);
+    res.setHeader('Content-Disposition', `attachment; filename="${x.filename.replace(/[^a-z0-9._-]/gi, '_')}"`);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.type(x.mime).send(x.content);
+  }));
+  app.post('/api/sites/cms/:slug/hours/import', route((req, res) => res.json(importHours(req.params.slug, { content: req.body?.content, apply: req.body?.apply === true }, { by: who(req) }))));
   // pages and sections (registered before the generic /:collection/:id routes)
   app.patch('/api/sites/cms/:slug/pages/:page/sections/:sid', route((req, res) => res.json(updateSection(req.params.slug, req.params.page, req.params.sid, req.body?.set, { by: who(req) }))));
   app.post('/api/sites/cms/:slug/pages/:page/sections', route((req, res) => res.status(201).json(addSection(req.params.slug, req.params.page, req.body || {}, { by: who(req) }))));

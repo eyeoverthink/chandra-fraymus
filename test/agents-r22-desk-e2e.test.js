@@ -159,7 +159,11 @@ test('r22 desk e2e: a plain in-policy request runs from the desk; another custom
   assert.equal(t.status, 404);
 });
 
-test('r22 desk e2e: the fleet cap applies to desk cards (5 per conversation); a refused card is a hand-off, nothing runs', async () => {
+test('r22 desk e2e: the fleet cap applies to desk cards (5 per conversation); a refused card is a hand-off, nothing runs', async (tc) => {
+  // round 29 (gap 3): the desk's own limit of 3 money cards per customer per hour would stop this conversation first; it is raised here
+  // so this test still measures the fleet's 5-per-conversation cap (test/agents-r29-money.test.js measures the hourly limit)
+  const was = process.env.CHANDRA_DESK_CARDS_PER_HOUR; process.env.CHANDRA_DESK_CARDS_PER_HOUR = '50';
+  tc.after(() => { if (was == null) delete process.env.CHANDRA_DESK_CARDS_PER_HOUR; else process.env.CHANDRA_DESK_CARDS_PER_HOUR = was; });
   let ticketId = null; const before = refunds().length;
   const ids = [];
   for (let i = 0; i < 7; i++) {

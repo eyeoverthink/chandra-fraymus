@@ -294,7 +294,11 @@ test('finder: a search box on every finder (towns, postcodes, any language, nati
   assert.ok(inputId && new RegExp(`<label for="${inputId}"`).test(form), 'the box has a label');
   assert.match(nlHtml, /data-finder-status role="status" aria-live="polite"/);
   const index = new RegExp(`id="${action}"[\\s\\S]*?</nav>`).exec(nlHtml)?.[0] || '';
-  for (let i = 0; i < 120; i++) assert.match(index, new RegExp(`href="#clinic-nl${i}"`), `the town index links clinic nl${i}`);
+  // round 23: the town index links each clinic's own page (the card's heading links the same page)
+  for (let i = 0; i < 120; i++) {
+    const own = new RegExp(`id="clinic-nl${i}"[^>]*>[\\s\\S]*?<h3><a href="([^"]+)">`).exec(nlHtml)?.[1];
+    assert.ok(own && index.includes(`href="${own}"`), `the town index links clinic nl${i}`);
+  }
   assert.match(index, /Amsterdam/);
   // the select list stays, grouped by region where the clinics have one
   const smallHtml = readFileSync(finderFile(sites.small), 'utf8');

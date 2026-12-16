@@ -57,12 +57,15 @@ test('JSON-LD: a MedicalClinic per location with address, hours and specialty; a
   assert.equal(docs.length, 2);
   const r = docs.find(d => d.name === 'Dr. Ana Rivera');
   assert.deepEqual(r.knowsLanguage, ['en', 'es']); assert.deepEqual(r.medicalSpecialty, ['PrimaryCare']); assert.equal(r.isAcceptingNewPatients, true);
-  assert.equal(r.memberOf['@id'], 'https://www.harbor.example/#clinic-north'); assert.match(r.image, /^https:\/\/www\.harbor\.example\/assets\/img\/.+\.webp$/);
+  assert.equal(r.memberOf['@id'], 'https://www.harbor.example/#clinic-north');
+  // round 24: the starter's initials drawing is placeholder art, not the clinician's photo: structured data names no image
+  assert.equal(r.image, undefined);
 });
 
 test('providers: photo, specialties, languages named in the page language, and a link to the clinic', () => {
   const en = read('en/our-clinicians/index.html'), es = read('es/profesionales/index.html');
-  assert.match(en, /<li class="provider" id="provider-dr-rivera"><img class="provider__photo"[^>]+alt="Placeholder image: the initials of Dr. Ana Rivera"/);
+  // round 24: placeholder art is decoration (alt=""), never announced as "Placeholder image" on a live page
+  assert.match(en, /<li class="provider" id="provider-dr-rivera"><img class="provider__photo"[^>]+alt=""/);
   assert.match(en, /<dt>Languages<\/dt><dd>English, Spanish<\/dd>/);
   assert.match(es, /<dt>Idiomas<\/dt><dd>Inglés, Español<\/dd>/);
   assert.match(en, /<dt>Clinic<\/dt><dd><a href="\.\.\/find-a-clinic\/#clinic-north">Harbor Health North<\/a>/);

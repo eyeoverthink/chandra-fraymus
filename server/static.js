@@ -25,18 +25,24 @@ export function ollamaConnectSources(url = OLLAMA_URL) {
  * origin, plus the partner's "direct" chat mode, which calls the local Ollama (OLLAMA_URL, default
  * http://127.0.0.1:11434) from the browser; iframes only for this server's own downloads and /sites previews. No
  * plugins, no framing by others, forms post only here.
+ * Round 28 (ruling 1): the security panel's "Sign in with Google to approve" loads Google Identity Services, so the
+ * paths Google documents for it are allowed and nothing else of Google's: its script (https://accounts.google.com/gsi/client),
+ * its button and One Tap frames, its status calls and its button styles (https://accounts.google.com/gsi/). The panel
+ * loads the script only when a person presses the button. Requests to this server are unchanged: the ID token reaches
+ * it from Chandra's own page, through the same Host/Origin allowlist (server/local-http.js needs no change).
  */
+export const GOOGLE_GSI = 'https://accounts.google.com/gsi/';
 export function appShellCsp(ollamaUrl = OLLAMA_URL) {
   return [
     "default-src 'self'",
-    "script-src 'self'",
-    "style-src 'self' 'unsafe-inline'",
+    `script-src 'self' ${GOOGLE_GSI}client`,
+    `style-src 'self' 'unsafe-inline' ${GOOGLE_GSI}style`,
     "font-src 'self' data:",
     "img-src 'self' data: blob:",
     "media-src 'self' data: blob:",
-    ["connect-src 'self'", ...ollamaConnectSources(ollamaUrl)].join(' '),
+    ["connect-src 'self'", ...ollamaConnectSources(ollamaUrl), GOOGLE_GSI].join(' '),
     "worker-src 'self'",
-    "frame-src 'self'",
+    `frame-src 'self' ${GOOGLE_GSI}`,
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",

@@ -8,9 +8,10 @@
 // entry for code that changed counts again, and says so. No database, no network: this module is safe in CI.
 import { createHash, createPublicKey, verify as cryptoVerify } from 'node:crypto';
 import { safeSnippet } from './tier.js';
-import { canonicalPrincipal } from './principal.js';
+import { canonicalPrincipal, ONE_LINEAGE } from './principal.js';
 
 export const APPROVALS_SPEC = 'chandra-approvals/1';
+export { ONE_LINEAGE };
 /** Canonical JSON: sorted object keys, no spaces. */
 export function canonicalJson(v) {
   if (Array.isArray(v)) return `[${v.map(canonicalJson).join(',')}]`;
@@ -34,6 +35,20 @@ export function verifyApprovals(doc, trustedKeyHex) {
   return ok ? { ok: true } : { ok: false, why: 'the signature does not match the body: the file was changed after it was signed' };
 }
 const twoPeople = (signers) => new Set((signers || []).map(canonicalPrincipal).filter(x => !x.startsWith('shared:'))).size >= 2;
+const SHARED_NOTE = 'the shared local identity (the boot token, the operator secret or the page) is not a named person, so CI counts fewer than two people';
+/**
+ * Round 29 (ruling 3): whether CI applies one exported decision, and why not. The dashboard asks the same question
+ * (findings.js view), so a decision CI will not apply reads "confirmed on dashboard; not applied in CI" there too.
+ * `e` is { kind, needsTwo, independent, signers, lineage }. Returns { ok, why }.
+ */
+export function ciDecision(e) {
+  const who = (e.signers || []).join(' and ');
+  if (e.kind === 'public-entry' || e.needsTwo) {
+    if (!twoPeople(e.signers)) return { ok: false, why: `fewer than two different named people signed it (${who || 'nobody'}): ${SHARED_NOTE}` };
+    if (e.independent !== true) return { ok: false, why: e.lineage || ONE_LINEAGE };
+  }
+  return { ok: true, why: null };
+}
 
 /**
  * Apply a verified approvals body to a scanRepo() result. Returns { findings, entryResults, counts, entryCounts,
@@ -47,7 +62,9 @@ export function applyApprovals(result, body, severityOrder = ['critical', 'high'
   for (const a of (body.entries || []).filter(x => x.kind === 'public-entry')) {
     const d = decls.find(x => x.id === a.declId) || decls.find(x => x.method === a.method && x.path === a.path);
     if (!d) { notes.push(`approval of ${a.method} ${a.path}: no such declaration in this scan; not applied`); continue; }
-    if (!twoPeople(a.signers)) { notes.push(`approval of ${a.method} ${a.path}: fewer than two different people signed it; not applied`); continue; }
+    // round 28 (ruling 1): two signers of one administrator lineage are one sign-off; round 29: one rule with the dashboard
+    const cd = ciDecision(a);
+    if (!cd.ok) { notes.push(`approval of ${a.method} ${a.path} by ${(a.signers || []).join(' and ')}: ${cd.why}; approved on the dashboard, not applied in CI`); continue; }
     if (!d.bind || d.bind !== a.codeHash) { changed++; notes.push(`approval of ${a.method} ${a.path} by ${(a.signers || []).join(' and ')}: code changed since approval (route code hash ${String(d.bind).slice(0, 12)}, approved ${String(a.codeHash).slice(0, 12)}); it counts again`); continue; }
     for (const e of entries) if (e.declared?.id === d.id) clearedAt.add(`${e.file}:${e.line}`);
     applied++;
@@ -60,13 +77,18 @@ export function applyApprovals(result, body, severityOrder = ['critical', 'high'
     if (clearedAt.has(`${f.file}:${f.line}`) && /missing-auth$/.test(f.ruleId)) return false;
     const a = decided.get(findingKey(f));
     if (!a) return true;
-    const now = bindAt.get(`${f.file}:${f.line}`) ?? findingKey(f);
+    const now = f.bind ?? bindAt.get(`${f.file}:${f.line}`) ?? findingKey(f);
     if (a.codeHash !== now) { if (!used.has(a.key)) { changed++; notes.push(`${a.kind} on ${f.ruleId} at ${f.file}:${f.line} by ${(a.signers || []).join(' and ')}: code changed since the decision; it counts again`); } used.add(a.key); return true; }
-    if (a.needsTwo && !twoPeople(a.signers)) return true;
+    // round 29 (ruling 3): a decision CI does not apply is named, never dropped silently
+    const cd = ciDecision(a);
+    if (!cd.ok) { if (!used.has(a.key)) notes.push(`${a.kind} on ${f.ruleId} at ${f.file}:${f.line} by ${(a.signers || []).join(' and ')}: ${cd.why}; confirmed on the dashboard, not applied in CI, it still counts`); used.add(a.key); return true; }
     if (!used.has(a.key)) applied++;
     used.add(a.key);
     return false;
   });
+  // round 29 (ruling 3): decisions for findings this scan does not have, and records CI does not use, are named too
+  for (const [k, a] of decided) if (!used.has(k)) notes.push(`${a.kind} on ${a.ruleId} at ${a.file}:${a.line} by ${(a.signers || []).join(' and ')}: this scan has no such finding (the code moved or the finding is gone); nothing to apply`);
+  for (const a of (body.entries || []).filter(x => x.kind === 'inventory-confirmation')) notes.push(`inventory confirmation by ${(a.signers || []).join(' and ')}: recorded on the dashboard; CI does not use it (CI counts findings and entry points)`);
   const entryResults = (result.entryResults || []).filter(r => !clearedAt.has(`${r.file}:${r.line}`));
   const zero = () => Object.fromEntries(severityOrder.map(s => [s, 0]));
   const counts = zero(), entryCounts = zero();

@@ -81,7 +81,8 @@ export function installFleetRoutes(app) {
     const userId = p?.userId || req.body.userId || 'local';
     // round 23 (ruling 1): a customer's / patient's message goes through the one inbound pipeline (the desk's too); attachments sealed
     const files = { ...(Array.isArray(req.body.attachments) ? { attachments: req.body.attachments.slice(0, 10) } : {}), ...(Array.isArray(req.body.images) ? { images: req.body.images.slice(0, 10) } : {}) };
-    const result = await startGuardedRun(userId, agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}), ...files });
+    // round 28 (ruling 3): a run here acts on the guard's fail-safe and check-in even without a subject (guardAct)
+    const result = await startGuardedRun(userId, agentId, message, threadId, { model, interactive: req.body.interactive === true, ...(subject ? { subject } : {}), ...files, guardAct: true });
     res.status(201).json(result);
   }));
 
@@ -99,9 +100,17 @@ export function installFleetRoutes(app) {
     // A token's caller is the token's user: body.userId is ignored then (it let a caller sign the receipt as anyone).
     // With no principal (unauthenticated loopback, the local operator) the body still names the user, as before.
     const p = req.principal;
-    const result = p
-      ? await decideApproval(p.userId, req.params.id, approve, { via: p.via, tokenId: p.tokenId || null }, { confirmAmount: req.body?.confirmAmount ?? null, confirmCurrency: req.body?.confirmCurrency ?? null })
-      : await decideApproval(req.body?.userId || 'local', req.params.id, approve, null, { confirmAmount: req.body?.confirmAmount ?? null, confirmCurrency: req.body?.confirmCurrency ?? null });
+    // round 29 (gap 2): a card already decided is 409, an unknown one 404, a staff amount that is not a plain number 400 (nothing ran)
+    let result;
+    try {
+      result = p
+        ? await decideApproval(p.userId, req.params.id, approve, { via: p.via, tokenId: p.tokenId || null }, { confirmAmount: req.body?.confirmAmount ?? null, confirmCurrency: req.body?.confirmCurrency ?? null })
+        : await decideApproval(req.body?.userId || 'local', req.params.id, approve, null, { confirmAmount: req.body?.confirmAmount ?? null, confirmCurrency: req.body?.confirmCurrency ?? null });
+    } catch (e) {
+      if (e?.status === 409 || e?.status === 404) return res.status(e.status).json({ error: e.message });
+      throw e;
+    }
+    if (result?.httpStatus) { const { httpStatus, ...rest } = result; return res.status(httpStatus).json(rest); }
     res.json(result);
   }));
 

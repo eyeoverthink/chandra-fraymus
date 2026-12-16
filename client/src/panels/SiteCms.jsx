@@ -41,6 +41,8 @@ const listToText = (arr, lang) => (arr || []).map(x => (typeof x === 'string' ? 
 const textToList = (text, prev, lang) => text.split(',').map(s => s.trim()).filter(Boolean).map((s, i) => (prev?.[i] && typeof prev[i] === 'object' ? { ...prev[i], [lang]: s } : { [lang]: s }));
 const loc = (v, lang) => (typeof v === 'string' ? v : cell(v?.[lang]));
 const setLoc = (v, lang, s) => ({ ...(typeof v === 'object' && v ? v : typeof v === 'string' ? { en: v } : {}), [lang]: s });
+// round 23: a town or district per language; the languages not typed here keep their name (the server fills them)
+const setPlace = (v, lang, s) => ({ ...(typeof v === 'object' && v ? v : {}), [lang]: s });
 const get = (o, path) => path.split('.').reduce((x, k) => (x == null ? x : x[k]), o);
 
 function Field({ id, label, value, onChange, multiline, hint, review, type }) {
@@ -64,9 +66,13 @@ function ClinicForm({ data, lang, set }) {
       <Field id="c-name" label={`Name (${lang})`} value={loc(data.name, lang)} review={needsReview(data.name, lang)} onChange={v => set({ ...data, name: setLoc(data.name, lang, v) })} />
       <Field id="c-street" label="Street" value={a.street || ''} onChange={v => set({ ...data, address: { ...a, street: v } })} />
       <div style={{ ...S.row, alignItems: 'flex-start' }}>
-        <div style={{ flex: 2 }}><Field id="c-city" label="City" value={a.city || ''} onChange={v => set({ ...data, address: { ...a, city: v } })} /></div>
+        <div style={{ flex: 2 }}><Field id="c-city" label={`City (${lang})`} value={loc(a.city, lang)} onChange={v => set({ ...data, address: { ...a, city: setPlace(a.city, lang, v) } })} /></div>
         <div style={{ flex: 1 }}><Field id="c-region" label="State / region" value={a.region || ''} onChange={v => set({ ...data, address: { ...a, region: v } })} /></div>
         <div style={{ flex: 1 }}><Field id="c-postal" label="Postal code" value={a.postalCode || ''} onChange={v => set({ ...data, address: { ...a, postalCode: v } })} /></div>
+      </div>
+      <div style={{ ...S.row, alignItems: 'flex-start' }}>
+        <div style={{ flex: 1 }}><Field id="c-district" label={`District (${lang})`} value={loc(a.district, lang)} onChange={v => set({ ...data, address: { ...a, district: setPlace(a.district, lang, v) } })} /></div>
+        <div style={{ flex: 2 }}><Field id="c-aliases" label="Other names for this place (comma separated)" value={(data.aliases || []).join(', ')} onChange={v => set({ ...data, aliases: v.split(',').map(s => s.trimStart()) })} hint="Old names and other spellings people search for, e.g. Chittagong for Chattogram. Visitors never see them; the clinic finder matches them." /></div>
       </div>
       <Field id="c-phone" label="Phone" value={data.phone || ''} onChange={v => set({ ...data, phone: v })} />
       <Field id="c-hours" label="Opening hours" value={hours} onChange={v => set({ ...data, hours: parseHours(v) })} hint="e.g. Monday Tuesday Wednesday Thursday Friday 08:00-18:00; Saturday 09:00-13:00" />
@@ -104,7 +110,7 @@ function PropertyForm({ data, lang, set }) {
       <Field id="h-name" label="Name" value={first(data.name)} onChange={v => set({ ...data, name: v })} />
       <div style={{ ...S.row, alignItems: 'flex-start' }}>
         <div style={{ flex: 2 }}><Field id="h-street" label="Street" value={a.street || ''} onChange={v => set({ ...data, address: { ...a, street: v } })} /></div>
-        <div style={{ flex: 1 }}><Field id="h-city" label="City" value={first(a.city)} onChange={v => set({ ...data, address: { ...a, city: v } })} /></div>
+        <div style={{ flex: 1 }}><Field id="h-city" label={`City (${lang})`} value={loc(a.city, lang)} onChange={v => set({ ...data, address: { ...a, city: setPlace(a.city, lang, v) } })} /></div>
         <div style={{ flex: 1 }}><Field id="h-country" label="Country code" value={a.country || ''} onChange={v => set({ ...data, address: { ...a, country: v.toUpperCase().slice(0, 2) } })} /></div>
       </div>
       <Field id="h-code" label="Booking code (sent to the booking engine)" value={data.bookingCode || ''} onChange={v => set({ ...data, bookingCode: v })} />
@@ -252,15 +258,33 @@ function TypeIt({ r, slug, run, reload, setMsg }) {
     </span>
   );
 }
+// Round 24: "Confirm all N" on more than 20 sample facts asks the owner to type N first (the server refuses it otherwise)
+function ConfirmCount({ r, onConfirm }) {
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState('');
+  const n = r.action.typeCount;
+  const id = `count-${r.field}-${n}`.replace(/[^a-zA-Z0-9_-]/g, '-');
+  if (!open) return <button style={S.btn} onClick={() => setOpen(true)}>{r.action.label}</button>;
+  return (
+    <span style={{ display: 'flex', gap: 4, alignItems: 'center' }}>
+      <label htmlFor={id} style={{ fontSize: 11 }}>Type {n} to confirm</label>
+      <input id={id} style={{ ...S.input, width: 70 }} inputMode="numeric" value={value} autoFocus onChange={e => setValue(e.target.value)} />
+      <button style={S.btnPrimary} disabled={value.trim() !== String(n)} onClick={() => onConfirm(r, value.trim())}>Confirm all {n}</button>
+      <button style={S.btnSm} aria-label="Cancel" onClick={() => setOpen(false)}>×</button>
+    </span>
+  );
+}
 function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos, onOpen }) {
   // photos first: the server puts "add real photos" at the top while placeholder art remains; keep it there
   const review = [...raw.filter(r => r.kind === 'photos'), ...raw.filter(r => r.kind !== 'photos')];
   if (!review.length) return null;
-  const confirm = r => run('confirm', async () => { await api('POST', `/api/sites/cms/${slug}/review/confirm`, r.group ? { field: r.field, items: r.items.map(x => ({ collection: x.collection, id: x.id, path: x.path })) } : { collection: r.collection, id: r.id, path: r.path }); await reload(); setMsg({ ok: true, text: `Confirmed: ${r.label || r.path || r.id}. Rebuild the preview to see it.` }); });
+  const confirm = (r, count) => run('confirm', async () => { await api('POST', `/api/sites/cms/${slug}/review/confirm`, r.group ? { field: r.field, items: r.items.map(x => ({ collection: x.collection, id: x.id, path: x.path })), ...(count ? { count } : {}) } : { collection: r.collection, id: r.id, path: r.path }); await reload(); setMsg({ ok: true, text: `Confirmed: ${r.label || r.path || r.id}. Rebuild the preview to see it.` }); });
   const claim = r => run('claim', async () => { await api('POST', `/api/sites/cms/${slug}/review/claim`, { key: r.action.key }); await reload(); setMsg({ ok: true, text: 'Confirmed as true for your business.' }); });
   const button = r => {
     const a = r.action;
     if (!a) return null;
+    if (a.type === 'confirm' && a.typeCount) return <span style={{ display: 'flex', gap: 4 }}>{a.hoursFile && <button style={S.btn} onClick={() => onOpen?.(a.hoursFile)}>{a.hoursFile.label}</button>}<ConfirmCount r={r} onConfirm={confirm} /></span>;
+    if (a.type === 'confirm' && a.hoursFile) return <span style={{ display: 'flex', gap: 4 }}><button style={S.btn} onClick={() => onOpen?.(a.hoursFile)}>{a.hoursFile.label}</button><button style={S.btn} onClick={() => confirm(r)}>{`Confirm all ${r.items.length}`}</button></span>;
     if (a.type === 'confirm') return <button style={S.btn} onClick={() => confirm(r)} title={r.kind === 'native' ? 'A native speaker has read these pages' : r.group ? `The sample ${r.field} is true for all ${r.items.length} items` : 'The sample is true for this business'}>{r.group ? `Confirm all ${r.items.length}` : 'Confirm'}</button>;
     if (a.type === 'claim') return <button style={S.btn} onClick={() => claim(r)} title="This is true for your business">Confirm</button>;
     if (a.type === 'images') return onPhotos ? <button style={S.btn} onClick={onPhotos}>{a.label}</button> : null;
@@ -279,6 +303,9 @@ function ReviewList({ review: raw, slug, run, reload, setMsg, onPhotos, onOpen }
             {/* round 20: the owner reads the server's plain sentence; where it lives (collection, path) is only a tooltip */}
             <span style={{ flex: 1 }} title={r.kind === 'photos' ? undefined : [r.collection, r.id, r.path].filter(Boolean).join(' / ')}>
               {r.message || (r.kind === 'photos' ? <>{r.label}. Upload them in the Images tab (alt text in every language) and pick them in each section.</> : r.label || r.kind)}
+              {/* round 23: a language's untranslated texts are one line; the first ones can still be typed one by one */}
+              {r.texts?.length > 0 && <details style={{ marginTop: 4 }}><summary style={{ cursor: 'pointer', color: '#999' }}>Show {r.texts.length < (r.textCount || 0) ? `the first ${r.texts.length} of ${r.textCount}` : `all ${r.texts.length}`} texts</summary>
+                <ul style={{ listStyle: 'none', padding: 0, margin: '4px 0 0' }}>{r.texts.map(x => <li key={`${x.collection}/${x.id}/${x.path}`} style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '2px 0' }}><span style={{ flex: 1 }}>“{String(x.text || '').slice(0, 80)}”</span><TypeIt r={{ ...x, action: { label: 'Type it' } }} slug={slug} run={run} reload={reload} setMsg={setMsg} /></li>)}</ul></details>}
             </span>
             {button(r)}
           </li>))}
@@ -303,7 +330,7 @@ function SiteSettings({ site, slug, run, reload, setMsg, focus, open, setOpen })
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState(null);
   useEffect(() => { setNum(st.emergency?.given || ''); setUrls({ requestUrl: st.requestUrl || '', bookingUrl: st.bookingUrl || '' }); setSiteUrl(st.siteUrl?.set ? st.siteUrl.url : ''); }, [slug, st.emergency?.given, st.requestUrl, st.bookingUrl, st.siteUrl?.url]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { if (focus?.locale) setTLang(focus.locale); const el = focus && document.getElementById(focus.type === 'emergency' ? 'set-emergency' : focus.type === 'formUrl' ? `set-${focus.field}` : focus.type === 'siteUrl' ? 'set-siteUrl' : 'set-tlang'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, [focus]);
+  useEffect(() => { if (focus?.locale) setTLang(focus.locale); const el = focus && document.getElementById(focus.type === 'emergency' ? 'set-emergency' : focus.type === 'formUrl' ? `set-${focus.field}` : focus.type === 'siteUrl' ? 'set-siteUrl' : focus.type === 'hoursFile' ? 'set-hfile' : 'set-tlang'); if (el) { el.scrollIntoView({ block: 'center' }); el.focus(); } }, [focus]);
   const saveNumber = () => run('emergency', async () => { const r = await api('POST', `/api/sites/cms/${slug}/settings/emergency`, { number: num, confirm: sure }); await reload(); setSure(false); setMsg({ ok: !r.emergency.blocked, text: r.emergency.blocked ? r.messages.join(' ') : `Emergency number saved${r.emergency.override ? ' and confirmed as right for your business' : ''}. Rebuild the preview to see it.` }); });
   const saveSiteUrl = () => run('siteurl', async () => { const r = await api('POST', `/api/sites/cms/${slug}/settings/site-url`, { url: siteUrl }); await reload(); setMsg({ ok: true, text: `Site address saved: ${r.url}. Search engines and shared links will use it once you publish.` }); });
   const saveUrl = field => run('url', async () => { await api('POST', `/api/sites/cms/${slug}/settings/form-url`, { field, url: urls[field] }); await reload(); setMsg({ ok: true, text: 'Address saved.' }); });
@@ -317,6 +344,16 @@ function SiteSettings({ site, slug, run, reload, setMsg, focus, open, setOpen })
     if (apply) { setFile(null); await reload(); setMsg({ ok: !r.refused?.length, text: `${r.changed} ${langName(tLang)} text(s) imported; ${r.missingAfter} still to translate.${r.refused?.length ? ` ${r.refusedMessage}` : ''}` }); }
   });
   const exportHref = fmt => `/api/sites/cms/${encodeURIComponent(slug)}/translations/${encodeURIComponent(tLang)}/export?format=${fmt}`;
+  // round 24: opening hours per clinic (export one line per clinic, fill the "hours" column, preview, import)
+  const [hFile, setHFile] = useState(null);
+  const [hPreview, setHPreview] = useState(null);
+  const hasClinics = (site.collections?.clinics || []).length > 0;
+  const doHours = apply => run('hours', async () => {
+    if (!hFile) return;
+    const r = await api('POST', `/api/sites/cms/${slug}/hours/import`, { content: await readFile(hFile), apply });
+    setHPreview(apply ? null : r);
+    if (apply) { setHFile(null); await reload(); setMsg({ ok: !r.refused?.length, text: `Opening hours imported for ${r.changed} clinic(s); ${r.missingAfter} still have sample hours.${r.refused?.length ? ` ${r.refusedMessage}` : ''}` }); }
+  });
   return (
     <details style={{ marginTop: 10 }} open={open} onToggle={e => setOpen(e.currentTarget.open)}>
       <summary style={{ fontSize: 12, cursor: 'pointer', color: '#bbb' }}>Site settings and translations</summary>
@@ -339,6 +376,22 @@ function SiteSettings({ site, slug, run, reload, setMsg, focus, open, setOpen })
             <Field id={`set-${f}`} label={f === 'requestUrl' ? 'Where appointment requests are sent (public https address)' : 'Where the booking form sends visitors (public https address)'} value={urls[f]} onChange={v => setUrls({ ...urls, [f]: v })} />
             <button style={{ ...S.btnPrimary, marginTop: 6 }} disabled={!urls[f].trim()} onClick={() => saveUrl(f)}>Save address</button>
           </div>))}
+        {hasClinics && <>
+          <div style={S.sub}>Opening hours</div>
+          <div style={S.row}>
+            <a style={S.btn} href={`/api/sites/cms/${encodeURIComponent(slug)}/hours/export`} download>Export hours CSV</a>
+            <label htmlFor="set-hfile" style={{ fontSize: 12 }}>Filled file</label>
+            <input id="set-hfile" type="file" accept=".csv,text/csv" onChange={e => { setHFile(e.target.files?.[0] || null); setHPreview(null); }} />
+            <button style={S.btn} disabled={!hFile} onClick={() => doHours(false)}>Preview import</button>
+            {hPreview && hPreview.changed > 0 && <button style={S.btnPrimary} onClick={() => doHours(true)}>Import hours for {hPreview.changed} clinic(s)</button>}
+          </div>
+          <div style={{ fontSize: 11, color: '#888', margin: '4px 0' }}>One line per clinic. Type its hours in the "hours" column, like Mon–Fri 08:00–17:00; Sat 09:00–13:00 (the "sample" column shows the hours we filled in). Imported hours are your own, so those clinics leave the Review list.</div>
+          {hPreview && <div role="status" style={{ fontSize: 11, marginTop: 6 }}>
+            {hPreview.changed} clinic(s) change, {hPreview.unchanged} unchanged, {hPreview.skipped} left empty{hPreview.refused?.length ? `, ${hPreview.refused.length} line(s) that will not be imported` : ''}.
+            <ul style={{ maxHeight: 160, overflow: 'auto', paddingLeft: 18 }}>{hPreview.changes.slice(0, 50).map(c => <li key={c.key}>{c.clinic}: <s>{c.before || '(sample)'}</s> → {c.after}</li>)}</ul>
+            {hPreview.refused?.length > 0 && <ul style={{ maxHeight: 160, overflow: 'auto', paddingLeft: 18, color: '#f99' }}>{hPreview.refused.slice(0, 50).map(x => <li key={`${x.line}-${x.key}`}>{x.message}</li>)}</ul>}
+          </div>}
+        </>}
         <div style={S.sub}>Translations</div>
         <div style={S.row}>
           <label htmlFor="set-tlang" style={{ fontSize: 12 }}>Language</label>

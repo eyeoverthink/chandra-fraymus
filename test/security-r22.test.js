@@ -460,7 +460,8 @@ test('clean app C (Hono, OAuth callback that exchanges the code before it sets t
       "  return c.redirect('/');",
       '});',
       "app.use('/api/*', jwt({ secret: process.env.SESSION_KEY }));",
-      "app.get('/api/patients/:id', async (c) => c.json((await db.query('SELECT id, name FROM patients WHERE id = $1', [c.req.param('id')])).rows));",
+      // round 30: Hono's c.req.param is read as a record id now, so this clean app scopes the lookup to the caller
+      "app.get('/api/patients/:id', async (c) => c.json((await db.query('SELECT id, name FROM patients WHERE id = $1 AND clinic_id = $2', [c.req.param('id'), c.get('jwtPayload').clinicId])).rows));",
       "app.post('/api/notes', async (c) => { await db.query('INSERT INTO notes (body) VALUES ($1)', [String((await c.req.json()).body)]); return c.body(null, 201); });",
       'export default app;') });
   const r = scanRepo(root, OPTS);

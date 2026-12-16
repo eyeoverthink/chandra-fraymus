@@ -18,6 +18,7 @@ import { verifyChain, signingKeyInfo } from '../fleet/receipts.js';
 import { DEFAULT_PAT_TTL_DAYS } from '../mcp/auth.js';
 import { isAdvisory } from './tier.js';
 import { annotateEntries, rowDynamic, rowNote } from './dast/evidence.js';   // DAST hook (2026-12-12)
+import { ONE_LINEAGE } from './principal.js';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const HIPAA_SPEC = 'HIPAA Security Rule, 45 CFR 164.312 (technical safeguards)';
@@ -254,6 +255,9 @@ export function hipaaOfRule(ruleId) {
   const suffix = String(ruleId || '').split('/').pop();
   if (suffix === 'unsafe-deserialization') return [['164.312(c)(1)', 'Integrity (the server itself is taken over)'], ['164.312(a)(1)', 'Access control']];
   if (suffix === 'missing-auth') return RULE_TO_HIPAA['express/missing-auth'];
+  // round 30 (ruling 3)
+  if (suffix === 'mass-assignment') return [['164.312(a)(1)', 'Access control (the caller sets any field, a role or owner included)'], ['164.312(c)(1)', 'Integrity (records changed beyond what the caller may change)']];
+  if (suffix === 'csrf') return RULE_TO_HIPAA['express/csrf'];
 
   return RULE_TO_HIPAA[`js/${suffix}`] || [];
 }
@@ -276,7 +280,7 @@ export const HIPAA_SCAN_DISCLAIMER = 'A map of the scanned application\'s code f
  * not-assessed (no scanner rule looks at it, e.g. audit controls). Never "met". Works on scanRepo() findings or on
  * stored findings (listScanFindings), whose fixed, gone and confirmed false-positive entries drop out.
  */
-export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null, scanId = null, approvedEntries = null, dynamic = null } = {}) {
+export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, coverage = null, confirmation = null, scanId = null, approvedEntries = null, declarations = null, dynamic = null } = {}) {
   // review r18: a root with no scan on record is "not scanned", never "no findings" (absence of a scan is not evidence)
   const wasScanned = scanned ?? (findings || []).length > 0;
   // round 25 (ruling 3): an entry declared public by design in .chandra-security.json counts as public only once two
@@ -284,9 +288,12 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
   // then leaves the count. Unapproved declarations change nothing.
   const approvals = approvedEntries instanceof Map ? approvedEntries : new Map(Object.entries(approvedEntries || {}));
   const declaredOk = (e) => !!(e && e.declared && (approvals.get(e.declared.id) || []).length >= 2);
+  // round 28 (ruling 1): declarations two people of ONE administrator lineage approved: shown, never counted
+  const oneLineageDecl = new Map((Array.isArray(declarations) ? declarations : []).filter(d => d.oneLineage).map(d => [d.id, d]));
+  const oneLineageFindings = (findings || []).filter(x => x.reviewState === 'one-lineage' && x.present !== false);
   const rawEntries = coverage?.auth?.entries || null;
   const approvedAt = new Set((rawEntries || []).filter(declaredOk).map(e => `${e.file}:${e.line}`));
-  const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending'))
+  const live = (findings || []).filter(x => x.present !== false && x.status !== 'fixed' && !(x.status === 'false_positive' && x.reviewState !== 'pending' && x.reviewState !== 'one-lineage'))
     .filter(x => !(x.ruleId === 'express/missing-auth' && approvedAt.has(`${x.file}:${x.line}`)));
   // DAST hook (2026-12-12): a dynamic run that still counts adds a high finding for every verified-open entry
   if (dynamic?.valid && Array.isArray(dynamic.findings)) live.push(...dynamic.findings);
@@ -379,7 +386,7 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
     if (s.id === '164.312(a)(1)' || s.id === '164.312(d)') {
       inventory = cov?.auth?.entries || null;
       // round 25 (ruling 3): approved declarations read public (with who approved), unapproved ones keep their state
-      if (inventory && inventory.some(e => e.declared)) inventory = inventory.map(e => (e.declared ? { ...e, declared: { ...e.declared, approvedBy: approvals.get(e.declared.id) || [], approved: declaredOk(e) }, ...(declaredOk(e) ? { state: 'public', why: `declared public by design in .chandra-security.json (${e.declared.reason}), approved by ${(approvals.get(e.declared.id) || []).slice(0, 2).join(' and ')}; the scanner found: ${e.why}` } : {}) } : e));
+      if (inventory && inventory.some(e => e.declared)) inventory = inventory.map(e => (e.declared ? { ...e, declared: { ...e.declared, approvedBy: approvals.get(e.declared.id) || oneLineageDecl.get(e.declared.id)?.approvedBy || [], approved: declaredOk(e), ...(oneLineageDecl.has(e.declared.id) ? { oneLineage: true, lineageLabel: ONE_LINEAGE, lineageWhy: oneLineageDecl.get(e.declared.id).lineageWhy } : {}) }, ...(declaredOk(e) ? { state: 'public', why: `declared public by design in .chandra-security.json (${e.declared.reason}), approved by ${(approvals.get(e.declared.id) || []).slice(0, 2).join(' and ')}; the scanner found: ${e.why}` } : {}) } : e));
       // DAST hook (2026-12-12): each entry's dynamic verdict; a verified-open entry reads as a gap whatever the static state
       inventory = annotateEntries(inventory, dynamic, { override: true });
       const entryCount = Number.isFinite(cov?.auth?.entryCount) ? cov.auth.entryCount : (inventory ? inventory.length : 0);
@@ -420,7 +427,19 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
           }
         }
       }
+      // round 30 (ruling 3): (a)(1) names every uncleared authz-unknown entry point, whatever the findings say: each is a
+      // high result in CI, so "0 open critical/high" alone would read healthier than the inventory is
+      if (s.id === '164.312(a)(1)' && wasScanned && inventory) {
+        const az = inventory.filter(e => e.state === 'authz-unknown');
+        const label = (e) => `${[e.method, e.path].filter(Boolean).join(' ')} at ${e.file}:${e.line}`.replace(/\s+/g, ' ');
+        if (az.length && !az.every(e => summary.includes(label(e)))) {
+          summary = summary.replace(/(\d+) open critical\/high in the main list/, (all, k) => `${k} open critical/high in the main list (plus ${az.length} uncleared authz-unknown entry point${az.length === 1 ? '' : 's'}, each high)`);
+          summary = `${summary} Uncleared entry points: ${az.length} authz-unknown (a signed-in caller names a record by id and nothing ties it to the caller, so authorization was not assessed): ${az.slice(0, 8).map(label).join('; ')}${az.length > 8 ? '; ...' : ''}.`;
+          if (status === 'no-findings') status = 'partially-assessed';
+        }
+      }
       if (confirmation && !hashOk && status !== 'inventory-needs-confirmation' && staleNote) summary = `${summary}${staleNote}`;
+      if (oneLineageDecl.size) summary = `${summary} ${[...oneLineageDecl.values()].map(d => `${d.method} ${d.path} is declared public and was approved by ${d.approvedBy.join(' and ')}, but that is ${ONE_LINEAGE} (${String(d.lineageWhy || '').replace(`${ONE_LINEAGE}: `, '')}), so it keeps its scanned state`).join('; ')}.`;
       if (dynamic && wasScanned) summary = `${summary}${rowNote(dynamic, status)}`;   // DAST hook (2026-12-12)
     }
     // round 21b (ruling 1): every row says what was not analysed by policy (excluded, skipped), and why
@@ -429,6 +448,8 @@ export function hipaaForScan({ root, findings = [], now = Date.now(), scanned, c
       const part = (g) => `${g.key === 'exclude list' ? `exclude list ${g.examples.join(', ')}` : `${g.counted || g.count} ${g.key}${g.examples.length ? ` (${g.examples.slice(0, 2).join(', ')}${(g.counted || g.count) > 2 ? ', ...' : ''})` : ''}`}`;
       summary = `${summary} Not analysed by policy (each listed with its reason): ${notAnalysed.slice(0, 6).map(part).join('; ')}${notAnalysed.length > 6 ? '; ...' : ''}.`;
     }
+    const olCount = linked.filter(l => l.reviewState === 'one-lineage').length;
+    if (olCount && wasScanned) summary = `${summary} ${olCount} decision(s) here were signed by two people of one administrator lineage (${ONE_LINEAGE}): they still count.`;
     const scanCtx = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') ? { scanId, codeHash: cov?.codeHash ?? null, optionsHash: cov?.optionsHash ?? null, publicData: cov?.publicData ?? null, partialScan: ps } : {};
     const dyn = (s.id === '164.312(a)(1)' || s.id === '164.312(d)') && dynamic ? { dynamic: rowDynamic(dynamic) } : {};   // DAST hook (2026-12-12)
     return { id: s.id, name: s.name, implementationSpecs: s.specs, status, summary, inventory, ...scanCtx, ...dyn, ...(confirmationOut ? { confirmation: confirmationOut } : {}), notAnalysed, coverage: covered, likelySafeShown: structural.length, advisoriesShown: advisories.length, findings: all.sort((a, b) => (SEV[a.severity] ?? 9) - (SEV[b.severity] ?? 9) || String(a.file).localeCompare(String(b.file)) || a.line - b.line) };

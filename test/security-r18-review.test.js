@@ -17,6 +17,10 @@ import { scanRepo } from '../server/security/scan.js';
 import * as F from '../server/security/findings.js';
 import * as H from '../server/security/hipaa.js';
 import { MIN_REASON, saveCheck, reviewLabel, cardSummary, skippedLines } from '../client/src/panels/securityFindings.js';
+// round 29 (ruling 1): a Google sign-off counts only for an account the owner bound to a named person
+const prevSigners29 = process.env.GOOGLE_OIDC_SIGNERS;
+process.env.GOOGLE_OIDC_SIGNERS = 'g-bob=Bound Person g-bob';
+after(() => { if (prevSigners29 === undefined) delete process.env.GOOGLE_OIDC_SIGNERS; else process.env.GOOGLE_OIDC_SIGNERS = prevSigners29; });
 
 const SCRATCH = mkdtempSync(join(tmpdir(), 'sec-r18-review-'));
 after(() => rmSync(SCRATCH, { recursive: true, force: true }));
@@ -26,6 +30,9 @@ function seedRepo(name, files) {
   return root;
 }
 const REASON = 'the template comes from our own fixed list of report names';
+// round 28: a second person counts only when independent of the first's administrator lineage (a Google sign-in)
+const viaGoogle = (fp, status, sub) => ({ google: { sub, email: `${sub}@clinic.example` }, googleNonce: F.issueSignoffNonce(F.statusBinding(fp, status)).nonce });
+
 
 test('r18 burying: a critical false positive needs a second, different admin before it leaves the headline count', () => {
   const root = seedRepo('bury', {
@@ -55,7 +62,7 @@ test('r18 burying: a critical false positive needs a second, different admin bef
   // the same admin cannot confirm their own call, nor can the shared local identity confirm itself
   assert.throws(() => F.setFindingStatus(crit.fingerprint, { status: 'false_positive', note: REASON }, { by: 'alice', via: 'pat-a2' }), /different/i);
   // a second admin confirms: now it leaves the headline count
-  const c = F.setFindingStatus(crit.fingerprint, { status: 'false_positive', note: 'checked: the router only passes names from REPORTS' }, { by: 'bob', via: 'pat-b' });
+  const c = F.setFindingStatus(crit.fingerprint, { status: 'false_positive', note: 'checked: the router only passes names from REPORTS' }, { by: 'bob', via: 'pat-b', ...viaGoogle(crit.fingerprint, 'false_positive', 'g-bob') });
   assert.equal(c.reviewState, 'confirmed');
   assert.equal(c.confirmedBy, 'bob');
   s = F.findingsSummary({ root });

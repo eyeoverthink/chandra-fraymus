@@ -1,3 +1,7 @@
+<!-- status-badge:start -->
+[![Status: Active](https://img.shields.io/badge/status-Active-brightgreen)](#current-status-dec-14-2026) [![security.yml](https://github.com/eyeoverthink/chandra-fraymus/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/eyeoverthink/chandra-fraymus/actions/workflows/security.yml)
+<!-- status-badge:end -->
+
 <p align="center">
   <img src="docs/brand/fraymus-orb-256.png" alt="F.R.A.Y.M.U.S. — the live orb: four processes around the neural core" width="160" />
 </p>
@@ -34,6 +38,15 @@
 </p>
 
 ---
+
+<!-- status-2026-12-14:start -->
+## Current status (Dec 14, 2026)
+
+- **What it is:** Chandra: a local, self-measuring AI workspace with agents, a film and world studio, and an intelligence loop that has to prove what it claims.
+- **Live / maintained:** Actively maintained; runs on your own machines, no hosted site.
+- **Just merged:** Closed the empty WIP draft #12. Nothing merged in this pass.
+- **Open PRs pending:** #14 (export recorded city worlds to Mender): the 2 high CodeQL alerts and the master conflict are fixed and its checks pass; 2 medium "network data written to file" alerts remain, so it waits for review.
+<!-- status-2026-12-14:end -->
 
 ## What Chandra is
 

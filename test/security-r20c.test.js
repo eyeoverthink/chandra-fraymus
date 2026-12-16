@@ -39,10 +39,9 @@ test('app.route(path).get().delete() chains are endpoints: ungated ones are flag
 });
 
 // ── unmodelled frameworks and route registrations: never "no findings" for (a)(1)/(d) ──
-test('Fastify, NestJS and unknown route receivers are "unmodelled": (a)(1) and (d) read partially assessed, naming file:line', () => {
+// round 30 (ruling 2): Fastify is modelled now (fastify-model.js); its two cases moved to the test below
+test('NestJS and unknown route receivers are "unmodelled": (a)(1) and (d) read partially assessed, naming file:line', () => {
   const cases = [
-    { 'package.json': '{"name":"f","dependencies":{"fastify":"4.0.0"}}', 'server.js': L("const fastify = require('fastify')({ logger: true });", "fastify.get('/patients/:id', async (request) => db.patient(request.params.id));", "fastify.listen({ port: 3000 });") },
-    { 'server.js': L("const Fastify = require('fastify');", "const app = Fastify();", "app.addHook('preHandler', async (req, reply) => { if (!req.user) reply.code(401).send(); });", "app.post('/records', async (req) => save(req.body));") },
     { 'src/patients.controller.ts': L("import { Controller, Get, Param } from '@nestjs/common';", "@Controller('patients')", "export class PatientsController {", "  @Get(':id')", "  find(@Param('id') id: string) { return this.svc.find(id); }", "}") },
     { 'server.js': L("const svc = require('./my-framework').create();", "svc.get('/patients/:id', (req, res) => res.json({}));") },
   ];
@@ -56,8 +55,21 @@ test('Fastify, NestJS and unknown route receivers are "unmodelled": (a)(1) and (
       assert.notEqual(s.status, 'no-findings', `${id} ${JSON.stringify(files).slice(0, 80)}`);
       assert.match(s.summary, /not modelled|unmodelled|framework/i);
     }
-    assert.deepEqual(main(r, /missing-auth/), [], 'not claimed as a gap either (Fastify is not read as Express)');
+    assert.deepEqual(main(r, /missing-auth/), [], 'not claimed as a gap either');
   }
+});
+
+test('round 30: the r20c Fastify cases are modelled by Fastify rules (hooks, not Express middleware): an ungated patient read is a gap, a preHandler hook gates', () => {
+  const ungated = scanRepo(seed({ 'package.json': '{"name":"f","dependencies":{"fastify":"4.0.0"}}', 'server.js': L("const fastify = require('fastify')({ logger: true });", "fastify.get('/patients/:id', async (request) => db.patient(request.params.id));", "fastify.listen({ port: 3000 });") }), OPTS);
+  assert.deepEqual(ungated.coverage.auth.unmodelled, [], JSON.stringify(ungated.coverage.auth));
+  assert.deepEqual(ungated.coverage.auth.frameworks, []);
+  assert.equal(ungated.coverage.auth.entries.find(e => e.path === '/patients/:id')?.state, 'gap', JSON.stringify(ungated.coverage.auth.entries));
+  assert.equal(main(ungated, /missing-auth/).length, 1);
+  const hooked = scanRepo(seed({ 'server.js': L("const Fastify = require('fastify');", "const app = Fastify();", "app.addHook('preHandler', async (req, reply) => { if (!req.user) reply.code(401).send(); });", "app.get('/records', async (req) => listRecords(req.user.id));") }), OPTS);
+  assert.deepEqual(hooked.coverage.auth.unmodelled, [], JSON.stringify(hooked.coverage.auth));
+  const e = hooked.coverage.auth.entries.find(x => x.path === '/records');
+  assert.equal(e?.state, 'gated', JSON.stringify(hooked.coverage.auth.entries));
+  assert.match(e.why, /preHandler hook/);
 });
 
 test('ordinary client calls (axios.get with a config object) are not route registrations', () => {

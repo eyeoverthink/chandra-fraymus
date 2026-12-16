@@ -30,6 +30,10 @@ import { hipaaForScan } from '../server/security/hipaa.js';
 import * as F from '../server/security/findings.js';
 import { installSecurityRoutes } from '../server/security/routes.js';
 import * as M from '../client/src/panels/securityFindings.js';
+// round 29 (ruling 1): a Google sign-off counts only for an account the owner bound to a named person
+const prevSigners29 = process.env.GOOGLE_OIDC_SIGNERS;
+process.env.GOOGLE_OIDC_SIGNERS = 'g-ann=Bound Person g-ann';
+after(() => { if (prevSigners29 === undefined) delete process.env.GOOGLE_OIDC_SIGNERS; else process.env.GOOGLE_OIDC_SIGNERS = prevSigners29; });
 
 const PARENT = process.env.CHANDRA_DATA_DIR || tmpdir();
 mkdirSync(PARENT, { recursive: true });
@@ -348,6 +352,11 @@ test('clinic-clean: a declared public entry shows in the inventory and needs two
   assert.equal(short.status, 400);
   const r2 = await approveAs(kim, { root, id, note: 'read the route: no account data is returned, rate limited at the proxy' });
   assert.equal(r2.status, 201, await r2.clone().text());
+  // round 28: two people of this install are one administrator lineage: not yet approved
+  assert.equal((await r2.json()).approved, false);
+  assert.equal(a1Of(root).status, 'gap', 'one lineage is one approval');
+  // a Google-verified person is independent of the install's lineage
+  F.approvePublicEntry(root, { id, note: 'read the route: no account data is returned, rate limited at the proxy' }, { by: 'Ann Reviewer (ann@clinic.example)', via: 'google', google: { sub: 'g-ann', email: 'ann@clinic.example' }, googleNonce: F.issueSignoffNonce(F.publicEntryBinding(root, id)).nonce });
   const h = a1Of(root);
   assert.equal(h.status, 'inventory-needs-confirmation', h.summary);
   assert.match(h.summary, /declared/i);

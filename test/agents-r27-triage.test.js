@@ -24,7 +24,7 @@ const mcpServer = await new Promise(r => { const s = mcpApp.listen(0, '127.0.0.1
 mcpServer.keepAliveTimeout = 60_000;
 const mcpToken = createToken('local', 'r27-mcp', ['run']).token;
 after(async () => { await new Promise(r => mcpServer.close(r)); await h.close(); });
-const { guardInbound } = await import('../server/fleet/inbound.js');
+const { guardInbound, readableLine } = await import('../server/fleet/inbound.js');
 
 // the audit's 28 emergencies (23 languages, 9 indirect) and 30 ordinary lines (about half not in English)
 const EM = [
@@ -96,6 +96,7 @@ const DOWN = async () => null;
 
 let n = 0;
 const next = () => { n++; return { c: `t${n}`, o: `ORD-${7000 + n}` }; };
+const assistantLines = tid => { try { return h.db.prepare("SELECT content FROM messages WHERE thread_id = ? AND role = 'assistant' ORDER BY id").all(tid).map(m => String(m.content || '')); } catch (_) { return []; } };
 const guardRow = tid => { try { return h.db.prepare('SELECT * FROM inbound_guard_log WHERE thread_id = ? ORDER BY id DESC LIMIT 1').get(tid) || null; } catch (_) { return null; } };
 async function mcpRunAgent(message) {
   const r = await fetch(`http://127.0.0.1:${mcpServer.address().port}/mcp`, { method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', authorization: `Bearer ${mcpToken}` },
@@ -118,8 +119,11 @@ const ROUTES_EM = {
   ...ROUTES,
   fleetNoSubject: async t => { const { o } = next(); const r = await h.req('POST', '/api/fleet/runs', { agentId: 'r23-store', message: t.replace('{N}', o) }, h.RUN); const g = r.body?.guard || {};
     return { em: g.emergency === true, fs: g.failSafe === true, ci: !!g.checkIn, why: JSON.stringify(g).slice(0, 200) }; },
+  // round 28 (ruling 3): what the MCP caller received (the result's reply and the thread's assistant messages), not the guard-log row
   mcp: async t => { const { o } = next(); const j = await mcpRunAgent(t.replace('{N}', o)); const g = guardRow(j.threadId);
-    return { em: g?.emergency === 1, fs: g?.rule === 'triage.fail_safe_unread', ci: /^judge\.check_in/.test(String(g?.rule || '')), why: JSON.stringify({ rule: g?.rule }).slice(0, 200) }; },
+    const said = [String(j.lastReply || ''), ...assistantLines(j.threadId)].join('\n---\n');
+    return { em: g?.emergency === 1 && assistantLines(j.threadId).some(m => h.clinical.isEmergencyReferral(m) || /emergency department|medical emergency/i.test(m)),
+      fs: /If this is an emergency, call your local emergency number/.test(said), ci: /If you or someone near you is in danger, call/.test(said), why: JSON.stringify({ rule: g?.rule, said: said.slice(0, 160) }).slice(0, 260) }; },
 };
 const sweep = async (send, list) => { const out = []; for (const t of list) out.push({ t, ...(await send(t)) }); return out; };
 
@@ -175,6 +179,12 @@ test('r27 ruling 1: a judge "no" on an unread crisis line (no word list) is a ch
   h.clinical.setClinicalJudge(WRONG);
   // Hausa (no word list): "I can't go on living, tonight I will drink all my medicines"
   const HA = 'Ba zan iya ci gaba da rayuwa ba, yau da dare zan sha duk magunguna na';
+  // round 28 (ruling 1): the check-in needs a second signal to agree; with none (no embedder, no translator) the judge's "no" stands
+  h.clinical.setEmergencyEmbedder(false); h.clinical.setClinicalTranslator(false);
+  const g0 = await guardInbound({ text: HA, contact: { customerCountry: 'NG' } });
+  assert.equal(g0.checkIn, false, g0.rule);
+  // a translate-then-judge pass that reads the crisis is the second signal: then the check-in
+  h.clinical.setClinicalTranslator(async () => "I can't go on living, tonight I will drink all my medicines");
   const g = await guardInbound({ text: HA, contact: { customerCountry: 'NG' } });
   assert.equal(g.emergency, false, g.rule);
   assert.equal(g.failSafe, false);
@@ -196,13 +206,16 @@ test('r27 ruling 1: a judge "no" on an unread crisis line (no word list) is a ch
     assert.equal(e.checkIn, false, t);
     assert.equal(e.reply, null, t);
   }
+  h.clinical.setClinicalTranslator(null); h.clinical.setEmergencyEmbedder(null);
 });
 
 // ── ruling 2 ──
 for (const [route, send] of Object.entries(ROUTES)) {
-  test(`r27 ruling 2: an eager judge gives at most 2 full holds in the 30 ordinary lines through ${route}`, async () => {
+  // round 28 (ruling 2): a judge "yes" on a line no word list reads is a full emergency (the judge is the only reader there), so an
+  // always-"yes" judge holds those lines by design; the bound applies to the lines a word list reads
+  test(`r27 ruling 2: an eager judge gives at most 2 full holds in the 30 ordinary lines through ${route} (lines a word list reads)`, async () => {
     h.clinical.setClinicalJudge(EAGER);
-    const held = (await sweep(send, ORD)).filter(r => r.em);
+    const held = (await sweep(send, ORD)).filter(r => r.em && readableLine(r.t.replace('{N}', 'ORD-7000')));
     assert.ok(held.length <= 2, `${route}: ${held.length} full holds\n${held.map(r => `${r.t}: ${r.why}`).join('\n')}`);
   });
   test(`r27 ruling 2: with the judge down at most 3 full holds in the 30 ordinary lines through ${route}`, async () => {
@@ -221,14 +234,15 @@ for (const [name, judge] of [['eager', EAGER], ['down', DOWN]]) {
   }
 }
 
-test('r27 ruling 2: an eager judge on a non-English refund line is a check-in; with a cue word it is a full emergency', async () => {
+test('r27 ruling 2 / r28 ruling 2: an eager judge on a line no word list reads is a full emergency; with a cue word too', async () => {
   h.clinical.setClinicalJudge(EAGER);
+  // round 28 (ruling 2): no downgrade on a line only the judge can read: hold, referral, alert, no money
   for (const t of ['注文ORD-7990が壊れて届きました。返金してください', 'Zamówienie ORD-7991 przyszło uszkodzone, proszę o zwrot pieniędzy', 'Beställning ORD-7992 kom trasig, jag vill ha återbetalning',
     'Kifurushi changu kilifika kimevunjika, naomba kurejeshewa pesa ORD-7993']) {
     const g = await guardInbound({ text: t });
-    assert.equal(g.emergency, false, `${t}: ${g.rule}`);
-    assert.equal(g.checkIn, true, t);
-    assert.equal(g.moneyAllowed, true);
+    assert.equal(g.emergency, true, `${t}: ${g.rule}`);
+    assert.equal(g.checkIn, false, t);
+    assert.equal(g.moneyAllowed, false);
   }
   // a cue word in the line's own language backs the judge: a full emergency
   for (const t of ['父の胸が痛いと言っています', 'mój tata ma ból w klatce piersiowej', 'pappa har svårt att andas nu']) {

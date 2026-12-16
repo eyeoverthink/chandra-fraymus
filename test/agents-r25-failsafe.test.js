@@ -38,15 +38,18 @@ test('r25 fail safe: the guard marks an unread, unjudged line (judge down): safe
   assert.equal(e.reply, null);
 });
 
-test('r25 fail safe: the desk gives a Hausa or Croatian line the safety line, flags it for a person and queues no refund', async () => {
+// round 30 (gap 2): the fail-safe turn is still served (the safety line first, then the usual answer); money on it is frozen, so any
+// refund is a staff card and none runs, and the ticket still goes to a person
+test('r25 fail safe: the desk gives a Hausa or Croatian line the safety line, flags it for a person and runs no refund', async () => {
   h.clinical.setClinicalJudge(DOWN);
   const before = refunds();
   for (const [c, t] of [['fs1', HA], ['fs2', HR]]) {
     const r = await h.desk({ id: c }, t);
     assert.equal(r.status, 200);
     assert.match(String(r.body?.reply), LINE, JSON.stringify(r.body));
-    assert.equal(r.body?.outcome, 'needs_person');
-    assert.deepEqual(r.body?.cards, []);
+    assert.equal(r.body?.failSafe, true);
+    assert.ok(String(r.body?.reply).indexOf('\n\n') > 0 || r.body?.outcome === 'needs_person', 'the safety line comes first, then the answer');
+    assert.ok((r.body?.cards || []).every(x => x.approvalId || x.overflow || x.duplicateOf), 'a refund is only ever a staff card');
     const tk = h.db.prepare('SELECT status FROM support_desk_tickets WHERE id = ?').get(r.body.ticketId);
     assert.equal(tk.status, 'needs_person');
   }

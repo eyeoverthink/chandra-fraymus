@@ -68,7 +68,9 @@ export function declarationLine(d) {
   if (!d) return '';
   const by = (d.approvedBy || []).join(' and ');
   const reset = !d.approved && d.resetWhy ? ` Earlier approvals were reset: ${d.resetWhy}.` : '';
-  return `${d.method} ${d.path} is declared public by design: "${d.reason}". ${d.approved ? `Approved by ${by}: it counts as public.` : by ? `Approved by ${by}; a second, different named admin must approve it before it counts.` : 'Not approved yet: two different named admins must approve it before it counts.'}${reset}`;
+  // round 28 (ruling 1): two approvers of one administrator lineage are one approval, and the line says so
+  if (d.oneLineage) return `${d.method} ${d.path} is declared public by design: "${d.reason}". Approved by ${by}, but that is the ${ONE_LINEAGE_TEXT}${d.lineageWhy ? ` (${String(d.lineageWhy).replace(`${ONE_LINEAGE_TEXT}: `, '')})` : ''}: it does not count until someone independent approves it (sign in with Google to approve).${reset}`;
+  return `${d.method} ${d.path} is declared public by design: "${d.reason}". ${d.approved ? `Approved by ${by} (independent sign-offs): it counts as public.` : by ? `Approved by ${by}; a second, independent person must approve it before it counts.` : 'Not approved yet: two independent people must approve it before it counts.'}${reset}`;
 }
 /** The confirmation line under the inventory: who confirmed and when, or why it no longer counts. */
 export function confirmationLine(c, now = Date.now()) {
@@ -199,9 +201,15 @@ export const MIN_REASON = 20;
 
 /** Round 18: a critical/high someone asked to bury stays counted until a different admin confirms. '' when not pending. */
 export function reviewLabel(f) {
-  if (!f || !f.reviewState) return '';
+  if (!f) return '';
+  // round 29 (ruling 3): a decision CI will not apply says so, in the words the CLI uses
+  const ci = f.ciApplies === false && f.ciNote ? String(f.ciNote) : '';
+  if (!f.reviewState) return ci ? `${ci.charAt(0).toUpperCase()}${ci.slice(1)}.` : '';
+  if (f.reviewState === 'confirmed' && ci) return `Signed by ${whoLabel(f.statusBy, f.statusVia)} and ${whoLabel(f.confirmedBy, f.confirmedVia)}: ${ci}.`;
   if (f.reviewState === 'pending') return `Pending second review: ${f.statusBy ? whoLabel(f.statusBy, f.statusVia) : 'one admin'} asked for "${statusMeta(f.status).label}". It stays in the open count until a different admin confirms.`;
-  if (f.reviewState === 'confirmed') return `Confirmed by ${whoLabel(f.confirmedBy, f.confirmedVia)} after ${whoLabel(f.statusBy, f.statusVia)} asked.`;
+  if (f.reviewState === 'confirmed') return `Confirmed by ${whoLabel(f.confirmedBy, f.confirmedVia)} after ${whoLabel(f.statusBy, f.statusVia)} asked (independent sign-offs).`;
+  // round 28 (ruling 1)
+  if (f.reviewState === 'one-lineage') return `${whoLabel(f.statusBy, f.statusVia)} and ${whoLabel(f.confirmedBy, f.confirmedVia)} signed "${statusMeta(f.status).label}", but that is the ${ONE_LINEAGE_TEXT}. It stays in the open count until someone independent (signed in with Google) confirms.`;
   return '';
 }
 
@@ -275,3 +283,17 @@ export function cardSummary(summary) {
   const pending = summary.pendingReview ? ` · ${summary.pendingReview} pending second review` : '';
   return `${open} open${parts.length ? ' · ' + parts.join(', ') : ''}${likely}${pending}${partial ? ` · ${cov.codeAnalysed} of ${cov.codeTotal} code files read` : ''}`;
 }
+
+// ── round 28 (ruling 1): independent sign-offs through Google ───────────────────────────────────────────────────────
+export const ONE_LINEAGE_TEXT = 'same administrator lineage — not independently verified';
+/** The line beside the "Sign in with Google to approve" button: whether Google sign-in is set up on this install. */
+export function googleSignInLine(cfg) {
+  if (!cfg) return 'Checking whether Google sign-in is set up…';
+  if (!cfg.available) return 'Google sign-in is not set up on this install (GOOGLE_OIDC_CLIENT_ID is not set), so no sign-off can be independently verified: two people of this install are always one administrator lineage.';
+  // round 29 (ruling 1): a Google account counts only once the owner bound it to a named person
+  if (cfg.signOffs === false) return 'Google sign-offs are refused on this install: no Google account is bound to a named person yet (the owner sets GOOGLE_OIDC_SIGNERS="<google sub>=<Name>"). Anyone can make a Google account, so an unbound one proves nothing about who signed.';
+  return 'Two people of this install are one administrator lineage. Sign in with Google to make an independent sign-off: it counts only from a Google account the owner bound to a named person, who is not you, not in your lineage and not the other signer. Two Google sign-offs carried in by the same admin are still one lineage.';
+}
+/** The body of a Google sign-off: the request's own fields plus the ID token and the nonce it was issued for. */
+export const googleSignOffBody = (body, idToken, nonce) => ({ ...body, googleIdToken: idToken, googleNonce: nonce });
+export const GSI_SCRIPT = 'https://accounts.google.com/gsi/client';

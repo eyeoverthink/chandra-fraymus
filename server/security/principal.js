@@ -79,6 +79,37 @@ export function nameSkeleton(by) {
   s = s.replace(/i/g, 'l');
   return s.replace(/rn/g, 'm').replace(/vv/g, 'w').replace(/cl/g, 'd').replace(EDGE_PUNCT, '').trim().replace(/[\s_.-]+/g, ' ');
 }
+// Round 28 (agents ruling 2): the copy of a customer's line that the emergency rules and cue words read. "I took an оverdоse"
+// (Cyrillic о) and "kill<U+200B>myself" (a zero-width space) passed every rule. This copy is NFKC-normalised, its default-ignorable
+// characters (zero-width, bidi controls, variation selectors) are removed (`gap: ' '` turns them into a space instead: a zero-width
+// space often stands for a word gap), and a word that mixes Latin letters with look-alikes from another script is folded to its
+// Latin skeleton (the same UTS #39 prototypes as nameSkeleton). A whole word in another script is folded only on a line that is
+// mostly Latin and only when every one of its letters has a Latin prototype, so a Russian or Greek line stays Russian or Greek.
+// Only the rules read this copy: the original text is what is shown, sealed and stored.
+const LATIN = /\p{Script=Latin}/u;
+const IS_LETTER = /\p{L}/u;
+const LATIN_PROTO = /^[A-Za-z]+$/;
+export function triageFold(text, { gap = '' } = {}) {
+  let s = String(text ?? '').replace(IGNORABLE, gap).normalize('NFKC');
+  const letters = s.match(/\p{L}/gu) || [];
+  const latinShare = letters.length ? letters.filter(c => LATIN.test(c)).length / letters.length : 0;
+  return s.replace(/[\p{L}\p{M}]+/gu, tok => {
+    const chars = [...tok];
+    const ls = chars.filter(c => IS_LETTER.test(c));
+    const hasLatin = ls.some(c => LATIN.test(c)), hasOther = ls.some(c => !LATIN.test(c));
+    if (!hasOther || (!hasLatin && latinShare < 0.6)) return tok;
+    let folded = 0;
+    const out = chars.map(c => {
+      if (!IS_LETTER.test(c) || LATIN.test(c)) return c;
+      const p = protoOf(c);
+      if (LATIN_PROTO.test(p)) { folded++; return p; }
+      return c;
+    }).join('');
+    if (!hasLatin && folded < ls.length) return tok;
+    return out;
+  });
+}
+
 const SHARED_SKELETONS = new Set([...SHARED_IDS].map(nameSkeleton));
 export function canonicalPrincipal(by) {
   const s = nameSkeleton(by);
@@ -98,5 +129,107 @@ export function signOffConflict(first, firstChain, second, secondChain) {
   const named = (c) => (Array.isArray(c) ? c : []).map(canonicalPrincipal).filter(x => !x.startsWith('shared:'));
   if (named(secondChain).includes(a)) return `the token ${String(second).slice(0, 60)} signed with was minted by ${String(first).slice(0, 60)} (directly or through a person ${String(first).slice(0, 60)} created), so ${String(first).slice(0, 60)} could have made this second sign-off`;
   if (named(firstChain).includes(b)) return `the token ${String(first).slice(0, 60)} signed with was minted by ${String(second).slice(0, 60)} (directly or through a person ${String(second).slice(0, 60)} created), so the first sign-off may be ${String(second).slice(0, 60)}'s own`;
+  return null;
+}
+
+// ── round 28 (ruling 1): honest independence ────────────────────────────────────────────────────────────────────────
+/** What two sign-offs of one administrator lineage are called, everywhere they are shown. */
+export const ONE_LINEAGE = 'same administrator lineage — not independently verified';
+/**
+ * The lineage a sign-off comes from. On one install every named person was created through some admin lineage, and the
+ * creator saw the redeem link, so local people can never be shown to be independent of each other: a local sign-off's
+ * lineage is every named person in its minting chain (the signer and each minter above them) plus the boot token, which
+ * every local chain starts at (a chain that is empty, holds a shared identity, or was cut at its length limit is
+ * counted as starting there too). A Google sign-off (server/security/google-oidc.js) is its verified Google `sub`, and
+ * nothing else: independent of every local lineage and of every other sub.
+ * `signer` is { by, chain, google: { sub, email } | null }. Returns a Set of lineage keys.
+ */
+export const MINT_CHAIN_LIMIT = 16;
+export function lineageKeys({ by, chain = [], google = null } = {}) {
+  if (google && google.sub) return new Set([`google:${String(google.sub)}`]);
+  const out = new Set(['root:boot-token']);
+  for (const x of [by, ...(Array.isArray(chain) ? chain : [])]) { const c = canonicalPrincipal(x); if (!c.startsWith('shared:')) out.add(`person:${c}`); }
+  return out;
+}
+/**
+ * Why two sign-offs are not independent (one lineage), or null when they are. Same-person and direct-chain conflicts are
+ * decided first by signOffConflict (409); this answers whether two different people count as two.
+ */
+export function sameLineage(a, b) {
+  const ka = lineageKeys(a), kb = lineageKeys(b);
+  if (a?.google?.sub || b?.google?.sub) {
+    if (a?.google?.sub && b?.google?.sub && String(a.google.sub) === String(b.google.sub)) return `both signed in with the same Google account (${String(a.google.email || a.google.sub).slice(0, 80)})`;
+    // round 29 (ruling 1): a Google sign-off counts as a person only with a bound person and a recorded carrier
+    for (const s of [a, b]) if (s?.google?.sub && !s.google.person) return `${ONE_LINEAGE}: the Google account ${String(s.google.email || s.google.sub).slice(0, 80)} signed before round 29, when no named person was bound to it`;
+    if (a?.google?.person && b?.google?.person && canonicalPrincipal(a.google.person) === canonicalPrincipal(b.google.person)) return `${ONE_LINEAGE}: both Google accounts are bound to ${String(a.google.person).slice(0, 60)}`;
+    const pa = peopleBehind(a), pb = peopleBehind(b);
+    const hit = [...pa.keys()].find(k => pb.has(k));
+    if (hit) {
+      const name = pa.get(hit);
+      const both = a?.google?.sub && b?.google?.sub;
+      return `${ONE_LINEAGE}: ${name} ${both ? 'carried both Google sign-offs in' : 'stands behind both sign-offs (one signer, or in its lineage, and the carrier of the Google sign-off, or in the lineage of that carrier)'}, so one administrator could have made both`;
+    }
+    return null;
+  }
+  const shared = [...ka].filter(k => kb.has(k) && k.startsWith('person:')).map(k => k.slice(7));
+  if (shared.length) {
+    const name = [a?.by, ...(a?.chain || []), b?.by, ...(b?.chain || [])].find(x => x != null && canonicalPrincipal(x) === shared[0]) ?? shared[0];
+    return `${ONE_LINEAGE}: both tokens descend from ${String(name).slice(0, 60)}`;
+  }
+  return `${ONE_LINEAGE}: both tokens start at this install's boot token, so one administrator could have made both people`;
+}
+
+// ── round 29 (ruling 1): who stands behind a sign-off ───────────────────────────────────────────────────────────────
+const SHARED_NAME = 'the shared local identity (the boot token, the operator secret or the page)';
+/**
+ * The people who could have made a sign-off, as canonical key -> display name. A local sign-off: its signer and every
+ * named person in its minting chain. A Google sign-off: the admin who carried it in (relayed the request), every named
+ * person in that admin's minting chain, and the admin who was issued its nonce (introduced it). A shared identity is
+ * one key of its own ('shared:local'): the boot token and the page are one administrator.
+ */
+export function peopleBehind(s) {
+  const out = new Map();
+  const add = (x, { shared = true } = {}) => { if (x == null || x === '') return; const c = canonicalPrincipal(x); if (c.startsWith('shared:')) { if (shared) out.set(c, SHARED_NAME); return; } if (!out.has(c)) out.set(c, String(x).slice(0, 60)); };
+  if (s?.google?.sub) {
+    const c = s.google.carrier || {};
+    add(c.by); add(c.introducer);
+    for (const x of Array.isArray(c.chain) ? c.chain : []) add(x, { shared: false });
+    return out;
+  }
+  add(s?.by);
+  for (const x of Array.isArray(s?.chain) ? s.chain : []) add(x, { shared: false });
+  return out;
+}
+/**
+ * Why a Google sign-off may not be made (409), or null. `me` is { google: { sub, email, person, carrier: { by, chain,
+ * introducer } } }; `others` are the sign-offs already on record ({ by, chain, google }).
+ *  - its bound person carried it in, introduced it, or is in the carrying admin's minting chain;
+ *  - its bound person signed already (locally, or through another Google account), or is in that signer's lineage.
+ */
+export function googleSignOffConflict(me, others = []) {
+  const g = me?.google; if (!g?.sub) return null;
+  const acct = String(g.email || g.sub).slice(0, 80);
+  if (!g.person) return `the Google account ${acct} is not bound to a named person on this install (GOOGLE_OIDC_SIGNERS)`;
+  const p = canonicalPrincipal(g.person), name = String(g.person).slice(0, 60);
+  const c = g.carrier || {};
+  if (canonicalPrincipal(c.by) === p || canonicalPrincipal(c.introducer) === p) return `the Google account ${acct} is bound to ${name}, the admin who carried this sign-off in: a person cannot be their own second reviewer`;
+  if ((Array.isArray(c.chain) ? c.chain : []).some(x => canonicalPrincipal(x) === p)) return `the Google account ${acct} is bound to ${name}, who is in the lineage of ${String(c.by).slice(0, 60)}, the admin who carried this sign-off in (${name} minted that token, directly or through a person they created)`;
+  for (const o of others) {
+    if (!o) continue;
+    if (o.google?.sub) { if (o.google.person && canonicalPrincipal(o.google.person) === p) return `the Google account ${acct} is bound to ${name}, the same person as the Google account ${String(o.google.email || o.google.sub).slice(0, 80)} that already signed it`; continue; }
+    if (canonicalPrincipal(o.by) === p) return `the Google account ${acct} is bound to ${name}, who already signed it`;
+    if ((Array.isArray(o.chain) ? o.chain : []).some(x => canonicalPrincipal(x) === p)) return `the Google account ${acct} is bound to ${name}, who is in the lineage of ${String(o.by).slice(0, 60)}, who already signed it (${name} minted that token)`;
+  }
+  return null;
+}
+/** Why a local sign-off may not follow a Google one (409): the local signer is that account's bound person, or minted by them. */
+export function localAfterGoogleConflict(by, chain, others = []) {
+  const me = canonicalPrincipal(by), mine = (Array.isArray(chain) ? chain : []).map(canonicalPrincipal);
+  for (const o of others) {
+    const person = o?.google?.person; if (!person) continue;
+    const p = canonicalPrincipal(person);
+    if (p === me) return `${String(by).slice(0, 60)} is the person bound to the Google account ${String(o.google.email || o.google.sub).slice(0, 80)} that already signed it`;
+    if (mine.includes(p)) return `the token ${String(by).slice(0, 60)} signed with was minted by ${String(person).slice(0, 60)}, the person bound to the Google account that already signed it`;
+  }
   return null;
 }
