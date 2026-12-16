@@ -36,13 +36,26 @@ export function forgedTokens(now = Date.now()) {
   return { unsigned, expired };
 }
 
+// True when a regular-expression character sits outside the named parameter tokens ({id}, <id>, <int:id>). Reads the
+// gaps between tokens instead of deleting the tokens, so no text is ever rebuilt from what is left.
+const PARAM_TOKEN = /\{[A-Za-z_]\w*\}|<(?:\w+:)?[A-Za-z_]\w*>/g;
+const REGEX_CHAR = /[()[\]^$|+]/;
+function regexOutsideParams(p) {
+  let last = 0;
+  for (const m of p.matchAll(PARAM_TOKEN)) {
+    if (REGEX_CHAR.test(p.slice(last, m.index))) return true;
+    last = m.index + m[0].length;
+  }
+  return REGEX_CHAR.test(p.slice(last));
+}
+
 /**
  * Fill path parameters (:id, :id?, {id}, <id>, <int:id>, *) from `values`, else "1". Returns null for a path that is
  * not concrete (a regular expression, an unnamed group).
  */
 export function fillPath(path, values = {}) {
   const p = String(path || '');
-  if (!p.startsWith('/') || /[()[\]^$|+]/.test(p.replace(/\{[A-Za-z_][\w]*\}|<(?:\w+:)?[A-Za-z_]\w*>/g, ''))) return null;
+  if (!p.startsWith('/') || regexOutsideParams(p)) return null;
   const v = (name) => encodeURIComponent(values[name] ?? '1');
   return p.replace(/:([A-Za-z_]\w*)\??/g, (_, n) => v(n)).replace(/\{([A-Za-z_]\w*)\}/g, (_, n) => v(n))
     .replace(/<(?:\w+:)?([A-Za-z_]\w*)>/g, (_, n) => v(n)).replace(/\*+/g, 'x');

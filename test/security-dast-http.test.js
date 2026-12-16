@@ -22,6 +22,7 @@ import { listReceipts, getReceipt } from '../server/fleet/receipts.js';
 import { scanRepo } from '../server/security/scan.js';
 import { hipaaForScan } from '../server/security/hipaa.js';
 import { installSecurityRoutes } from '../server/security/routes.js';
+import { globalRateLimiter } from '../server/gateway/rate-limiter.js';
 import { currentDynamic } from '../server/security/dast/store.js';
 import * as D from '../client/src/panels/securityDynamic.js';
 import { createFakeDastRunner } from './helpers/dast-fake-runner.js';
@@ -86,6 +87,7 @@ const TOKEN_NAME = 'sec-dast-test';
 after(() => db.prepare('DELETE FROM access_tokens WHERE name = ?').run(TOKEN_NAME));
 const dast = { runner: createFakeDastRunner({ app: goodApp }), codeHashNow: null };
 const web = express();
+web.use(globalRateLimiter());   // as in server/runtime.js: the global limiter runs before every route
 web.use(express.json());
 web.use('/api', requireScopedApiAuth());
 installAccessRoutes(web);
