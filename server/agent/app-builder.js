@@ -1522,15 +1522,30 @@ Write every file the milestone lists. Write complete, working code with no place
           }
         }
         // Live bench: starter already wrote declared files; a scaffold/feature run that only listed/read them left the
-        // stub unchanged. Force a whole-file rewrite of the small declared JS (and src/app.js under a folder path) so
-        // the model must implement the SPEC before the milestone is judged.
+        // stub unchanged. Force a whole-file rewrite of the small declared JS so the model must implement the SPEC.
+        // Skip when the run already attempted a write-type tool on a covered path (including a failed find/replace):
+        // those go through the normal retry → rewrite path (r7 P1); forcing here would rewrite before the retry and
+        // leave attempt 2 with nothing to change.
         if (createMissing && requireDeclared && run.status === 'completed' && !cancelled()
           && (milestone.kind === 'scaffold' || milestone.kind === 'feature')) {
           const mid = await snapshotProject(cwd);
           const coversPath = p => file => (p.endsWith('/') ? fold(file).startsWith(fold(p)) : fold(file) === fold(p));
           const coversAny = file => milestone.paths.some(p => coversPath(p)(file));
           const touched = [...mid.keys()].some(file => before.get(file) !== mid.get(file) && coversAny(file));
-          if (!touched) {
+          let attemptedWrite = false;
+          if (run.id) {
+            try {
+              for (const event of agent.events?.(run.id) ?? []) {
+                if (event?.type !== 'tool_result' || !WRITE_TOOLS.has(event.data?.name)) continue;
+                const raw = event.data.path ?? event.data.arguments?.path ?? event.data.arguments?.from;
+                if (typeof raw !== 'string') continue;
+                const relative = raw.replace(/\\/g, '/').replace(/^\.\//, '');
+                const rel = relative.startsWith(`${request.project}/`) ? relative.slice(request.project.length + 1) : relative;
+                if (coversAny(rel)) { attemptedWrite = true; break; }
+              }
+            } catch { /* advisory */ }
+          }
+          if (!touched && !attemptedWrite) {
             const targets = await emptyMilestoneTargets(cwd, request, milestone, { maxFiles: 2 });
             if (targets.length) {
               const forced = await rewriteFiles(milestone, attempt, {
