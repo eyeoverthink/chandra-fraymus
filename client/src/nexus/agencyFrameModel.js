@@ -3,7 +3,7 @@
  * Mirrors server slot order for the ECS / Dev / Creative presets.
  */
 
-export const FRAME_PHASE = 'P0';
+export const FRAME_PHASE = 'P0+P1';
 
 export const PRESET_LAYOUTS = Object.freeze({
   ecs: {

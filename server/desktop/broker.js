@@ -224,8 +224,29 @@ export function createDesktopBroker({ db, driver, onRevoke = () => {}, onReceipt
     })();
     return creation.promise;
   }
+  function listActive() {
+    const active = [];
+    for (const grant of grants.values()) {
+      if (grant.state === 'active' && now() >= Math.min(grant.absoluteAt, grant.idleAt)) end(grant, 'expired');
+      if (grant.state === 'active') active.push(publicGrant(grant));
+    }
+    return active;
+  }
+  async function windowBounds(id, { signal } = {}) {
+    const grant = current(id);
+    if (!driver?.observe) fail('desktop_unavailable', 'Desktop driver cannot report window bounds', 503);
+    const snapshot = await driver.observe(grant.nativeId, { signal: signalFor(grant, signal), includeImage: false });
+    current(id);
+    signal?.throwIfAborted?.();
+    const bounds = snapshot?.window?.bounds;
+    if (!bounds || !['x', 'y', 'width', 'height'].every((k) => Number.isInteger(bounds[k]))) {
+      fail('desktop_capture_unavailable', 'Selected-window bounds are unavailable');
+    }
+    touch(grant);
+    return { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height };
+  }
   return {
-    health, createSession,
+    health, createSession, listActive, windowBounds,
     async windows(options) {
       if (!(await health()).available) return { windows: [] };
       const response = await driver.listWindows(options), items = Array.isArray(response) ? response : response.windows;

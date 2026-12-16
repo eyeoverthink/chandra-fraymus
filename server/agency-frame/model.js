@@ -1,7 +1,10 @@
 /**
- * Agency Frame (P0+) — spatial AI agency boundary.
+ * Agency Frame (P0 + P1) — spatial AI agency boundary.
  * Interior membership = what the model may see / tool against (when agencyActive).
- * Exterior = out of AI scope. No OS window manager here — in-app slots only.
+ * Exterior = out of AI scope.
+ *
+ * P0: in-app Nexus slots. P1: Windows-first OS hollow-rim overlay; docking =
+ * desktop-broker HWND grants; capture limited to frame AABB (see overlay.js).
  *
  * Runtime membership gating (desktop/browser/MCP/vision + similar) lives in gate.js
  * and is enforced from fleet tool execution when a session exists for the principal.
@@ -77,9 +80,9 @@ export const PRESETS = Object.freeze({
 export const PRIVACY_CONTRACT = Object.freeze({
   spatial: 'Model vision and tool context are limited to surfaces docked inside the Agency Frame membership set.',
   defaultDeny: 'Undocked Nexus chrome, drawer panels, and personal workspace outside the rim are out of AI scope.',
-  noOsOverlay: 'P0 is an in-app hollow frame only — not a Windows/OS overlay window manager (P1 later).',
+  osOverlay: 'P1 Windows-first OS hollow rim: membership = granted HWNDs via the desktop broker; capture limited to the frame AABB. Linux/macOS chrome is an honest no-op; logical AABB + capture bounds still apply when broker-backed.',
   seals: 'Frame membership composes with existing PHI seal and untrusted-observation envelopes; it does not replace them.',
-  enforcement: 'When an Agency Frame session exists and agency is active, fleet tools for desktop/browser/MCP/vision (and similar cast/carbon) run only if a matching surface is docked; paused agency refuses those actions.',
+  enforcement: 'When an Agency Frame session exists and agency is active, fleet tools for desktop/browser/MCP/vision (and similar cast/carbon) run only if a matching surface is docked; paused agency refuses those actions. OS overlay capture is refused outside the docked HWND AABB.',
 });
 
 function clampLimit(n, fallback = 24) {
@@ -149,6 +152,9 @@ export function dockedMembers(session) {
         label: slot.docked.label,
         source: slot.docked.source || 'frame',
         honest: slot.docked.honest || 'bound',
+        ...(slot.docked.meta && typeof slot.docked.meta === 'object'
+          ? { meta: slot.docked.meta }
+          : {}),
       });
     }
   }
@@ -282,19 +288,27 @@ export function publicSession(session) {
 export function contractDoc() {
   return {
     version: FRAME_VERSION,
-    phase: 'P0',
-    form: 'in-app Nexus Agency Frame',
+    phase: 'P0+P1',
+    form: 'in-app Nexus Agency Frame + Windows-first OS hollow-rim overlay',
     runtimeGate: {
       enabled: true,
       families: ['desktop', 'browser', 'mcp', 'vision', 'cast', 'carbon'],
       pausedRefuses: true,
       noSessionBypass: true,
     },
+    overlay: {
+      enabled: true,
+      docking: 'desktop-broker HWND grants (revoke/expiry reused)',
+      capture: 'frame AABB / docked membership only',
+      chrome: 'Windows layered rim; non-Windows no-op stub',
+      requireBroker: true,
+    },
     nonGoals: [
-      'OS overlay / HWND docking (P1)',
       '16384D absorption',
-      'Fake desktop window manager',
+      'Replace Constellation',
+      'New MCP transport',
       'Full desktop vision without grants',
+      'Fake desktop window manager',
     ],
     slots: SLOT_ORDER.map((id) => SLOT_DEFS[id]),
     presets: Object.values(PRESETS),

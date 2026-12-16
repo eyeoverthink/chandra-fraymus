@@ -596,8 +596,9 @@ export function installRuntime(app, { db, broadcast, workspace = WORKSPACE_ROOT,
   installChainRoutes(app, { broadcast, memoryBridge });
   app.use(musicRouter);
   installStreamingRoutes(app, { broadcast, memoryBridge, db, obsBridge });
-  // P0 Agency Frame: in-app hollow rim + docked Chandra surfaces (not an OS overlay)
+  // P0+P1 Agency Frame: in-app hollow rim + Windows-first OS overlay (HWND grants / AABB capture)
   installAgencyFrameRoutes(app, {
+    desktopBroker: desktop,
     health: () => desktop.health(),
     listTools: () => {
       try { return getImportedTools() || []; }

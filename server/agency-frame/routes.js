@@ -1,5 +1,6 @@
 /**
- * Agency Frame REST — P0 in-app hollow frame session + surface probes + gate check.
+ * Agency Frame REST — P0 in-app hollow frame session + surface probes + gate check
+ * + P1 OS overlay (membership/AABB/capture; Windows rim chrome).
  * Sessions are keyed by authenticated principal (or "local" on loopback).
  * GET reads never create a session (avoids activating the membership gate by accident).
  */
@@ -25,6 +26,7 @@ import {
   touchSession,
 } from './sessions.js';
 import { checkAgencyFrameToolAccess, classifyGatedTool, GATED_FAMILIES, honestForDock } from './gate.js';
+import { createAgencyFrameOverlay } from './overlay.js';
 
 function principalKey(req) {
   return String(req?.principal?.userId || 'local');
@@ -32,6 +34,12 @@ function principalKey(req) {
 
 export function installAgencyFrameRoutes(app, deps = {}) {
   const route = (fn) => (req, res, next) => Promise.resolve().then(() => fn(req, res)).catch(next);
+  const overlay = deps.overlay || createAgencyFrameOverlay({
+    desktopBroker: deps.desktopBroker ?? null,
+    platform: deps.platform,
+    chrome: deps.overlayChrome,
+    getSessionFor: (owner) => getSession(owner),
+  });
 
   function getOrCreate(owner, { preset = 'ecs' } = {}) {
     return getOrCreateSession(owner, { preset });
@@ -243,8 +251,76 @@ export function installAgencyFrameRoutes(app, deps = {}) {
     res.json({ runs: safe, honest: 'bound' });
   }));
 
+  // ── P1 OS overlay ──────────────────────────────────────────────────────────
+  app.get('/api/agency-frame/overlay', route(async (req, res) => {
+    const owner = principalKey(req);
+    // Read-only status; sync membership without forcing chrome start.
+    const status = await overlay.sync(owner, { redraw: false });
+    res.json(status);
+  }));
+
+  app.post('/api/agency-frame/overlay/start', route(async (req, res) => {
+    try {
+      const status = await overlay.start(principalKey(req));
+      res.json(status);
+    } catch (e) {
+      res.status(e.status || 400).json({ error: e.message, code: e.code || 'overlay_error' });
+    }
+  }));
+
+  app.post('/api/agency-frame/overlay/stop', route(async (req, res) => {
+    res.json(await overlay.stop(principalKey(req)));
+  }));
+
+  app.post('/api/agency-frame/overlay/sync', route(async (req, res) => {
+    const redraw = req.body?.redraw !== false;
+    res.json(await overlay.sync(principalKey(req), { redraw }));
+  }));
+
+  app.post('/api/agency-frame/overlay/dock', route(async (req, res) => {
+    const owner = principalKey(req);
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    try {
+      const docked = overlay.dockGrant(owner, {
+        sessionId: body.sessionId,
+        slotId: body.slotId || 'preview',
+        label: body.label,
+        bounds: body.bounds,
+      });
+      touchSession(owner);
+      const status = await overlay.sync(owner, { redraw: true });
+      res.json({ docked, overlay: status, session: publicSession(getSession(owner)) });
+    } catch (e) {
+      res.status(e.status || 400).json({ error: e.message, code: e.code || 'overlay_error' });
+    }
+  }));
+
+  app.post('/api/agency-frame/overlay/undock', route(async (req, res) => {
+    const owner = principalKey(req);
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    try {
+      const undocked = overlay.undockGrant(owner, { slotId: body.slotId || 'preview' });
+      touchSession(owner);
+      const status = await overlay.sync(owner, { redraw: true });
+      res.json({ undocked, overlay: status, session: publicSession(getSession(owner)) });
+    } catch (e) {
+      res.status(e.status || 400).json({ error: e.message, code: e.code || 'overlay_error' });
+    }
+  }));
+
+  app.post('/api/agency-frame/overlay/capture-check', route(async (req, res) => {
+    const body = req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : {};
+    const decision = overlay.checkCapture(principalKey(req), {
+      rect: body.rect,
+      point: body.point,
+      requireScreenshots: body.requireScreenshots !== false,
+    });
+    res.status(decision.allowed ? 200 : 403).json(decision);
+  }));
+
   return {
     getSession: (owner = 'local') => getSession(owner),
     resetSession: (preset = 'ecs', owner = 'local') => resetStoredSession(preset, owner),
+    overlay,
   };
 }
