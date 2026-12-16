@@ -13,6 +13,7 @@ import path from 'node:path';
 import * as fs from 'node:fs/promises';
 import { readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { FULLSTACK_STARTER_ROUTES } from './fullstack-overlay.js';
 
 const clip = (text, n) => { const s = String(text ?? ''); return s.length > n ? `${s.slice(0, n)}\n…[${s.length - n} more characters]` : s; };
 
@@ -120,15 +121,18 @@ createApp().listen(port, () => console.log(\`listening on http://localhost:\${po
 /**
  * HTTP routes named in the SPEC (e.g. `GET /health`, `POST /api/items`). Used so the starter's own tests fail until
  * the model implements those routes (live bench: a 404-only starter test "passed" while hidden acceptance needed /health).
- * Cap (default 3) keeps starter prompts small for tiny models; fullstack uses its own template tests instead.
+ * Cap (default 3) keeps starter prompts small for tiny models.
+ * `skip` is a Set of `"METHOD /path"` keys to ignore (fullstack: skip auth/webhook routes the starter already has so
+ * probes and rewrite hints target /api/tasks and /api/invoices instead of POST /api/register).
  */
-export function httpRoutesFromSpec(spec, { max = 3 } = {}) {
+export function httpRoutesFromSpec(spec, { max = 3, skip = null } = {}) {
   const seen = new Set(), out = [];
   for (const m of String(spec ?? '').matchAll(/\b(GET|POST|PUT|PATCH|DELETE)\s+(\/[A-Za-z0-9._~!$&'()*+,;=:@/%-]*)/gi)) {
     const method = m[1].toUpperCase(), pathName = m[2].replace(/[.,;:)\]}'"]+$/, '');
     if (!pathName || pathName === '/') continue;
     const key = `${method} ${pathName}`;
     if (seen.has(key)) continue;
+    if (skip?.has?.(key)) continue;
     seen.add(key);
     out.push({ method, path: pathName });
     if (out.length >= max) break;
@@ -215,10 +219,34 @@ function fullstackPackageJson(name) {
     scripts: { start: 'node src/server.js', test: 'node --test' } }, null, 2)}\n`;
 }
 
+/** Append failing domain-route probes to a fullstack starter test file (same shape as node-http probes). */
+function appendFullstackRouteProbes(testSource, routes) {
+  if (!routes.length) return testSource;
+  const blocks = routes.map(({ method, path: routePath }) => {
+    const name = `${method} ${routePath} is implemented (starter expects a non-404; edit src/app.js)`;
+    const nameLit = JSON.stringify(name);
+    const pathLit = JSON.stringify(routePath);
+    const methodLit = JSON.stringify(method);
+    const failMsg = JSON.stringify(`implement ${method} ${routePath} in createApp() (fullstack router)`);
+    return `
+test(${nameLit}, async () => {
+  const res = await call(${methodLit}, ${pathLit});
+  assert.notEqual(res.status, 404, ${failMsg});
+});`;
+  }).join('\n');
+  return `${String(testSource).replace(/\s+$/, '')}\n${blocks}\n`;
+}
+
 /** The starter files for a build, by relative path. Pure (the full-stack template is read from disk once). */
 export function starterFiles(request, { name } = {}) {
   const kind = starterKind(request), entry = appEntry(request?.spec);
-  if (kind === 'fullstack') return { kind, entry: 'src/app.js', files: { 'package.json': fullstackPackageJson(name ?? request?.project), ...fullstackTemplateFiles() } };
+  if (kind === 'fullstack') {
+    const files = { 'package.json': fullstackPackageJson(name ?? request?.project), ...fullstackTemplateFiles() };
+    // Domain routes only (skip auth/webhook the starter already has). Cap 8 keeps probes honest for tiny models.
+    const domain = httpRoutesFromSpec(request?.spec, { max: 8, skip: FULLSTACK_STARTER_ROUTES });
+    files['test/app.test.js'] = appendFullstackRouteProbes(files['test/app.test.js'], domain);
+    return { kind, entry: 'src/app.js', files };
+  }
   const pkg = { name: slug(name ?? request?.project), version: '0.1.0', private: true, type: 'module',
     scripts: { ...(kind === 'library' ? {} : { start: 'node src/server.js' }), test: 'node --test' },
     ...(kind === 'express' ? { dependencies: { express: '^4.21.2' } } : {}) };

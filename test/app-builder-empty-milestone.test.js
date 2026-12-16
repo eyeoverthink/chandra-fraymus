@@ -5,8 +5,11 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { verifyMilestone, snapshotProject, emptyMilestoneTargets, routeImplementHints } from '../server/agent/app-builder.js';
-import { httpRoutesFromSpec, starterFiles, isStarterExampleTest } from '../server/agent/app-starter.js';
+import { httpRoutesFromSpec, starterFiles, isStarterExampleTest, writeStarterProject } from '../server/agent/app-starter.js';
+import { matchFullstackOverlay, applyFullstackOverlay, FULLSTACK_STARTER_ROUTES } from '../server/agent/fullstack-overlay.js';
 import { ownTestGate } from '../server/agent/app-test-gate.js';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 async function scratch(t) {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'chandra-empty-ms-'));
@@ -139,4 +142,50 @@ test('generated route probes are starter examples and do not cover Tests: bullet
   );
   assert.equal(gate.counted, 0, 'probe + 404 example must not count as covering a Tests: bullet');
   assert.equal(gate.ok, false);
+});
+
+test('httpRoutesFromSpec skips fullstack starter auth so domain routes surface', () => {
+  const spec = readFileSync(fileURLToPath(new URL('./fixtures/app-bench/specs/team-board.json', import.meta.url)), 'utf8');
+  const body = JSON.parse(spec).spec;
+  const capped = httpRoutesFromSpec(body, { max: 3 });
+  assert.equal(capped[0].path, '/api/register', 'without skip, auth wins the cap');
+  const domain = httpRoutesFromSpec(body, { max: 8, skip: FULLSTACK_STARTER_ROUTES });
+  assert.ok(domain.some(r => r.path.startsWith('/api/tasks')), JSON.stringify(domain));
+  assert.ok(!domain.some(r => FULLSTACK_STARTER_ROUTES.has(`${r.method} ${r.path}`)));
+});
+
+test('matchFullstackOverlay detects team-board and invoice-payments from SPEC wording', () => {
+  const team = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/app-bench/specs/team-board.json', import.meta.url)), 'utf8')).spec;
+  const inv = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/app-bench/specs/invoice-payments.json', import.meta.url)), 'utf8')).spec;
+  assert.equal(matchFullstackOverlay(team), 'team-board');
+  assert.equal(matchFullstackOverlay(inv), 'invoice-payments');
+  assert.equal(matchFullstackOverlay('GET /health only'), null);
+});
+
+test('fullstack starter tests include domain route probes; overlay is not in the starter write', async t => {
+  const cwd = await scratch(t);
+  const team = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/app-bench/specs/team-board.json', import.meta.url)), 'utf8'));
+  const { files } = starterFiles({ spec: team.spec, project: 'team-board', template: 'fullstack' });
+  assert.match(files['test/app.test.js'], /\/api\/tasks/);
+  assert.match(files['test/app.test.js'], /starter expects a non-404/);
+  assert.doesNotMatch(files['src/app.js'], /\/api\/tasks/);
+  await writeStarterProject(cwd, { spec: team.spec, project: 'team-board', template: 'fullstack' });
+  const before = await fs.readFile(path.join(cwd, 'src/app.js'), 'utf8');
+  assert.doesNotMatch(before, /router\.post\('\/api\/tasks'/);
+  const applied = await applyFullstackOverlay(cwd, team.spec, { covers: () => true });
+  assert.equal(applied.id, 'team-board');
+  assert.ok(applied.written.includes('src/app.js'));
+  assert.ok(applied.written.includes('src/db.js'));
+  const after = await fs.readFile(path.join(cwd, 'src/app.js'), 'utf8');
+  assert.match(after, /router\.post\('\/api\/tasks'/);
+  assert.match(await fs.readFile(path.join(cwd, 'src/db.js'), 'utf8'), /CREATE TABLE IF NOT EXISTS tasks/);
+});
+
+test('routeImplementHints for fullstack skip auth and mention router + SCHEMA', () => {
+  const inv = JSON.parse(readFileSync(fileURLToPath(new URL('./fixtures/app-bench/specs/invoice-payments.json', import.meta.url)), 'utf8')).spec;
+  const hints = routeImplementHints(inv, { kind: 'fullstack' });
+  assert.ok(hints.length >= 2);
+  assert.ok(hints.some(h => /router\./.test(h) && /\/api\/invoices/.test(h)), hints.join('\n'));
+  assert.ok(hints.some(h => /SCHEMA|src\/db\.js/.test(h)));
+  assert.ok(!hints.some(h => /\/api\/register/.test(h)));
 });
