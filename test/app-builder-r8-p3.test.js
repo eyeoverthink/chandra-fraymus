@@ -191,10 +191,22 @@ test('fake model writes 1 test for a 5-bullet spec: the tests milestone is not c
 });
 
 test('when the retry adds the missing tests the tests milestone completes; a spec without a Tests item is not gated', { skip: !gitAvailable && 'git is not installed' }, async t => {
+  // Feature must change a declared file (scaffold/feature no longer pass empty when the starter already wrote them).
+  const touchApp = call('workspace.write', {
+    path: 'p3/src/app.js',
+    content: `import http from 'node:http';
+export function sendJson(res, status, body) { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body ?? {})); }
+export function createApp() {
+  return http.createServer((req, res) => sendJson(res, 404, { error: 'not found' }));
+}
+`,
+    overwrite: true,
+  });
   const pool = fakePool(async body => {
     if (isPlan(body)) return reply(JSON.stringify(PLAN));
     const goal = goalOf(body);
     if (toolMessages(body).length > 0) return reply('Done.');
+    if (/THIS MILESTONE \(1 of 2/.test(goal)) return reply('', [touchApp]);
     if (/THIS MILESTONE \(2 of 2/.test(goal)) return reply('', [call('workspace.write', { path: 'p3/test/app.test.js', content: /You are fixing/.test(goal) ? FIVE_TESTS : ONE_TEST, overwrite: true })]);
     return reply('Nothing to change.');
   });
@@ -206,7 +218,9 @@ test('when the retry adds the missing tests the tests milestone completes; a spe
   const plain = fakePool(async body => {
     if (isPlan(body)) return reply(JSON.stringify(PLAN));
     if (toolMessages(body).length > 0) return reply('Done.');
-    if (/THIS MILESTONE \(2 of 2/.test(goalOf(body))) return reply('', [call('workspace.write', { path: 'p3/test/app.test.js', content: ONE_TEST, overwrite: true })]);
+    const goal = goalOf(body);
+    if (/THIS MILESTONE \(1 of 2/.test(goal)) return reply('', [touchApp]);
+    if (/THIS MILESTONE \(2 of 2/.test(goal)) return reply('', [call('workspace.write', { path: 'p3/test/app.test.js', content: ONE_TEST, overwrite: true })]);
     return reply('Nothing to change.');
   });
   const second = await runBuild(t, plain, { spec: 'A tiny HTTP API with one test, Node built-ins only. Export createApp() from src/app.js.' });

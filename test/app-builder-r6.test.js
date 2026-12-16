@@ -77,12 +77,18 @@ test('the starter project is written only where files are missing, and its own e
   const second = await writeStarterProject(cwd, { spec: 'HTTP JSON API with POST /notes', project: 'app' });
   assert.deepEqual(second.written, []); assert.equal(second.kept.length, 4);
   assert.match(await fs.readFile(path.join(cwd, 'src/app.js'), 'utf8'), /the model edited this/, 'never overwritten');
-  // a fresh starter passes its own test, run exactly as the builder runs tests
+  // a fresh starter with no named routes: the 404 example passes under the permission model
   const cwd2 = path.join(workspace, 'app2'); await fs.mkdir(cwd2);
-  await writeStarterProject(cwd2, { spec: 'HTTP JSON API with POST /notes', project: 'app2' });
+  await writeStarterProject(cwd2, { spec: 'HTTP JSON API Export createApp() from src/app.js', project: 'app2' });
   const ran = await runConstrained(permissionTestArgs(cwd2), cwd2, { timeoutMs: 60_000 });
   assert.equal(ran.ok, true, `${ran.stdout}\n${ran.stderr}`);
   assert.match(ran.stdout, /pass 1/);
+  // a SPEC that names a route gets a starter assertion that fails until the model implements it (live-bench fix)
+  const cwd3 = path.join(workspace, 'app3'); await fs.mkdir(cwd3);
+  await writeStarterProject(cwd3, { spec: 'HTTP JSON API with POST /notes', project: 'app3' });
+  const named = await runConstrained(permissionTestArgs(cwd3), cwd3, { timeoutMs: 60_000 });
+  assert.equal(named.ok, false, 'starter route assertions must fail until createApp implements them');
+  assert.match(`${named.stdout}\n${named.stderr}`, /POST \/notes is implemented/);
 });
 
 test('a build writes and commits the starter before milestone 1, and every milestone prompt says to edit it', { skip: !gitAvailable && 'git is not installed' }, async t => {

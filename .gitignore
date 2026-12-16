@@ -16,6 +16,9 @@ __pycache__/
 # head-to-head harness raw runs (results/ is kept)
 scripts/h2h/runs/
 
+# app-builder real-model bench scratch workspaces (see docs/APP-BUILDER-BENCH.md)
+test/fixtures/app-bench/runs/
+
 # Media providers (feat/media-canvas-timeline): real configs and recipes stay local
 config/media-providers.json
 config/media-recipes/*
