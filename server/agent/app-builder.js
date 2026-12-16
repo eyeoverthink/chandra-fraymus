@@ -22,7 +22,7 @@ import { normalizePlanEntries, PLAN_OPS } from './plan-approval.js';
 import { AgentError, fail } from './schema.js';
 import { beginSandboxedRun, sandboxChildEnv } from '../local-operator.js';
 import { DATA_DIR } from '../config.js';
-import { writeStarterProject, starterNote, fixProjectEsm, importProblems, repairMissingExports, appThrowing, retryGoal, createFilesGoal, filesMentioned, rewritePrompt, extractFileContent, fixPromptCap, firstFailure, lineCount, SMALL_FILE_LINES, STARTER_TEMPLATES, guardStarterExports, appEntry, httpRoutesFromSpec } from './app-starter.js';
+import { writeStarterProject, starterNote, fixProjectEsm, importProblems, repairMissingExports, appThrowing, retryGoal, createFilesGoal, filesMentioned, rewritePrompt, extractFileContent, fixPromptCap, firstFailure, lineCount, SMALL_FILE_LINES, STARTER_TEMPLATES, guardStarterExports, appEntry, httpRoutesFromSpec, starterKind } from './app-starter.js';
 import { specRequirements, checkOwnTests, ownTestProblems, requiredTestsNote, numberedRequirements, countOwnTests, ownTestCountGate } from './app-test-gate.js';
 import { APP_AGENT_BUDGET, APP_BUDGET_LIMITS } from './budget.js';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -733,8 +733,12 @@ export async function verifyMilestone({ cwd, project, milestone, before, after, 
       && declaredFiles.length === 0
       && milestone.paths.some(p => p.endsWith('/'))
       && [...before.keys()].some(covers);
+    // Scaffold/feature must create or change content — a deletion-only attempt does not satisfy the edit gate
+    // (otherwise force-rewrite is skipped and the starter stub stays).
     const mustEdit = kind === 'scaffold' || kind === 'feature';
-    if (![...changed, ...deleted].some(covers) && (mustEdit || (!allExisted && !folderCovered))) {
+    if (mustEdit) {
+      if (![...changed].some(covers)) problems.push('no file declared for this milestone was created or changed');
+    } else if (![...changed, ...deleted].some(covers) && (!allExisted && !folderCovered)) {
       problems.push('no file declared for this milestone was created or changed');
     }
   }
@@ -789,15 +793,15 @@ export async function emptyMilestoneTargets(cwd, request, milestone, { maxFiles 
   const covers = file => milestone.paths.some(p => (p.endsWith('/') ? fold(file).startsWith(fold(p)) : fold(file) === fold(p)));
   const candidates = [];
   const consider = async rel => {
-    if (!rel || candidates.includes(rel) || !/\.[cm]?js$/i.test(rel)) return;
-    if (!covers(rel) && fold(rel) !== fold(entry)) return;
+    // Stay inside the milestone's declared paths only (never pull an out-of-scope app entry).
+    if (!rel || candidates.includes(rel) || !/\.[cm]?js$/i.test(rel) || !covers(rel)) return;
     try {
       const text = await fs.readFile(path.join(cwd, ...rel.split('/')), 'utf8');
       if (lineCount(text) > SMALL_FILE_LINES) return;
       candidates.push(rel);
     } catch { /* missing */ }
   };
-  await consider(entry);
+  if (covers(entry)) await consider(entry);
   for (const file of known.filter(covers).sort()) {
     if (candidates.length >= maxFiles) break;
     await consider(file);
@@ -808,11 +812,21 @@ export async function emptyMilestoneTargets(cwd, request, milestone, { maxFiles 
 /**
  * Concrete route-implementation reminders for empty-milestone / fix rewrites (live bench: 1.5B models rewrote
  * src/app.js with only comments about /health and left the 404 fallback). Pure.
+ * `kind` selects Express (`app.get`) vs bare `node:http` (`sendJson`) so hints match the starter.
  */
-export function routeImplementHints(spec) {
+export function routeImplementHints(spec, { kind = null } = {}) {
+  const express = kind === 'express';
   return httpRoutesFromSpec(spec).map(({ method, path: routePath }) => {
+    const pathLit = JSON.stringify(routePath);
     if (method === 'GET' && /\/health$/i.test(routePath)) {
-      return `REQUIRED CODE (add inside createApp, BEFORE the 404 fallback; do not leave as a comment): if (req.method === 'GET' && url.pathname === '/health') return sendJson(res, 200, { ok: true });`;
+      if (express) {
+        return `REQUIRED CODE (in createApp, before the 404 handler; real code not a comment): app.get(${pathLit}, (req, res) => res.status(200).json({ ok: true }));`;
+      }
+      return `REQUIRED CODE (add inside createApp, BEFORE the 404 fallback; do not leave as a comment): if (req.method === 'GET' && url.pathname === ${pathLit}) return sendJson(res, 200, { ok: true });`;
+    }
+    const verb = method.toLowerCase();
+    if (express) {
+      return `REQUIRED: implement ${method} ${routePath} with app.${verb}(${pathLit}, ...) before the 404 handler (real code, not a comment).`;
     }
     return `REQUIRED: implement ${method} ${routePath} inside createApp() before the 404 fallback (real code, not a comment).`;
   });
@@ -1265,14 +1279,18 @@ export function createAppBuilder({ db, agent, git = defaultGit, npm = defaultNpm
     const next = update(id, { status: 'running', result: { milestones: [], startedAt: Date.now() } });
     const work = execute(id).catch(error => { if (!BUILD_DONE.has(read(id)?.status)) update(id, { status: 'failed', error: `${error.code ?? 'build_failed'}: ${String(error.message).slice(0, 500)}` }); })
       .finally(() => running.delete(id));
-    running.set(id, { promise: work, cancelled: false, runId: null });
+    running.set(id, { promise: work, cancelled: false, runId: null, abort: new AbortController() });
     return next;
   }
   function cancel(id) {
     const row = read(id); if (!row) fail('build_not_found', 'Build not found');
     if (BUILD_DONE.has(row.status)) return view(row);
     const live = running.get(id);
-    if (live) { live.cancelled = true; if (live.runId) { try { agent.cancel(live.runId); } catch { /* already terminal */ } } }
+    if (live) {
+      live.cancelled = true;
+      try { live.abort?.abort(); } catch { /* already aborted */ }
+      if (live.runId) { try { agent.cancel(live.runId); } catch { /* already terminal */ } }
+    }
     return update(id, { status: 'cancelled' });
   }
 
@@ -1459,6 +1477,7 @@ Write every file the milestone lists. Write complete, working code with no place
       const step = { files: [] }, used = { inputTokens: 0, outputTokens: 0 };
       let status = 'completed', error = null, provider = request.provider ?? null, model = request.model ?? null;
       const rootReal = await fs.realpath(cwd);
+      const signal = running.get(id)?.abort?.signal;
       for (const rel of files) {
         if (cancelled()) { status = 'cancelled'; break; }
         if (!approvedCovers(rel)) { step.files.push({ file: rel, written: false, reason: 'not an approved path of this build' }); continue; }
@@ -1476,12 +1495,35 @@ Write every file the milestone lists. Write complete, working code with no place
         if (!prompt) { step.files.push({ file: rel, written: false, reason: 'too large to send whole within the prompt cap' }); continue; }
         notePrompt('rewrite', milestone, attempt, prompt.chars);
         let answer;
-        try { answer = await agent.complete({ provider: request.provider, model: request.model, messages: prompt.messages, maxOutputTokens: 4096 }); }
-        catch (e) { status = 'failed'; error = { code: e.code ?? 'rewrite_failed', message: String(e.message).slice(0, 300) }; step.files.push({ file: rel, written: false, promptChars: prompt.chars, reason: error.code }); break; }
+        try {
+          answer = await agent.complete({
+            provider: request.provider, model: request.model, messages: prompt.messages, maxOutputTokens: 4096,
+            ...(signal ? { signal } : {}),
+          });
+        } catch (e) {
+          if (cancelled() || e?.name === 'AbortError' || signal?.aborted) {
+            status = 'cancelled';
+            step.files.push({ file: rel, written: false, promptChars: prompt.chars, reason: 'cancelled' });
+            break;
+          }
+          status = 'failed'; error = { code: e.code ?? 'rewrite_failed', message: String(e.message).slice(0, 300) };
+          step.files.push({ file: rel, written: false, promptChars: prompt.chars, reason: error.code });
+          break;
+        }
+        if (cancelled()) { status = 'cancelled'; step.files.push({ file: rel, written: false, promptChars: prompt.chars, reason: 'cancelled' }); break; }
         used.inputTokens += Number(answer.usage?.inputTokens) || 0; used.outputTokens += Number(answer.usage?.outputTokens) || 0;
         provider = answer.provider ?? provider; model = answer.model ?? model;
         const text = extractFileContent(answer.text);
         if (!text) { step.files.push({ file: rel, written: false, promptChars: prompt.chars, reason: 'empty reply' }); continue; }
+        // Do not clobber a concurrent edit that landed while the model was rewriting.
+        try {
+          const current = await fs.readFile(absolute, 'utf8');
+          if (current !== content) {
+            step.files.push({ file: rel, written: false, promptChars: prompt.chars, reason: 'file changed since rewrite started' });
+            continue;
+          }
+        } catch { /* missing: ok to write */ }
+        if (cancelled()) { status = 'cancelled'; step.files.push({ file: rel, written: false, promptChars: prompt.chars, reason: 'cancelled' }); break; }
         await fs.writeFile(absolute, text);
         step.files.push({ file: rel, written: true, promptChars: prompt.chars, lines: lineCount(text) });
       }
@@ -1532,11 +1574,13 @@ Write every file the milestone lists. Write complete, working code with no place
           const coversPath = p => file => (p.endsWith('/') ? fold(file).startsWith(fold(p)) : fold(file) === fold(p));
           const coversAny = file => milestone.paths.some(p => coversPath(p)(file));
           const touched = [...mid.keys()].some(file => before.get(file) !== mid.get(file) && coversAny(file));
+          // Content writes only — a delete-only run must still force rewrite (deletion ≠ edit for the gate).
+          const CONTENT_WRITE = new Set(['workspace.write', 'workspace.replace', 'workspace.edit', 'workspace.rename']);
           let attemptedWrite = false;
           if (run.id) {
             try {
               for (const event of agent.events?.(run.id) ?? []) {
-                if (event?.type !== 'tool_result' || !WRITE_TOOLS.has(event.data?.name)) continue;
+                if (event?.type !== 'tool_result' || !CONTENT_WRITE.has(event.data?.name)) continue;
                 const raw = event.data.path ?? event.data.arguments?.path ?? event.data.arguments?.from;
                 if (typeof raw !== 'string') continue;
                 const relative = raw.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -1548,11 +1592,12 @@ Write every file the milestone lists. Write complete, working code with no place
           if (!touched && !attemptedWrite) {
             const targets = await emptyMilestoneTargets(cwd, request, milestone, { maxFiles: 2 });
             if (targets.length) {
+              const hintKind = result.starter?.kind ?? starterKind(request);
               const forced = await rewriteFiles(milestone, attempt, {
                 files: targets,
                 reasons: [
                   'no file declared for this milestone was created or changed — the starter already wrote these paths; rewrite them to implement the SPEC (this is the builder forcing a whole-file rewrite)',
-                  ...routeImplementHints(request.spec),
+                  ...routeImplementHints(request.spec, { kind: hintKind }),
                 ],
               });
               rewriteStep = forced.step;
@@ -1617,14 +1662,20 @@ Write every file the milestone lists. Write complete, working code with no place
         } catch (error) { testGate = { error: String(error.message).slice(0, 200) }; }
         result.ownTestGate = testGate;
       }
-      const ok = run.status === 'completed' && verification.problems.length === 0;
-      const record = { index: milestone.index, title: milestone.title, kind: milestone.kind, attempt, runId: run.id, status: ok ? 'completed' : run.status === 'cancelled' ? 'cancelled' : 'failed', runStatus: run.status,
+      const wasCancelled = run.status === 'cancelled' || cancelled();
+      const ok = !wasCancelled && run.status === 'completed' && verification.problems.length === 0;
+      const record = { index: milestone.index, title: milestone.title, kind: milestone.kind, attempt, runId: run.id, status: ok ? 'completed' : wasCancelled ? 'cancelled' : 'failed', runStatus: run.status,
         ...(run.error ? { error: run.error } : {}), verification: { ok, problems: verification.problems.slice(0, 12), warnings: verification.warnings ?? [], changed: verification.changed.slice(0, 40), unchanged: verification.unchanged, changedOutsidePlan: verification.changedOutsidePlan.slice(0, 20), ...(verification.parseSkipped?.length ? { parseSkipped: verification.parseSkipped.slice(0, 10) } : {}) },
         ...(restored.length ? { restored } : {}), ...(replaceFailures.length ? { replaceFailures } : {}), ...(rewriteStep ? { mode: 'rewrite', rewrite: rewriteStep } : {}), ...(testGate ? { ownTestGate: testGate } : {}),
         ...(esmFixups.length ? { esmFixups } : {}), ...(createStep ? { createStep } : {}), ...(goal ? { compactContext: { goalChars: goal.length, fresh, cap: promptCap } } : {}),
         usage: run.usage, provider: run.provider, model: run.model };
-      try { record.commit = await commit(cwd, commitMessage ?? `Milestone ${milestone.index + 1}: ${milestone.title}${attempt > 1 ? ` (retry ${attempt - 1})` : ''}${ok ? '' : ' (check failed)'}`); }
-      catch (error) { record.commit = { committed: false, error: String(error.stderr || error.message).slice(0, 500) }; }
+      // Never commit a cancelled rewrite (partial model output must not land in the project history).
+      if (wasCancelled) {
+        record.commit = { committed: false, reason: 'cancelled' };
+      } else {
+        try { record.commit = await commit(cwd, commitMessage ?? `Milestone ${milestone.index + 1}: ${milestone.title}${attempt > 1 ? ` (retry ${attempt - 1})` : ''}${ok ? '' : ' (check failed)'}`); }
+        catch (error) { record.commit = { committed: false, error: String(error.stderr || error.message).slice(0, 500) }; }
+      }
       result.milestones.push(record);
       addUsage(run.usage);
       for (const r of extraRuns) addUsage(r.usage);
@@ -1777,7 +1828,7 @@ Write every file the milestone lists. Write complete, working code with no place
       // Live bench: a failing starter route test (GET /health → 404) means src/app.js still has the stub — force a
       // whole-file rewrite with concrete route hints instead of another tool-using fix that small models leave empty.
       const routeFail = /\/health|is implemented \(starter expects/i.test(firstFailure(output, 800));
-      const routeHints = routeImplementHints(request.spec);
+      const routeHints = routeImplementHints(request.spec, { kind: result.starter?.kind ?? starterKind(request) });
       if (routeFail && routeHints.length) {
         for (const hint of routeHints) if (!currentFirst.includes(hint)) currentFirst.push(hint);
       }

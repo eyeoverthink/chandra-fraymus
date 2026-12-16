@@ -120,6 +120,7 @@ createApp().listen(port, () => console.log(\`listening on http://localhost:\${po
 /**
  * HTTP routes named in the SPEC (e.g. `GET /health`, `POST /api/items`). Used so the starter's own tests fail until
  * the model implements those routes (live bench: a 404-only starter test "passed" while hidden acceptance needed /health).
+ * Cap (default 3) keeps starter prompts small for tiny models; fullstack uses its own template tests instead.
  */
 export function httpRoutesFromSpec(spec, { max = 3 } = {}) {
   const seen = new Set(), out = [];
@@ -134,21 +135,31 @@ export function httpRoutesFromSpec(spec, { max = 3 } = {}) {
   }
   return out;
 }
+/** True for the builder's generic examples and generated route probes (never count as covering a Tests: bullet). */
+export function isStarterExampleTest(name) {
+  const n = String(name ?? '');
+  return n === 'an unknown route is 404 with a JSON error' || n === 'hello greets by name'
+    || / is implemented \(starter expects a non-404/.test(n);
+}
 const httpTest = (entry, routes = []) => {
   const routeTests = routes.map(({ method, path: routePath }) => {
     const name = `${method} ${routePath} is implemented (starter expects a non-404; edit src/app.js)`;
+    const nameLit = JSON.stringify(name);
+    const pathLit = JSON.stringify(routePath);
+    const methodLit = JSON.stringify(method);
+    const failMsg = JSON.stringify(`implement ${method} ${routePath} in createApp()`);
     if (method === 'GET' && /\/health$/i.test(routePath)) {
       return `
-test('${name}', async () => {
-  const res = await fetch(\`\${base}${routePath}\`);
+test(${nameLit}, async () => {
+  const res = await fetch(base + ${pathLit});
   assert.equal(res.status, 200);
   assert.deepEqual(await res.json(), { ok: true });
 });`;
     }
     return `
-test('${name}', async () => {
-  const res = await fetch(\`\${base}${routePath}\`, { method: '${method}' });
-  assert.notEqual(res.status, 404, 'implement ${method} ${routePath} in createApp()');
+test(${nameLit}, async () => {
+  const res = await fetch(base + ${pathLit}, { method: ${methodLit} });
+  assert.notEqual(res.status, 404, ${failMsg});
 });`;
   }).join('\n');
   return `// Example test written by the app builder. Tests run with "node --test" (node:test, not jest).

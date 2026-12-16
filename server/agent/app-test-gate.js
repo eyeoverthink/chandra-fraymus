@@ -14,6 +14,8 @@ import path from 'node:path';
 import * as fs from 'node:fs/promises';
 
 // The examples the builder's own starters write: generic, never counted as covering a spec bullet.
+import { isStarterExampleTest } from './app-starter.js';
+
 export const STARTER_EXAMPLE_TESTS = new Set(['an unknown route is 404 with a JSON error', 'hello greets by name']);
 
 const STOP = new Set(('a an the and or but nor of to in on at by for from with without into onto over under than then that this these those it its is are be been '
@@ -336,7 +338,7 @@ export function ownTestGate(requirements, sources) {
     const touching = appTouchingNames(String(content));
     for (const c of testCasesIn(String(content))) {
       if (c.skipped) continue;
-      cases.push({ file, ...c, example: STARTER_EXAMPLE_TESTS.has(c.name), ...testStrength(c.body, touching) });
+      cases.push({ file, ...c, example: isStarterExampleTest(c.name), ...testStrength(c.body, touching) });
     }
   }
   const weak = cases.filter(c => !c.exercises || !c.asserts).map(c => ({ file: c.file, name: c.name.slice(0, 160), why: !c.exercises ? 'does not call the app (no fetch / http request / call of a project function)' : 'asserts nothing but literals' }));
@@ -396,7 +398,7 @@ export async function countOwnTests(cwd) {
   let tests = 0, examples = 0;
   for (const file of files) {
     let src; try { src = await fs.readFile(path.join(cwd, ...file.split('/')), 'utf8'); } catch { continue; }
-    for (const c of testCasesIn(src)) { if (c.skipped) continue; if (STARTER_EXAMPLE_TESTS.has(c.name)) examples++; else tests++; }
+    for (const c of testCasesIn(src)) { if (c.skipped) continue; if (isStarterExampleTest(c.name)) examples++; else tests++; }
   }
   return { tests, examples, files };
 }
