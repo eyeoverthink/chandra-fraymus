@@ -422,7 +422,7 @@ export default function AgencyFrame({ wsEvent, onOpenDrawer }) {
         <div>
           <div style={{ fontSize: 18, fontWeight: 700, letterSpacing: 1.2, color: '#e8e8f0' }}>Agency Frame</div>
           <div style={{ fontSize: 11, color: '#6b6b7a' }}>
-            Hollow rim = AI scope · exterior = private · {FRAME_PHASE} in-app (no OS overlay)
+            Hollow rim = AI scope · exterior = private · {FRAME_PHASE} Windows-first OS overlay
           </div>
         </div>
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, flexWrap: 'wrap' }}>

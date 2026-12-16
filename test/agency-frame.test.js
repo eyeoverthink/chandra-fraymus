@@ -34,9 +34,10 @@ import {
 test('contract documents P0 hollow frame privacy and non-goals', () => {
   const doc = contractDoc();
   assert.equal(doc.version, FRAME_VERSION);
-  assert.equal(doc.phase, 'P0');
+  assert.equal(doc.phase, 'P0+P1');
+  assert.ok(doc.overlay?.requireBroker);
   assert.ok(doc.nonGoals.some((g) => /16384D/i.test(g)));
-  assert.ok(doc.nonGoals.some((g) => /OS overlay/i.test(g)));
+  assert.ok(doc.nonGoals.some((g) => /Constellation/i.test(g)));
   assert.ok(doc.nonGoals.some((g) => /window manager/i.test(g)));
   assert.equal(doc.runtimeGate?.enabled, true);
   assert.ok(doc.runtimeGate.families.includes('browser'));
@@ -65,6 +66,14 @@ test('session membership only counts docked active slots and clears when paused'
   assert.equal(aiCanSeeCount(session), 0);
   assert.ok(session.autoSuppressed.includes('code'));
   assert.equal(publicSession(session).outsideScope.label, 'Outside AI scope');
+});
+
+test('dock/undock reject prototype-pollution slot keys', () => {
+  const session = createSession({ preset: 'dev' });
+  for (const bad of ['__proto__', 'constructor', 'prototype', 'toString']) {
+    assert.throws(() => dockSurface(session, { slotId: bad, surface: 'browser' }), /Unknown/);
+    assert.throws(() => undockSurface(session, bad), /Unknown/);
+  }
 });
 
 test('dock rejects unknown slots and inactive preset slots', () => {
@@ -210,7 +219,7 @@ test('REST: read-only GET, bind mutates, dock/undock stick, agency toggle, idemp
 
   const contract = await request('GET', '/api/agency-frame');
   assert.equal(contract.status, 200);
-  assert.equal(contract.json.phase, 'P0');
+  assert.equal(contract.json.phase, 'P0+P1');
   assert.ok(contract.json.privacy.spatial);
   assert.equal(contract.json.session, null, 'GET contract does not create a session');
 
@@ -254,7 +263,7 @@ test('REST: read-only GET, bind mutates, dock/undock stick, agency toggle, idemp
 });
 
 test('client layout model: clock, ECS A|B|C, membership badge, outside copy', () => {
-  assert.equal(FRAME_PHASE, 'P0');
+  assert.equal(FRAME_PHASE, 'P0+P1');
   const clock = formatFrameClock(new Date('2026-12-07T20:48:00-08:00'), 'America/Los_Angeles');
   assert.match(clock, /12\/7\/26/);
   assert.match(clock, /8:48/);

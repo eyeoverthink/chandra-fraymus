@@ -540,6 +540,8 @@ export const ADMIN_API_ROUTES = [
   /^\/api\/desktop(\/|$)/i,                    // desktop control sessions
   // Agency Frame policy mutations (shared membership / privacy UX) — not run-scoped
   /^\/api\/agency-frame\/session(\/|$)/i,
+  // Agency Frame P1 OS overlay start/stop/dock/capture policy — admin
+  /^\/api\/agency-frame\/overlay(\/|$)/i,
   /^\/api\/db-optimize(\/|$)/i,                // caller SQL (explain), schema changes, retention deletes, vacuum
   /^\/api\/(integrity|perspective)\/plasmid\/restore\/?$/i,   // overwrite state from a caller-named file
   /^\/api\/resilience\/backups(\/|$)/i,        // full database copies
