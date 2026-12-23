@@ -29,7 +29,7 @@
     "lighthouse": "13.7.0",
     "multer": "^2.5.0",
     "nodemailer": "10.6.3",
-    "parse5": "8.0.1",
+    "parse5": "8.1.1",
     "pdfjs-dist": "6.4.299",
     "puppeteer": "^26.0.0",
     "sharp": "^0.35.5",
