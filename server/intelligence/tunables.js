@@ -56,6 +56,8 @@ export const REGISTRY = {
   'agi.bench_per_family': { env: 'AGI_BENCH_PER_FAMILY', default: 2, min: 1, max: 6, step: 1, unit: 'tasks', module: 'general-intelligence.js', effect: 'raising it makes each capability benchmark less noisy (more fresh problems per family) at the cost of more model calls per run' },
   'agi.bench_interval_ms': { env: 'AGI_BENCH_INTERVAL_MS', default: 21600000, min: 3600000, max: 172800000, step: 3600000, unit: 'ms', module: 'general-intelligence.js', slows: 'up', effect: 'lowering it measures the g-score more often (faster strategy learning, more GPU time taken from goals)' },
   'agi.lessons_per_day': { env: 'AGI_LESSONS_PER_DAY', default: 2, min: 0, max: 6, step: 1, unit: 'lessons', module: 'general-intelligence.js', slows: 'down', effect: 'raising it lets more reasoning lessons be distilled from benchmark failures and A/B-tested each day (each test costs ~12 model calls)' },
+  'dreams.translate_per_day': { env: 'DREAM_TRANSLATE_PER_DAY', default: 24, min: 4, max: 80, step: 4, unit: 'dreams', module: 'dream-bridge.js', slows: 'down', effect: 'raising it lets the dream bridge translate more kept dreams per day (each costs one model call); the bridge processes more per tick when a backlog exists' },
+  'dreams.catchup_multiplier': { env: 'DREAM_CATCHUP_MULTIPLIER', default: 3, min: 1, max: 8, step: 1, unit: 'x', module: 'dream-bridge.js', slows: 'down', effect: 'how many times the normal per-run batch size to process when the backlog exceeds 20 dreams; 1 disables catch-up' },
 };
 export const TUNABLE_NAMES = Object.keys(REGISTRY);
 

@@ -21,6 +21,7 @@ import { join, resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { translateItem, moduleList, functionsByModule } from './research-scout.js';
 import { isResourceConstrained } from './resource-envelope.js';
+import { tunable } from './tunables.js';
 import { flatSeconds } from '../media/flat/plan.js';
 import { voiceBreaker, shouldStartDreamReel } from '../media/voice-breaker.js';
 
@@ -28,13 +29,22 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const now = () => Date.now();
 const H = 3600_000;
 const ENABLED = process.env.DREAM_BRIDGE !== '0';
-const TRANSLATE_PER_RUN = Math.max(1, parseInt(process.env.DREAM_TRANSLATE_PER_RUN, 10) || 2);
-const TRANSLATE_PER_DAY = Math.max(1, parseInt(process.env.DREAM_TRANSLATE_PER_DAY, 10) || 8);
+const TRANSLATE_PER_RUN = Math.max(1, parseInt(process.env.DREAM_TRANSLATE_PER_RUN, 10) || 4);
 const BRIDGE_INTERVAL_MS = Math.max(5 * 60_000, parseInt(process.env.DREAM_BRIDGE_INTERVAL_MS, 10) || H);
+const CATCHUP_INTERVAL_MS = Math.max(2 * 60_000, Math.round(BRIDGE_INTERVAL_MS / 3));
+const BACKLOG_THRESHOLD = 20;
 const REEL_MIN_LESSONS = Math.max(1, parseInt(process.env.DREAM_REEL_MIN_LESSONS, 10) || 3);
 const REEL_MAX_LESSONS = Math.max(1, parseInt(process.env.DREAM_REEL_MAX_LESSONS, 10) || 6);
 const REEL_GAP_MS = Math.max(H, parseInt(process.env.DREAM_REEL_GAP_MS, 10) || 20 * H);
 export const DREAM_RELEVANCE = 0.9;      // ahead of most papers in the kernel's queue, below nothing a person set
+
+const translatePerDay = () => Math.max(4, Math.round(tunable('dreams.translate_per_day', 24)));
+const catchupMultiplier = () => Math.max(1, Math.round(tunable('dreams.catchup_multiplier', 3)));
+
+function backlogSize() {
+  try { return db.prepare("SELECT COUNT(*) n FROM research_items WHERE source = 'dream' AND status = 'dream_new'").get().n; }
+  catch { return 0; }
+}
 
 // ─── pure ───────────────────────────────────────────────────────────
 
@@ -224,11 +234,14 @@ export async function runDreamBridge({ max = TRANSLATE_PER_RUN, force = false } 
   bridging = true;
   try {
     const queued = enqueueDreams();
+    const dailyCap = translatePerDay();
     const today = db.prepare("SELECT COUNT(*) n FROM research_items WHERE source = 'dream' AND status IN ('translated', 'ignored') AND fetched_at > ?").get(now() - 24 * H).n;
-    const room = force ? max : Math.max(0, Math.min(max, TRANSLATE_PER_DAY - today));
+    const backlog = backlogSize();
+    const effectiveMax = force ? max : (backlog > BACKLOG_THRESHOLD ? max * catchupMultiplier() : max);
+    const room = force ? effectiveMax : Math.max(0, Math.min(effectiveMax, dailyCap - today));
     const waiting = db.prepare("SELECT id, title, abstract FROM research_items WHERE source = 'dream' AND status = 'dream_new' ORDER BY published_at ASC LIMIT ?").all(room);
     const out = await translateRows(waiting);
-    return { ran: true, ...queued, translatedToday: today, translated: out };
+    return { ran: true, ...queued, translatedToday: today, dailyCap, backlog, translated: out };
   } finally { bridging = false; }
 }
 
@@ -294,11 +307,14 @@ export function dreamBridgeStatus() {
       WHERE i.source = 'dream' AND i.status != 'dream_new' ORDER BY i.fetched_at DESC LIMIT 10`).all();
     const reels = db.prepare('SELECT id, lessons, status, file, seconds, error, created_at, finished_at FROM dream_reels ORDER BY created_at DESC LIMIT 10').all();
     const kept = db.prepare("SELECT COUNT(*) n FROM agent_memories WHERE category = 'dream' AND source = 'daemon-dream-grounded'").get().n;
-    return { enabled: ENABLED, keptDreams: kept, items, proposals, recent, reels, running: !!timer, limits: { perRun: TRANSLATE_PER_RUN, perDay: TRANSLATE_PER_DAY, reelMin: REEL_MIN_LESSONS, reelMax: REEL_MAX_LESSONS, reelGapH: REEL_GAP_MS / H } };
+    const pending = backlogSize();
+    return { enabled: ENABLED, keptDreams: kept, items, proposals, recent, reels, running: !!timer, backlog: pending, catchingUp: pending > BACKLOG_THRESHOLD,
+      limits: { perRun: TRANSLATE_PER_RUN, perDay: translatePerDay(), catchupMultiplier: catchupMultiplier(), backlogThreshold: BACKLOG_THRESHOLD, reelMin: REEL_MIN_LESSONS, reelMax: REEL_MAX_LESSONS, reelGapH: REEL_GAP_MS / H } };
   } catch (e) { return { error: e.message }; }
 }
 
 let timer = null;
+let catchupTimer = null;
 export function startDreamBridge() {
   if (!ENABLED || timer) return { started: false };
   migrateDreamBridge();
@@ -306,13 +322,27 @@ export function startDreamBridge() {
     try { settleReels(); } catch (e) { console.error('[dream-bridge] settle:', e.message); }
     try { await runDreamBridge(); } catch (e) { console.error('[dream-bridge] run:', e.message); }
     try { await makeDreamReel(); } catch (e) { console.error('[dream-bridge] reel:', e.message); }
+    scheduleCatchup();
   };
   timer = setInterval(tick, BRIDGE_INTERVAL_MS);
   timer.unref?.();
   setTimeout(tick, 120_000).unref?.();
-  return { started: true, intervalMs: BRIDGE_INTERVAL_MS };
+  return { started: true, intervalMs: BRIDGE_INTERVAL_MS, catchupIntervalMs: CATCHUP_INTERVAL_MS };
 }
-export function stopDreamBridge() { if (timer) clearInterval(timer); timer = null; }
+function scheduleCatchup() {
+  if (catchupTimer) return;
+  const pending = backlogSize();
+  if (pending <= BACKLOG_THRESHOLD) return;
+  console.log(`[dream-bridge] backlog ${pending} > ${BACKLOG_THRESHOLD}, scheduling catch-up tick in ${Math.round(CATCHUP_INTERVAL_MS / 60000)} min`);
+  catchupTimer = setTimeout(async () => {
+    catchupTimer = null;
+    if (bridging || isResourceConstrained()) return;
+    try { await runDreamBridge(); } catch (e) { console.error('[dream-bridge] catchup:', e.message); }
+    scheduleCatchup();
+  }, CATCHUP_INTERVAL_MS);
+  catchupTimer.unref?.();
+}
+export function stopDreamBridge() { if (timer) clearInterval(timer); timer = null; if (catchupTimer) clearTimeout(catchupTimer); catchupTimer = null; }
 
 // ── Tools for the dream team (2026-12-06, Vaughn: "forge a dream team") ─────────────────────────────────────────────
 // 716 kept dreams waited while the bridge translated at most 8 a day. These tools let agents work the backlog
@@ -332,17 +362,18 @@ export function createDreamBridgeTools() {
         const limit = Math.min(40, Math.max(1, parseInt(args.limit, 10) || 15));
         const by = Object.fromEntries(db.prepare("SELECT status, COUNT(*) n FROM research_items WHERE source = 'dream' GROUP BY status").all().map(r => [r.status, r.n]));
         const oldest = db.prepare("SELECT id, title FROM research_items WHERE source = 'dream' AND status = 'dream_new' ORDER BY published_at ASC LIMIT ?").all(limit);
-        return { waiting: by.dream_new || 0, translated: by.translated || 0, setAside: by.ignored || 0, batchRunning: bridging, oldest };
+        return { waiting: by.dream_new || 0, translated: by.translated || 0, setAside: by.ignored || 0, batchRunning: bridging,
+          dailyCap: translatePerDay(), catchupMultiplier: catchupMultiplier(), catchingUp: (by.dream_new || 0) > BACKLOG_THRESHOLD, oldest };
       },
     },
     {
       name: 'dreams.translate', group: 'dreams', risk: 'safe',
-      description: 'Translate the next batch of waiting dreams (oldest first, 1-10) into a kernel experiment, a code proposal, an idea for the verifier, or none — the same validated path the hourly bridge uses. One batch at a time.',
-      parameters: { type: 'object', properties: { max: { type: 'number', description: 'dreams in this batch, 1-10 (default 5)' } } },
+      description: 'Translate the next batch of waiting dreams (oldest first, 1-15) into a kernel experiment, a code proposal, an idea for the verifier, or none — the same validated path the hourly bridge uses. One batch at a time.',
+      parameters: { type: 'object', properties: { max: { type: 'number', description: 'dreams in this batch, 1-15 (default 5)' } } },
       execute: async ({ args = {} } = {}) => {
         if (bridging) return { ran: false, reason: 'a batch is already running; check dreams.status and try again later' };
         if (isResourceConstrained()) return { ran: false, reason: 'the machines are under pressure right now; try again in a few minutes' };
-        const max = Math.min(10, Math.max(1, parseInt(args.max, 10) || 5));
+        const max = Math.min(15, Math.max(1, parseInt(args.max, 10) || 5));
         const r = await runDreamBridge({ max, force: true });
         return { ...r, stillWaiting: waitingCount() };
       },
