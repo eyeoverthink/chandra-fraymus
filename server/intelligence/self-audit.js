@@ -400,9 +400,18 @@ function checkCapability() {
 function checkDreamBridge() {
   const findings = [];
   const t = now();
-  const waiting = q1(`SELECT COUNT(*) AS c FROM research_items WHERE source = 'dream' AND status = 'dream_new' AND fetched_at < ?`, t - DAY);
-  if ((waiting?.c || 0) >= 10) findings.push({ check: 'producer_without_consumer', subject: 'dreams→research_items', severity: 'REAL',
-    summary: `${waiting.c} kept dreams have waited over 24 h without being translated — the dream bridge is not consuming them`, evidence: { waiting: waiting.c } });
+  const total = q1(`SELECT COUNT(*) AS c FROM research_items WHERE source = 'dream' AND status = 'dream_new'`);
+  const stale = q1(`SELECT COUNT(*) AS c FROM research_items WHERE source = 'dream' AND status = 'dream_new' AND fetched_at < ?`, t - DAY);
+  const translated24h = q1(`SELECT COUNT(*) AS c FROM research_items WHERE source = 'dream' AND status IN ('translated', 'ignored') AND fetched_at > ?`, t - DAY);
+  const backlog = total?.c || 0;
+  const staleCount = stale?.c || 0;
+  const rate = translated24h?.c || 0;
+  if (staleCount >= 10) {
+    const daysToEmpty = rate > 0 ? Math.ceil(backlog / rate) : Infinity;
+    findings.push({ check: 'producer_without_consumer', subject: 'dreams→research_items', severity: backlog > 100 ? 'BLOCKING' : 'REAL',
+      summary: `${backlog} kept dreams waiting (${staleCount} over 24 h, ${rate} translated in the last 24 h${daysToEmpty < Infinity ? `, ~${daysToEmpty} d to clear` : ', none cleared'}) — raise dreams.translate_per_day or use dreams.translate`,
+      evidence: { backlog, stale: staleCount, translatedLast24h: rate, daysToEmpty } });
+  }
   const stuck = q1(`SELECT COUNT(*) AS c FROM dream_reels WHERE status = 'rendering' AND created_at < ?`, t - 3 * H);
   if (stuck?.c) findings.push({ check: 'stuck_transient', subject: 'dream_reels.status', severity: 'REAL', summary: `${stuck.c} dream reel(s) stuck in 'rendering' for over 3 h`, evidence: { count: stuck.c } });
   const last = q(`SELECT status FROM dream_reels ORDER BY created_at DESC LIMIT 3`) || [];
